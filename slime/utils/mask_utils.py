@@ -164,26 +164,85 @@ class MultiTurnLossMaskGenerator:
         end_marker = "<|im_end|>"
 
         char_mask = [0] * len(rendered_text)
+        last_query_index = max((idx for idx, m in enumerate(messages) if m["role"] == "user"), default=-1)
+        dummy_system = {"role": "system", "content": ""}
+        dummy_user = {"role": "user", "content": "FOR CALCULATING LOSS MASK ONLY"}
+        dummy_assistant = {"role": "assistant", "content": ""}
+
+        def _render_text(msgs: list[dict], *, with_tools: bool = False) -> str:
+            return self.tokenizer.apply_chat_template(
+                msgs,
+                tokenize=False,
+                tools=tools if with_tools else None,
+                return_dict=False,
+            )
+
+        def _render_group_piece(group: list[dict], start_idx: int) -> str | None:
+            role = group[0]["role"]
+            try:
+                if start_idx == 0:
+                    return _render_text(group, with_tools=True)
+
+                anchor = [dummy_system, dummy_user, dummy_assistant] if role == "tool" else [dummy_system, dummy_user]
+                anchor_text = _render_text(anchor)
+                if role == "assistant" and start_idx <= last_query_index:
+                    tail_with_anchor = _render_text(anchor + [dummy_user])
+                    if not tail_with_anchor.startswith(anchor_text):
+                        return None
+                    tail_text = tail_with_anchor[len(anchor_text) :]
+                    full = _render_text(anchor + group + [dummy_user])
+                    if not full.startswith(anchor_text) or not full.endswith(tail_text):
+                        return None
+                    return full[len(anchor_text) : len(full) - len(tail_text)]
+
+                full = _render_text(anchor + group)
+                if not full.startswith(anchor_text):
+                    return None
+                return full[len(anchor_text) :]
+            except Exception:
+                return None
+
         cursor = 0
+        i = 0
+        while i < len(messages):
+            message = messages[i]
+            if message["role"] == "tool":
+                group_end = i + 1
+                while group_end < len(messages) and messages[group_end]["role"] == "tool":
+                    group_end += 1
+                group = messages[i:group_end]
+            else:
+                group_end = i + 1
+                group = [message]
 
-        for message in messages:
-            if message["role"] != "assistant":
-                continue
+            piece = _render_group_piece(group, i)
+            if piece is not None and rendered_text.startswith(piece, cursor):
+                span_start = cursor
+                span_end = cursor + len(piece)
+                cursor = span_end
+                if message["role"] != "assistant":
+                    i = group_end
+                    continue
+                if not piece.startswith(assistant_header):
+                    raise ValueError("Failed to locate assistant message in rendered Qwen3.5 chat template output.")
+                content_start = span_start + len(assistant_header)
+            else:
+                if message["role"] != "assistant":
+                    i = group_end
+                    continue
+                header_pos = rendered_text.find(assistant_header, cursor)
+                if header_pos < 0:
+                    raise ValueError("Failed to locate assistant message in rendered Qwen3.5 chat template output.")
+                content_start = header_pos + len(assistant_header)
+                end_pos = rendered_text.find(end_marker, content_start)
+                if end_pos < 0:
+                    raise ValueError("Failed to locate <|im_end|> for assistant message in rendered text.")
+                span_end = end_pos + len(end_marker)
+                if span_end < len(rendered_text) and rendered_text[span_end] == "\n":
+                    span_end += 1
+                cursor = span_end
 
-            header_pos = rendered_text.find(assistant_header, cursor)
-            if header_pos < 0:
-                raise ValueError("Failed to locate assistant message in rendered Qwen3.5 chat template output.")
-
-            content_start = header_pos + len(assistant_header)
-            end_pos = rendered_text.find(end_marker, content_start)
-            if end_pos < 0:
-                raise ValueError("Failed to locate <|im_end|> for assistant message in rendered text.")
-
-            span_end = end_pos + len(end_marker)
-            if span_end < len(rendered_text) and rendered_text[span_end] == "\n":
-                span_end += 1
-            cursor = span_end
-
+            i = group_end
             if message.get("step_loss_mask", 1) != 1:
                 continue
 
