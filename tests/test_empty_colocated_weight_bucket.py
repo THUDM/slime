@@ -290,5 +290,72 @@ def test_distributed_broadcast_selects_compatible_format(monkeypatch, support, l
         ]
 
 
+def test_update_weights_manages_distributed_rollout_engines_lifecycle(monkeypatch):
+    """In hybrid colocate+distributed mode, update_weights must pause, flush cache,
+    post-process quantized weights, and resume both colocated and distributed engines."""
+    _install_fake_deps(monkeypatch)
+    sys.modules["slime.utils.accelerator"].empty_cache = lambda: None
+    sys.modules["torch.distributed"].barrier = lambda group=None: None
+    sys.modules["ray"].get = lambda refs: list(refs)
+
+    post_process_calls = []
+
+    def _record_post_process(*, restore_weights_before_load, post_process_quantization, rollout_engines):
+        post_process_calls.append(
+            (restore_weights_before_load, post_process_quantization, list(rollout_engines))
+        )
+
+    sys.modules[
+        "slime.backends.megatron_utils.update_weight.update_weight_from_distributed"
+    ].post_process_weights = _record_post_process
+
+    weight_sync_mod = types.ModuleType("slime.utils.weight_sync")
+    weight_sync_mod.should_flush_cache = lambda *args, **kwargs: True
+    monkeypatch.setitem(sys.modules, "slime.utils.weight_sync", weight_sync_mod)
+
+    module_name = "slime.backends.megatron_utils.update_weight._test_update_weight_from_tensor_hybrid"
+    module_path = REPO_ROOT / "slime/backends/megatron_utils/update_weight/update_weight_from_tensor.py"
+    spec = importlib.util.spec_from_file_location(module_name, module_path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, module_name, module)
+    spec.loader.exec_module(module)
+
+    def _make_engine():
+        return types.SimpleNamespace(
+            pause_generation=_FakeRemoteMethod(),
+            flush_cache=_FakeRemoteMethod(),
+            continue_generation=_FakeRemoteMethod(),
+        )
+
+    colocated_engine = _make_engine()
+    distributed_engine = _make_engine()
+
+    updater = object.__new__(module.UpdateWeightFromTensor)
+    updater.rank = 0
+    updater.args = types.SimpleNamespace(flush_cache_interval=1, update_weight_start_version=0)
+    updater.weight_version = 0
+    updater.quantization_config = {"quant_method": "compressed-tensors"}
+    updater.use_distribute = True
+    updater.rollout_engines = [colocated_engine]
+    updater.distributed_rollout_engines = [distributed_engine]
+    updater.weights_getter = lambda: {}
+    updater._expert_transfer_plan = []
+    updater._non_expert_param_info_buckets = None
+    updater._full_param_info_buckets = None
+    updater._hf_weight_iterator = types.SimpleNamespace(get_hf_weight_chunks=lambda *a, **kw: [])
+
+    updater.update_weights()
+
+    for engine in (colocated_engine, distributed_engine):
+        assert engine.pause_generation.calls == [{"mode": "abort"}]
+        assert engine.flush_cache.calls == [{}]
+        assert engine.continue_generation.calls == [{}]
+
+    assert post_process_calls == [
+        (True, False, [colocated_engine, distributed_engine]),
+        (False, True, [colocated_engine, distributed_engine]),
+    ]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
