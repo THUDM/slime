@@ -130,3 +130,11 @@ Add a held-out dataset before a long run. A synchronous example after downloadin
 The fully async queue does not implement evaluation itself; schedule a separate supported evaluation path or job. See [evaluation configuration](usage.md) and the [fully async guide](../_examples_synced/fully_async/README.md).
 
 If output is wrong, use [debug and replay](../developer_guide/debug.md). If an otherwise correct run is slow, use [trace](../developer_guide/trace.md), [profiling](../developer_guide/profiling.md), and [observability](../advanced/observability.md) to identify the next change. The homepage's expandable advanced sections follow the same diagnostic order.
+
+### Reading a near-zero policy loss
+
+`train/pg_loss` is the reduced policy-gradient objective. `train/loss` also includes the coefficient-weighted entropy bonus and, when enabled, the KL loss against the reference policy.
+
+With the default PPO-style objective and no mismatch correction, consider two one-token responses with advantages `+0.5` and `-0.5`. If the new and old token probabilities match, the two loss contributions are `-0.5` and `+0.5`. Their mean is zero, while the gradients with respect to the two log probability ratios are `-0.25` and `+0.25`.
+
+When the logged loss is near zero, check `train/grad_norm`, the spread of rewards across responses to the same prompt, and the held-out evaluation reward to assess whether the training run is learning.
