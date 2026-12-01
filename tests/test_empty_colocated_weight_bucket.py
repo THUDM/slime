@@ -301,13 +301,11 @@ def test_update_weights_manages_distributed_rollout_engines_lifecycle(monkeypatc
     post_process_calls = []
 
     def _record_post_process(*, restore_weights_before_load, post_process_quantization, rollout_engines):
-        post_process_calls.append(
-            (restore_weights_before_load, post_process_quantization, list(rollout_engines))
-        )
+        post_process_calls.append((restore_weights_before_load, post_process_quantization, list(rollout_engines)))
 
-    sys.modules[
-        "slime.backends.megatron_utils.update_weight.update_weight_from_distributed"
-    ].post_process_weights = _record_post_process
+    sys.modules["slime.backends.megatron_utils.update_weight.update_weight_from_distributed"].post_process_weights = (
+        _record_post_process
+    )
 
     weight_sync_mod = types.ModuleType("slime.utils.weight_sync")
     weight_sync_mod.should_flush_cache = lambda *args, **kwargs: True
