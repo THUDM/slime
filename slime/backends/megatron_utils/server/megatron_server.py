@@ -99,6 +99,11 @@ class SampleManager:
     def set_train_parallel_config(self, config: dict):
         self.train_parallel_config = config
 
+    def register_training_actors(self, role, actors, configuration):
+        # RayTrainGroup registers every rollout manager. The teacher server has
+        # no serving owner or training recovery, so only the start version applies.
+        return {"update_weight_start_version": getattr(self.args, "update_weight_start_version", 0)}
+
     def submit(
         self,
         input_ids,
