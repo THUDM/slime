@@ -1251,6 +1251,10 @@ jobs:
             },
             {
               "num_gpus": 0,
+              "test_file": "utils/test_loss_mask_type_distill_qwen.py"
+            },
+            {
+              "num_gpus": 0,
               "test_file": "plugin_contracts/test_plugin_rollout_contracts.py"
             },
             {
