@@ -224,14 +224,15 @@ def test_boundary_health_check_bypasses_grace_and_cleans_dead_actor(monkeypatch,
         monitor.stop()
 
 
-def test_weight_update_recovery_retires_engine_dead_since_rollout(monkeypatch):
+@pytest.mark.parametrize("needs_offload", [False, True])
+def test_weight_update_recovery_retires_engine_dead_since_rollout(monkeypatch, needs_offload):
     from slime.backends.sglang_utils import engine_group
     from slime.ray.serving import ServingCluster
     from slime.utils import health_monitor
 
     calls = []
     dead = SimpleNamespace(
-        health_generate=SimpleNamespace(remote=lambda **kw: "dead"),
+        health_generate=SimpleNamespace(remote=lambda **kw: calls.append("probe") or "dead"),
         shutdown=SimpleNamespace(remote=lambda: "shutdown"),
     )
     alive = SimpleNamespace(health_generate=SimpleNamespace(remote=lambda **kw: "alive"))
@@ -241,6 +242,7 @@ def test_weight_update_recovery_retires_engine_dead_since_rollout(monkeypatch):
         num_gpus_per_engine=1,
         num_new_engines=0,
         all_engines=[dead, alive],
+        needs_offload=needs_offload,
         engine_urls={0: "http://dead", 1: "http://alive"},
         router_ip="router",
         router_port=8000,
@@ -272,7 +274,11 @@ def test_weight_update_recovery_retires_engine_dead_since_rollout(monkeypatch):
     try:
         # Both engines passed the check at the end of the rollout; one died during training.
         serving.recover_updatable_engines()
-        assert calls == [("unregister", "http://dead"), ("kill", dead), ("recover", [None, alive])]
+        if needs_offload:
+            # The KV cache of a colocated group is offloaded here: no generation probe.
+            assert calls == []
+        else:
+            assert calls == ["probe", ("unregister", "http://dead"), ("kill", dead), ("recover", [None, alive])]
     finally:
         monitor.stop()
 
