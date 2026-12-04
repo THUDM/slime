@@ -1,4 +1,5 @@
 import asyncio
+import math
 import sys
 import threading
 import time
@@ -77,7 +78,18 @@ def _get_max_request_length(args) -> int:
 
 
 def _get_update_timeout_s(payload: dict[str, Any], args) -> float:
-    return float(payload.get("timeout_s") or args.megatron_server_update_timeout_s)
+    raw_timeout = payload.get("timeout_s")
+    if raw_timeout is None:
+        return float(args.megatron_server_update_timeout_s)
+    if isinstance(raw_timeout, bool):
+        raise ValueError("timeout_s must be a positive number")
+    try:
+        timeout_s = float(raw_timeout)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("timeout_s must be a positive number") from exc
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError("timeout_s must be a positive number")
+    return timeout_s
 
 
 @ray.remote
@@ -516,6 +528,10 @@ def _build_http_app(sample_manager, args, update_from_disk_fn=None):
         model_path = _get_update_model_path(payload)
         if model_path is None:
             return _json_error("missing model_path", 400)
+        try:
+            timeout_s = _get_update_timeout_s(payload, args)
+        except ValueError as e:
+            return _json_error(str(e), 400)
 
         async with update_lock:
             if getattr(args, "load", None) == model_path:
@@ -543,7 +559,6 @@ def _build_http_app(sample_manager, args, update_from_disk_fn=None):
                 return web.json_response(result)
             return _json_error(result.get("error", "update_from_disk failed"), int(result.get("status", 500)))
 
-        timeout_s = _get_update_timeout_s(payload, args)
         # A client that disconnects cancels this handler (handler_cancellation), but the load keeps running in its
         # thread. The update runs as its own task, so it still finishes, answers coalesced callers and frees the lease.
         update_task = asyncio.ensure_future(run_update(model_path, timeout_s, update_future))
