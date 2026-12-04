@@ -1,4 +1,4 @@
-"""--get-mismatch-metrics reports the TIS metrics; only --use-tis lets the built-in TIS functions change the loss."""
+"""--get-mismatch-metrics reports the TIS metrics; only --use-tis lets a TIS function change the loss."""
 
 from argparse import Namespace
 
@@ -67,6 +67,21 @@ def make_batch():
     )
 
 
+def tis_function_ignoring_use_tis(args, *, pg_loss, train_log_probs, rollout_log_probs, loss_masks, **kwargs):
+    """A custom TIS function that reweights the loss and masks tokens whether or not --use-tis is set."""
+    masks = [mask.clone() for mask in loss_masks]
+    for mask in masks:
+        mask[0] = 0
+    log_ratio = torch.cat(train_log_probs) - torch.cat(rollout_log_probs)
+    return pg_loss * 2.0, masks, {"custom_log_ratio": log_ratio.detach()}
+
+
+def mean_reducer(total_lengths, response_lengths, loss_masks, calculate_per_token_loss):
+    from slime.backends.megatron_utils.cp_utils import get_sum_of_sample_mean
+
+    return get_sum_of_sample_mean(total_lengths, response_lengths, loss_masks, None, calculate_per_token_loss)
+
+
 @pytest.mark.parametrize("path", BUILTINS)
 def test_builtin_tis_function_reweights_the_loss_only_with_use_tis(path):
     tis_func = load_function(path)
@@ -127,6 +142,43 @@ def test_mismatch_metrics_leave_policy_loss_and_gradient_unchanged(path, use_rol
     assert reported["tis_clipfrac"] > 0
     # The same weights do change the loss once --use-tis is on.
     assert not torch.equal(tis_loss, base_loss)
+
+
+@pytest.mark.parametrize("reducer_path", [None, f"{__name__}.mean_reducer"])
+def test_mismatch_metrics_ignore_custom_tis_loss_and_masks(reducer_path, monkeypatch):
+    """A custom TIS function that ignores use_tis must not change the loss under --get-mismatch-metrics alone."""
+    from megatron.core import mpu
+
+    from slime.backends.megatron_utils import loss as loss_module
+    from slime.backends.megatron_utils.cp_utils import get_sum_of_sample_mean
+
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_group", lambda: None, raising=False)
+    monkeypatch.setattr(mpu, "get_context_parallel_world_size", lambda: 1, raising=False)
+    monkeypatch.setattr(mpu, "get_context_parallel_rank", lambda: 0, raising=False)
+    batch = make_batch()
+    reducer = get_sum_of_sample_mean(
+        batch["total_lengths"], batch["response_lengths"], batch["loss_masks"], batch["rollout_mask_sums"]
+    )
+    logits = torch.randn(1, 16, 12)
+    tis_path = f"{__name__}.tis_function_ignoring_use_tis"
+
+    def run(**overrides):
+        leaf = logits.clone().requires_grad_()
+        a = make_args(custom_pg_loss_reducer_function_path=reducer_path, **overrides)
+        loss, reported = loss_module.policy_loss_function(a, batch, leaf, reducer)
+        return loss, torch.autograd.grad(loss, leaf)[0], reported
+
+    base_loss, base_grad, base_reported = run()
+    loss, grad, reported = run(get_mismatch_metrics=True, custom_tis_function_path=tis_path)
+    tis_loss, tis_grad, _ = run(get_mismatch_metrics=True, custom_tis_function_path=tis_path, use_tis=True)
+
+    torch.testing.assert_close(loss, base_loss, rtol=0, atol=0)
+    torch.testing.assert_close(grad, base_grad, rtol=0, atol=0)
+    torch.testing.assert_close(reported["pg_loss"], base_reported["pg_loss"], rtol=0, atol=0)
+    assert {"custom_log_ratio", "ois"} <= reported.keys()
+    # The same function still corrects the loss once --use-tis is on.
+    assert not torch.equal(tis_loss, base_loss)
+    assert not torch.equal(tis_grad, base_grad)
 
 
 if __name__ == "__main__":
