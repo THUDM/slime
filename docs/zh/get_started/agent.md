@@ -20,7 +20,24 @@ slime 的核心定位并不只是跑单轮 RL，而是把高性能训练、SGLan
 
 大多数 agentic RL 任务应该先从 `--custom-generate-function-path` 开始。这个函数负责把一次 agent 运行转换成 slime 可训练的 `Sample`：填好 `tokens`、`response_length`、`loss_mask`、`status`，并在需要时填好 `reward` 或交给 `--custom-rm-path` 计算。
 
-agent workflow 本身可以使用字符串、chat messages、tool calls、环境 observation 或框架自己的事件格式。但训练目标仍然应该是 token based：尽量保留模型实际采样得到的 token ids，并用 `loss_mask` 区分可训练的模型输出和 prompt、template、tool observation、环境文本。
+agent workflow 可以使用字符串、聊天消息、工具调用、环境观测或框架自己的事件格式。训练样本应保留模型实际采样得到的 token ID。
+
+`Sample.tokens` 包含首轮 prompt 和其后的回复。`loss_mask` 只覆盖回复，长度等于 `response_length`。若 `add_generation_prompt=True` 把 assistant 标记加到首轮 prompt，mask 中没有对应项。后续轮次插入的工具观测和模板 token 属于回复，mask 为 `0`。如果采样器返回了模型生成的停止 token，该 token 在回复中的 mask 为 `1`。
+
+例如，`101, 102` 表示首轮 prompt，`301, 302` 表示工具观测和下一轮模板 token，`203` 表示模型生成的停止 token。
+
+```python
+from slime.utils.types import Sample
+
+sample = Sample(tokens=[101, 102])
+sample.append_response_tokens(tokens=[201], log_probs=[-0.4])
+sample.append_response_tokens(tokens=[301, 302], trainable=False)
+sample.append_response_tokens(tokens=[202, 203], log_probs=[-0.3, -0.2])
+
+assert sample.tokens == [101, 102, 201, 301, 302, 202, 203]
+assert sample.response_length == 5
+assert sample.loss_mask == [1, 0, 0, 1, 1]
+```
 
 如果一次 prompt rollout 只对应一个训练样本，返回一个 `Sample` 即可。如果一次 rollout 会拆成多个训练片段，例如 subagent 轨迹、main-agent 轨迹、compact 前后的片段，则返回 `list[Sample]`，并给这些 sibling samples 设置相同的 `rollout_id`。这样 slime 会在训练 step 切分和 loss 聚合时把它们视作同一次 rollout，而不是重复计数。
 
