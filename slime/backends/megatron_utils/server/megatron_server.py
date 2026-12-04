@@ -2,6 +2,7 @@ import asyncio
 import sys
 import threading
 import time
+import uuid
 from collections import defaultdict, deque
 from datetime import datetime
 from pathlib import Path
@@ -89,9 +90,12 @@ class SampleManager:
         self.train_parallel_config = None
 
         self._pending_requests = deque()
-        self._inflight = defaultdict(deque)  # worker_id -> deque of batch_info
+        self._inflight = defaultdict(dict)  # worker_id -> {batch_id: batch_info}
         self._results = {}
+        self._failed = {}  # request_id -> error of a batch lost with its loop attempt
+        self._attempts = {}  # worker_id -> attempt id of the loop task that currently owns it
         self._next_request_id = 0
+        self._next_batch_id = 0
         self._canceled = set()
         self.total_finished_reqs = 0
         self.total_finished_tokens = 0
@@ -103,6 +107,14 @@ class SampleManager:
         # RayTrainGroup registers every rollout manager. The teacher server has
         # no serving owner or training recovery, so only the start version applies.
         return {"update_weight_start_version": getattr(self.args, "update_weight_start_version", 0)}
+
+    def start_worker(self, worker_id, attempt):
+        """Give worker_id to a new loop attempt and fail the batches that an earlier attempt left in flight."""
+        self._attempts[worker_id] = attempt
+        for info in self._inflight.pop(worker_id, {}).values():
+            for rid, dummy in zip(info["request_ids"], info["is_dummy"], strict=True):
+                if not dummy and rid not in self._canceled:
+                    self._failed[rid] = f"teacher loop {worker_id} restarted before this request finished"
 
     def submit(
         self,
@@ -169,7 +181,9 @@ class SampleManager:
         pending_tokens = sum(len(req["tokens"]) for req in self._pending_requests)
         pending_response_tokens = sum(req["response_length"] for req in self._pending_requests)
         running_by_worker = {worker_id: len(queue) for worker_id, queue in self._inflight.items()}
-        running_tokens = sum(sum(info["response_lengths"]) for queue in self._inflight.values() for info in queue)
+        running_tokens = sum(
+            sum(info["response_lengths"]) for queue in self._inflight.values() for info in queue.values()
+        )
         return {
             **self.get_global_stats(),
             "pending_tokens": pending_tokens,
@@ -181,6 +195,7 @@ class SampleManager:
     def cancel_request(self, request_id: str) -> None:
         self._canceled.add(request_id)
         self._results.pop(request_id, None)
+        self._failed.pop(request_id, None)
         if self._pending_requests:
             self._pending_requests = deque(
                 req for req in self._pending_requests if req.get("request_id") != request_id
@@ -195,7 +210,10 @@ class SampleManager:
             return req
         return None
 
-    def get_input_data(self, worker_id):
+    def get_input_data(self, worker_id, attempt):
+        # A call that a dead loop attempt sent before Ray retried the task must not take a request.
+        if self._attempts.get(worker_id) != attempt:
+            return None
         if self.train_parallel_config is None or not self._pending_requests:
             return None
 
@@ -226,26 +244,27 @@ class SampleManager:
             rollout_data["label_token_ids"] = [label_token_ids]
         data_refs = [Box(ray.put(rollout_data))]
 
-        self._inflight[worker_id].append(
-            {
-                "request_ids": request_ids,
-                "is_dummy": is_dummy,
-                "token_lens": token_lens,
-                "response_lengths": response_lengths,
-                "sample_ns": [sample_n],
-            }
-        )
+        batch_id = self._next_batch_id
+        self._next_batch_id += 1
+        self._inflight[worker_id][batch_id] = {
+            "request_ids": request_ids,
+            "is_dummy": is_dummy,
+            "token_lens": token_lens,
+            "response_lengths": response_lengths,
+            "sample_ns": [sample_n],
+        }
 
-        return data_refs
+        return batch_id, data_refs
 
     def load(self, rollout_id=None):
         pass
 
-    def save_log_probs(self, worker_id, outputs):
-        if not self._inflight[worker_id]:
-            raise KeyError(f"No inflight info for worker {worker_id}")
-
-        info = self._inflight[worker_id].popleft()
+    def save_log_probs(self, worker_id, batch_id, outputs):
+        # Match by batch id: after a loop retry, the order of saves says nothing about which request they answer.
+        info = self._inflight.get(worker_id, {}).pop(batch_id, None)
+        if info is None:
+            print(f"drop result of batch {batch_id}: its loop attempt was replaced", flush=True)
+            return []
 
         request_ids = info["request_ids"]
         is_dummy = info["is_dummy"]
@@ -285,6 +304,8 @@ class SampleManager:
         return [rid for rid in request_ids if rid is not None]
 
     def get_result(self, request_id):
+        if request_id in self._failed:
+            raise RuntimeError(self._failed.pop(request_id))
         return self._results.pop(request_id, None)
 
 
@@ -432,6 +453,7 @@ def _build_http_app(sample_manager, args, update_from_disk_fn=None):
         "update_future": None,
     }
     update_lock = asyncio.Lock()
+    update_tasks = set()  # strong references: a task whose handler was cancelled must not be collected
 
     async def detect(_request: web.Request) -> web.Response:
         return web.json_response({"server_type": "megatron_server"})
@@ -444,6 +466,47 @@ def _build_http_app(sample_manager, args, update_from_disk_fn=None):
 
     async def get_loads(_request: web.Request) -> web.Response:
         return web.json_response(await _ray_get(sample_manager.get_loads.remote()))
+
+    async def run_update(model_path, timeout_s, update_future):
+        """Wait for idle, load model_path, then answer every caller of this update and release the lease."""
+        result = None
+        error = None
+        try:
+            before_loads = await _wait_until_idle(sample_manager, timeout_s)
+            update_result = await asyncio.to_thread(update_from_disk_fn, model_path)
+            after_loads = await _ray_get(sample_manager.get_loads.remote())
+        except TimeoutError as e:
+            error = {"ok": False, "status": 503, "error": str(e)}
+        except Exception as e:
+            error = {"ok": False, "status": 500, "error": f"update_from_disk failed: {e}"}
+        else:
+            result = {
+                "ok": True,
+                "model_path": model_path,
+                "before_loads": before_loads,
+                "after_loads": after_loads,
+                "update_result": update_result,
+            }
+            # Reflect the freshly loaded checkpoint in /info. The actors restore
+            # their own args after loading, so only the server-side copy needs to be
+            # kept in sync here.
+            args.load = model_path
+            args.ref_load = model_path
+        finally:
+            if result is not None:
+                outcome = result
+            elif error is not None:
+                outcome = error
+            else:
+                outcome = {"ok": False, "status": 503, "error": "update_from_disk cancelled"}
+
+            async with update_lock:
+                if not update_future.done():
+                    update_future.set_result(outcome)
+                update_state["in_progress"] = False
+                update_state["updating_model_path"] = None
+                update_state["update_future"] = None
+        return result, error
 
     async def update_from_disk(request: web.Request) -> web.Response:
         if update_from_disk_fn is None:
@@ -481,39 +544,12 @@ def _build_http_app(sample_manager, args, update_from_disk_fn=None):
             return _json_error(result.get("error", "update_from_disk failed"), int(result.get("status", 500)))
 
         timeout_s = _get_update_timeout_s(payload, args)
-        result = None
-        error = None
-        try:
-            before_loads = await _wait_until_idle(sample_manager, timeout_s)
-            update_result = await asyncio.to_thread(update_from_disk_fn, model_path)
-            after_loads = await _ray_get(sample_manager.get_loads.remote())
-        except TimeoutError as e:
-            error = {"ok": False, "status": 503, "error": str(e)}
-        except Exception as e:
-            error = {"ok": False, "status": 500, "error": f"update_from_disk failed: {e}"}
-        finally:
-            if error is None:
-                result = {
-                    "ok": True,
-                    "model_path": model_path,
-                    "before_loads": before_loads,
-                    "after_loads": after_loads,
-                    "update_result": update_result,
-                }
-                # Reflect the freshly loaded checkpoint in /info. The actors restore
-                # their own args after loading, so only the server-side copy needs to be
-                # kept in sync here.
-                args.load = model_path
-                args.ref_load = model_path
-
-            async with update_lock:
-                if result is not None:
-                    update_future.set_result(result)
-                else:
-                    update_future.set_result(error)
-                update_state["in_progress"] = False
-                update_state["updating_model_path"] = None
-                update_state["update_future"] = None
+        # A client that disconnects cancels this handler (handler_cancellation), but the load keeps running in its
+        # thread. The update runs as its own task, so it still finishes, answers coalesced callers and frees the lease.
+        update_task = asyncio.ensure_future(run_update(model_path, timeout_s, update_future))
+        update_tasks.add(update_task)
+        update_task.add_done_callback(update_tasks.discard)
+        result, error = await asyncio.shield(update_task)
 
         if result is not None:
             return web.json_response(result)
@@ -676,6 +712,9 @@ def _run_warmup_via_private_http(sample_manager, args):
 @ray.remote(num_cpus=0)
 def run_megatron_dp_models_loop_worker(dp_rank, pp_size, sample_manager, actor_models):
     worker_id = f"rank_{dp_rank}"
+    # Ray retries this task with the same arguments; the attempt id tells the manager which calls are stale.
+    attempt = uuid.uuid4().hex
+    ray.get(sample_manager.start_worker.remote(worker_id, attempt))
     print(f"Start Async Pipeline Loop for {worker_id}", flush=True)
 
     MAX_INFLIGHT_BATCHES = pp_size + 1
@@ -684,18 +723,19 @@ def run_megatron_dp_models_loop_worker(dp_rank, pp_size, sample_manager, actor_m
     while True:
         # 1. Submission Stage
         if len(futures_queue) < MAX_INFLIGHT_BATCHES:
-            rollout_data_ref = ray.get(sample_manager.get_input_data.remote(worker_id))
+            batch = ray.get(sample_manager.get_input_data.remote(worker_id, attempt))
 
-            if rollout_data_ref is not None:
+            if batch is not None:
+                batch_id, rollout_data_ref = batch
                 logp_parts_refs = [actor.compute_logp.remote(rollout_data_ref) for actor in actor_models]
-                futures_queue.append(logp_parts_refs)
+                futures_queue.append((batch_id, logp_parts_refs))
             else:
                 if not futures_queue:
                     time.sleep(0.02)
 
         # 2. Collection Stage
         if futures_queue:
-            oldest_refs = futures_queue[0]
+            batch_id, oldest_refs = futures_queue[0]
             should_block = len(futures_queue) >= MAX_INFLIGHT_BATCHES
 
             _, remaining_refs = ray.wait(
@@ -707,7 +747,7 @@ def run_megatron_dp_models_loop_worker(dp_rank, pp_size, sample_manager, actor_m
                 futures_queue.popleft()
 
                 merged_log_probs = _merge_log_probs(logp_parts)
-                sample_manager.save_log_probs.remote(worker_id, merged_log_probs)
+                sample_manager.save_log_probs.remote(worker_id, batch_id, merged_log_probs)
 
 
 def _build_update_from_disk_fn(actor_model):

@@ -4,6 +4,8 @@ import threading
 import ray
 import requests
 
+from slime.utils.cleanup import Cleanup
+
 logger = logging.getLogger(__name__)
 
 
@@ -32,6 +34,8 @@ class RolloutHealthMonitor:
         self._check_first_wait = args.rollout_health_check_first_wait
         self._need_first_wait = True  # Need to wait after each resume
         self._check_lock = threading.Lock()
+        # A background retire whose server exit was not confirmed; check_once raises it.
+        self._retire_error = None
 
     def start(self) -> bool:
         """Start the health monitor thread. Called once during initialization.
@@ -118,6 +122,9 @@ class RolloutHealthMonitor:
                     self._run_health_checks()
                 except requests.RequestException:
                     logger.exception("Failed to unregister an unhealthy worker; retaining it for the next check")
+                except Exception:
+                    # Monitoring must outlive a failed retire; later checks still run.
+                    logger.exception("Health check failed; checking again at the next interval")
 
             # Wait for next check interval
             if self._stop_event.wait(self._check_interval):
@@ -135,6 +142,11 @@ class RolloutHealthMonitor:
                 return
             if not force and self._pause_event.is_set():
                 return
+            retire_error = None
+            if force:
+                # Consume any pending background error before probing so a fresh
+                # retire failure on this boundary does not leave it stale.
+                retire_error, self._retire_error = self._retire_error, None
             checks = {
                 engine.health_generate.remote(timeout=self._check_timeout): rollout_engine_id
                 for rollout_engine_id, engine in enumerate(self._server_group.engines)
@@ -144,11 +156,26 @@ class RolloutHealthMonitor:
                 # Bound queued/wedged actor RPCs as well as the underlying HTTP
                 # requests. All engines are probed concurrently.
                 ray.wait(list(checks), num_returns=len(checks), timeout=self._check_timeout)
-            for handle, rollout_engine_id in checks.items():
-                try:
-                    ray.get(handle, timeout=0)
-                except Exception as error:
-                    # Both HTTP failures and unresponsive/dead actor RPCs retire
-                    # the engine; HTTP timeout alone cannot detect a wedged actor.
-                    logger.error("Health check failed for engine %s: %s", rollout_engine_id, error)
-                    self._server_group.retire_engine(rollout_engine_id, timeout=self._check_timeout)
+            # Retire every failed engine before raising the first retire error.
+            with Cleanup() as cleanup:
+                for handle, rollout_engine_id in checks.items():
+                    try:
+                        ray.get(handle, timeout=0)
+                    except Exception as error:
+                        # Both HTTP failures and unresponsive/dead actor RPCs retire
+                        # the engine; HTTP timeout alone cannot detect a wedged actor.
+                        logger.error("Health check failed for engine %s: %s", rollout_engine_id, error)
+                        cleanup.run(
+                            "retire unhealthy engine",
+                            self._server_group.retire_engine,
+                            rollout_engine_id,
+                            timeout=self._check_timeout,
+                        )
+                # An unregister failure retains the engine for the next check;
+                # any other retire error leaves a server exit unconfirmed.
+                unconfirmed = [error for error in cleanup.errors if not isinstance(error, requests.RequestException)]
+                if unconfirmed and not force and self._retire_error is None:
+                    self._retire_error = unconfirmed[0]
+            # The handoff after this boundary must stop as if this check had retired the engine.
+            if retire_error is not None:
+                raise retire_error
