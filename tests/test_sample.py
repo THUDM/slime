@@ -281,5 +281,38 @@ def test_spec_info_only_updated_when_speculative_enabled():
     assert with_spec.spec_info.spec_draft_token_num == 10
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("loss_mask, expected_mask", [(None, [1, 1, 0]), ([0, 1], [0, 1, 0])])
+def test_tool_tokens_preserve_missing_log_probs_for_trainable_prefix(loss_mask, expected_mask):
+    sample = Sample(tokens=[101, 201, 202], response_length=2, loss_mask=loss_mask)
+
+    sample.append_response_tokens(tokens=[301], trainable=False)
+
+    assert sample.tokens == [101, 201, 202, 301]
+    assert sample.response_length == 3
+    assert sample.loss_mask == expected_mask
+    assert sample.rollout_log_probs is None
+
+    with pytest.raises(ValueError, match="no existing rollout_log_probs"):
+        sample.append_response_tokens(tokens=[203], log_probs=[-0.25], text="new response")
+
+    assert sample.tokens == [101, 201, 202, 301]
+    assert sample.response_length == 3
+    assert sample.loss_mask == expected_mask
+    assert sample.response == ""
+    assert sample.rollout_log_probs is None
+
+
+@pytest.mark.unit
+def test_tool_tokens_can_pad_a_fully_masked_prefix_without_log_probs():
+    sample = Sample(tokens=[101, 301], response_length=1, loss_mask=[0])
+
+    sample.append_response_tokens(tokens=[302], trainable=False)
+    sample.append_response_tokens(tokens=[201], log_probs=[-0.25])
+
+    assert sample.loss_mask == [0, 0, 1]
+    assert sample.rollout_log_probs == [0.0, 0.0, -0.25]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

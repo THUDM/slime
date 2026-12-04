@@ -302,9 +302,16 @@ class Sample:
         if tokens and not trainable:
             if log_probs is not None:
                 raise ValueError("non-trainable response tokens should not pass rollout log probabilities.")
-            log_probs = [0.0] * len(tokens)
+            # Preserve missing log probabilities for earlier trainable tokens.
+            if self.rollout_log_probs is not None or self.effective_response_length == 0:
+                log_probs = [0.0] * len(tokens)
 
         previous_response_length = self.response_length
+        if log_probs is not None and self.rollout_log_probs is None and trainable and previous_response_length:
+            raise ValueError(
+                "Cannot append trainable rollout log probabilities to a sample with existing response "
+                "tokens but no existing rollout_log_probs."
+            )
         if tokens and getattr(args, "use_score_centering", False) and getattr(args, "rollout_top_p", 1.0) == 1.0:
             from .score_centering import extract_sampler_topk
 
@@ -376,11 +383,6 @@ class Sample:
 
         if log_probs is not None:
             if self.rollout_log_probs is None:
-                if trainable and previous_response_length:
-                    raise ValueError(
-                        "Cannot append trainable rollout log probabilities to a sample with existing response "
-                        "tokens but no existing rollout_log_probs."
-                    )
                 self.rollout_log_probs = [0.0] * previous_response_length
             self.rollout_log_probs += log_probs
 
