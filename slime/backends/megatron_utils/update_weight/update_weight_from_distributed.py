@@ -16,7 +16,7 @@ from tqdm import tqdm
 from slime.utils import accelerator
 from slime.utils.distributed_utils import get_gloo_group, init_process_group
 from slime.utils.http_utils import _wrap_ipv6
-from slime.utils.weight_sync import should_flush_cache
+from slime.utils.weight_sync import begin_weight_update, end_weight_update, should_flush_cache
 
 from ..megatron_to_hf import convert_to_hf
 from ..sglang import FlattenedTensorBucket
@@ -119,6 +119,7 @@ class UpdateWeightFromDistributed:
             )
             if flush_cache:
                 ray.get([engine.flush_cache.remote() for engine in self.rollout_engines])
+            begin_weight_update(self.rollout_engines, self.quantization_config)
 
             # int4/fp4 pre_process
             if self.quantization_config and self.quantization_config["quant_method"] in ["compressed-tensors"]:
@@ -140,6 +141,7 @@ class UpdateWeightFromDistributed:
                     post_process_quantization=True,
                     rollout_engines=self.rollout_engines,
                 )
+            end_weight_update(self.rollout_engines, self.quantization_config)
             ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
         dist.barrier(group=get_gloo_group())
 

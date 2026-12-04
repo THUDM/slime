@@ -506,6 +506,32 @@ class SGLangEngine(RayActor):
         response.raise_for_status()
         return response
 
+    def begin_weight_update(self) -> bool:
+        """Open an SGLang weight-update session before streaming tensor/distributed buckets.
+
+        Stock SGLang rejects ``update_weights_from_tensor``/``update_weights_from_distributed``
+        outside ``/begin_weight_update`` ... ``/end_weight_update``; slime's patched SGLang
+        accepts both. Returns False (no-op) on SGLang builds without session endpoints.
+        """
+        return self._weight_update_session_request("begin_weight_update")
+
+    def end_weight_update(self) -> bool:
+        """Close the session opened by :meth:`begin_weight_update` (no-op if unsupported)."""
+        return self._weight_update_session_request("end_weight_update")
+
+    def _weight_update_session_request(self, endpoint: str) -> bool:
+        if self.node_rank != 0:
+            return False
+        response = requests.post(f"http://{self.server_host}:{self.server_port}/{endpoint}", json={})
+        if response.status_code == 404:
+            return False
+        try:
+            response.raise_for_status()
+        except requests.exceptions.HTTPError as e:
+            e.add_note(f"{response.text=}")
+            raise
+        return True
+
     def post_process_weights(
         self,
         restore_weights_before_load: bool = False,
