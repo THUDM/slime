@@ -448,6 +448,7 @@ def _build_http_app(sample_manager, args, update_from_disk_fn=None):
         "update_future": None,
     }
     update_lock = asyncio.Lock()
+    update_tasks = set()  # strong references: a task whose handler was cancelled must not be collected
 
     async def detect(_request: web.Request) -> web.Response:
         return web.json_response({"server_type": "megatron_server"})
@@ -460,6 +461,47 @@ def _build_http_app(sample_manager, args, update_from_disk_fn=None):
 
     async def get_loads(_request: web.Request) -> web.Response:
         return web.json_response(await _ray_get(sample_manager.get_loads.remote()))
+
+    async def run_update(model_path, timeout_s, update_future):
+        """Wait for idle, load model_path, then answer every caller of this update and release the lease."""
+        result = None
+        error = None
+        try:
+            before_loads = await _wait_until_idle(sample_manager, timeout_s)
+            update_result = await asyncio.to_thread(update_from_disk_fn, model_path)
+            after_loads = await _ray_get(sample_manager.get_loads.remote())
+        except TimeoutError as e:
+            error = {"ok": False, "status": 503, "error": str(e)}
+        except Exception as e:
+            error = {"ok": False, "status": 500, "error": f"update_from_disk failed: {e}"}
+        else:
+            result = {
+                "ok": True,
+                "model_path": model_path,
+                "before_loads": before_loads,
+                "after_loads": after_loads,
+                "update_result": update_result,
+            }
+            # Reflect the freshly loaded checkpoint in /info. The actors restore
+            # their own args after loading, so only the server-side copy needs to be
+            # kept in sync here.
+            args.load = model_path
+            args.ref_load = model_path
+        finally:
+            if result is not None:
+                outcome = result
+            elif error is not None:
+                outcome = error
+            else:
+                outcome = {"ok": False, "status": 503, "error": "update_from_disk cancelled"}
+
+            async with update_lock:
+                if not update_future.done():
+                    update_future.set_result(outcome)
+                update_state["in_progress"] = False
+                update_state["updating_model_path"] = None
+                update_state["update_future"] = None
+        return result, error
 
     async def update_from_disk(request: web.Request) -> web.Response:
         if update_from_disk_fn is None:
@@ -497,39 +539,12 @@ def _build_http_app(sample_manager, args, update_from_disk_fn=None):
             return _json_error(result.get("error", "update_from_disk failed"), int(result.get("status", 500)))
 
         timeout_s = _get_update_timeout_s(payload, args)
-        result = None
-        error = None
-        try:
-            before_loads = await _wait_until_idle(sample_manager, timeout_s)
-            update_result = await asyncio.to_thread(update_from_disk_fn, model_path)
-            after_loads = await _ray_get(sample_manager.get_loads.remote())
-        except TimeoutError as e:
-            error = {"ok": False, "status": 503, "error": str(e)}
-        except Exception as e:
-            error = {"ok": False, "status": 500, "error": f"update_from_disk failed: {e}"}
-        finally:
-            if error is None:
-                result = {
-                    "ok": True,
-                    "model_path": model_path,
-                    "before_loads": before_loads,
-                    "after_loads": after_loads,
-                    "update_result": update_result,
-                }
-                # Reflect the freshly loaded checkpoint in /info. The actors restore
-                # their own args after loading, so only the server-side copy needs to be
-                # kept in sync here.
-                args.load = model_path
-                args.ref_load = model_path
-
-            async with update_lock:
-                if result is not None:
-                    update_future.set_result(result)
-                else:
-                    update_future.set_result(error)
-                update_state["in_progress"] = False
-                update_state["updating_model_path"] = None
-                update_state["update_future"] = None
+        # A client that disconnects cancels this handler (handler_cancellation), but the load keeps running in its
+        # thread. The update runs as its own task, so it still finishes, answers coalesced callers and frees the lease.
+        update_task = asyncio.ensure_future(run_update(model_path, timeout_s, update_future))
+        update_tasks.add(update_task)
+        update_task.add_done_callback(update_tasks.discard)
+        result, error = await asyncio.shield(update_task)
 
         if result is not None:
             return web.json_response(result)
