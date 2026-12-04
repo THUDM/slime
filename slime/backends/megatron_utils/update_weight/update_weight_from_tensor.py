@@ -93,6 +93,7 @@ class UpdateWeightFromTensor:
         self._ipc_engine = None
         self._model_update_groups = None
         self._expert_transfer_plan = []
+        self.distributed_rollout_engines: Sequence[ActorHandle] = ()
 
     def connect_rollout_engines(
         self,
@@ -131,6 +132,10 @@ class UpdateWeightFromTensor:
         if self.use_distribute:
             self.rollout_engines = rollout_engines[:colocate_engine_nums]
             self.distributed_rollout_engines = rollout_engines[colocate_engine_nums:]
+        else:
+            self.distributed_rollout_engines = ()
+
+        if self.use_distribute:
             distributed_gpu_counts = engine_gpu_counts[colocate_engine_nums:]
             self._is_distributed_src_rank = (
                 mpu.get_data_parallel_rank(with_context_parallel=True) == 0
@@ -293,20 +298,26 @@ class UpdateWeightFromTensor:
             self.args.flush_cache_interval, self.weight_version, getattr(self.args, "update_weight_start_version", 0)
         )
 
+        all_rollout_engines = (
+            [*self.rollout_engines, *self.distributed_rollout_engines]
+            if self.use_distribute
+            else list(self.rollout_engines)
+        )
+
         if self.rank == 0:
             ray.get(
                 [
                     engine.pause_generation.remote(mode="abort" if flush_cache else "in_place")
-                    for engine in self.rollout_engines
+                    for engine in all_rollout_engines
                 ]
             )
             if flush_cache:
-                ray.get([engine.flush_cache.remote() for engine in self.rollout_engines])
+                ray.get([engine.flush_cache.remote() for engine in all_rollout_engines])
             if self.quantization_config and self.quantization_config["quant_method"] in ["compressed-tensors"]:
                 post_process_weights(
                     restore_weights_before_load=True,
                     post_process_quantization=False,
-                    rollout_engines=self.rollout_engines,
+                    rollout_engines=all_rollout_engines,
                 )
         dist.barrier(group=get_gloo_group())
 
@@ -344,9 +355,9 @@ class UpdateWeightFromTensor:
                 post_process_weights(
                     restore_weights_before_load=False,
                     post_process_quantization=True,
-                    rollout_engines=self.rollout_engines,
+                    rollout_engines=all_rollout_engines,
                 )
-            ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
+            ray.get([engine.continue_generation.remote() for engine in all_rollout_engines])
         dist.barrier(group=get_gloo_group())
 
     def _send_hf_params(self, hf_named_tensors) -> tuple[list[ObjectRef], Any]:
