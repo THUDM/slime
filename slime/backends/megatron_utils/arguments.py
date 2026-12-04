@@ -88,6 +88,19 @@ def _is_moe_config(hf_config):
     )
 
 
+def _is_moe_args(args):
+    """Check whether the megatron args describe a mixture-of-experts model."""
+    return any(
+        getattr(args, attr, None)
+        for attr in (
+            "num_experts",
+            "n_routed_experts",
+            "num_local_experts",
+            "moe_ffn_hidden_size",
+        )
+    )
+
+
 def validate_args(args):
     """Run megatron's own validate_args plus slime-specific megatron validations."""
 
@@ -95,10 +108,10 @@ def validate_args(args):
 
     # always use varlen
     args.variable_seq_lengths = True
-    if getattr(args, "moe_token_dispatcher_type", None) == "allgather":
-        logger.info(
+    if getattr(args, "moe_token_dispatcher_type", None) == "allgather" and _is_moe_args(args):
+        logger.warning(
             "--moe-token-dispatcher-type allgather does not support variable sequence length, "
-            "please use alltoall dispatcher instead."
+            "overriding it from 'allgather' to 'alltoall'."
         )
         args.moe_token_dispatcher_type = "alltoall"
 

@@ -788,5 +788,53 @@ def test_update_weight_broadcast_mode_argument_removed(monkeypatch):
         parser.parse_args(["--rollout-batch-size", "1", "--update-weight-broadcast-mode", "flattened-bucket"])
 
 
+import types  # noqa: E402
+
+import logging  # noqa: E402
+
+
+def make_megatron_validate_args(**overrides):
+    values = dict(
+        moe_token_dispatcher_type="allgather",
+        num_experts=None,
+        pipeline_model_parallel_size=1,
+        decoder_first_pipeline_num_layers=None,
+        decoder_last_pipeline_num_layers=None,
+    )
+    values.update(overrides)
+    return types.SimpleNamespace(**values)
+
+
+@pytest.mark.unit
+def test_validate_args_keeps_allgather_dispatcher_for_dense_model(monkeypatch, caplog):
+    """Dense models never instantiate a token dispatcher, so allgather is kept without a warning."""
+    module = load_arguments_module(monkeypatch)
+    args = make_megatron_validate_args()
+
+    with caplog.at_level(logging.WARNING):
+        module.validate_args(args)
+
+    assert args.moe_token_dispatcher_type == "allgather"
+    assert not [record for record in caplog.records if "does not support variable sequence length" in record.getMessage()]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "moe_field",
+    ["num_experts", "n_routed_experts", "num_local_experts", "moe_ffn_hidden_size"],
+)
+def test_validate_args_overrides_allgather_dispatcher_for_moe_model(monkeypatch, caplog, moe_field):
+    """MoE models with the allgather dispatcher are switched to alltoall with a warning."""
+    module = load_arguments_module(monkeypatch)
+    args = make_megatron_validate_args(**{moe_field: 128})
+
+    with caplog.at_level(logging.WARNING):
+        module.validate_args(args)
+
+    assert args.moe_token_dispatcher_type == "alltoall"
+    warning_records = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert any("overriding it from 'allgather' to 'alltoall'" in record.getMessage() for record in warning_records)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
