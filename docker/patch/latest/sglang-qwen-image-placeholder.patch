@@ -1,0 +1,70 @@
+diff --git a/python/sglang/srt/multimodal/processors/qwen_vl.py b/python/sglang/srt/multimodal/processors/qwen_vl.py
+index 44f1793..fb68bc5 100644
+--- a/python/sglang/srt/multimodal/processors/qwen_vl.py
++++ b/python/sglang/srt/multimodal/processors/qwen_vl.py
+@@ -330,6 +330,9 @@ async def preprocess_video(
+
+ # Compatible with Qwen-VL & Qwen-Omni Series
+ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
++    _native_image_regex = re.compile(r"<\|vision_start\|>(?:<\|image_pad\|>)+<\|vision_end\|>")
++    _generate_image_regex = re.compile(_native_image_regex.pattern + r"|<image>")
++
+     supports_transformers_backend = True
+     generates_input_ids_from_raw_prompt = True
+     artifact_modality = Modality.IMAGE
+@@ -393,14 +396,10 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+             self.hf_config.vision_config, "tokens_per_second", None
+         )
+
+-        # Also match the legacy sglang <image> sentinel used by /generate,
+-        # so the artifact fast path can normalize it before build_input_ids.
+         self.mm_tokens = MultimodalSpecialTokens(
+             image_token="<|vision_start|><|image_pad|><|vision_end|>",
+             image_token_id=hf_config.image_token_id,
+-            image_token_regex=re.compile(
+-                r"<\|vision_start\|>(?:<\|image_pad\|>)+<\|vision_end\|>|<image>"
+-            ),
++            image_token_regex=self._generate_image_regex,
+             video_token_id=self.VIDEO_TOKEN_ID,
+             audio_token_id=self.audio_token_id,
+         ).build(_processor)
+@@ -944,13 +943,29 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+             mrope_position_delta=mrope_position_delta.clone(),
+         )
+
++    def _mm_tokens_for_prompt(self, prompt, image_count):
++        tokens = self.mm_tokens
++        if tokens.image_token_regex != self._generate_image_regex:
++            return tokens
++        # A rendered prompt can mention "<image>" in ordinary message text.
++        # Keep the /generate shorthand when attachments still need slots.
++        if isinstance(prompt, list) or (
++            isinstance(prompt, str)
++            and "<image>" in prompt
++            and image_count
++            and len(self._native_image_regex.findall(prompt)) == image_count
++        ):
++            return replace(tokens, image_token_regex=self._native_image_regex, combined_regex=None)
++        return tokens
++
+     def _normalize_prompt_for_fast_path(self, input_text, expected_image_count: int):
+         # Non-string input (list of ints) is already in the pre-tokenized shape
+         # build_input_ids expects; only string prompts need placeholder rewriting.
+         if not isinstance(input_text, str):
+             return input_text
+         native = self.mm_tokens.image_token
+-        normalized, count = self.mm_tokens.image_token_regex.subn(native, input_text)
++        tokens = self._mm_tokens_for_prompt(input_text, expected_image_count)
++        normalized, count = tokens.image_token_regex.subn(native, input_text)
+         if count != expected_image_count:
+             logger.debug(
+                 "Qwen-VL fast path skipped: %d image placeholder(s) in prompt "
+@@ -1016,7 +1031,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+             image_data=image_data,
+             video_data=request_obj.video_data,
+             audio_data=request_obj.audio_data,
+-            multimodal_tokens=self.mm_tokens,
++            multimodal_tokens=self._mm_tokens_for_prompt(input_text, len(image_data or [])),
+         )
+         load_time = time.perf_counter()
+         rid = getattr(request_obj, "rid", "anonymous_rid")
