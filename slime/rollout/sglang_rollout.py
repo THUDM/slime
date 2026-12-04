@@ -15,7 +15,13 @@ from tqdm import tqdm
 from slime.backends.sglang_utils.server_control import abort_servers_until_idle, get_live_router_workers
 from slime.data.transport import discard_rollout_group, publish_rollout_async
 from slime.observability.trace_utils import build_sglang_meta_trace_attrs, trace_function, trace_span
-from slime.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput, finalize_rollout_groups
+from slime.rollout.base_types import (
+    RolloutFnEvalOutput,
+    RolloutFnTrainOutput,
+    finalize_rollout_groups,
+    iter_samples,
+    prepare_retry_group,
+)
 from slime.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter, should_drop_dynamic_filter_output
 from slime.rollout.sample_hooks import apply_rollout_sample_hooks
 from slime.utils.async_utils import AsyncPacer, run
@@ -135,23 +141,30 @@ class GenerateState(metaclass=SingletonMeta):
     def reset(self) -> None:
         self.remaining_batch_size = 0
         self.pendings = set()
+        self.pending_inputs = {}
         self.aborted = False
         self.cancellable_tasks = set()
         self.active_server_generations = 0
 
     def submit_generate_tasks(self, samples: list[list[Sample]]) -> None:
         for group in samples:
-            self.pendings.add(
-                asyncio.create_task(
-                    # submit a group of samples as a single task.
-                    generate_and_rm_group(
-                        self.args,
-                        group,
-                        sampling_params=self.sampling_params.copy(),
-                        evaluation=False,
-                    )
+            retry_group = (
+                [sample if isinstance(sample, list) else copy.deepcopy(sample) for sample in group]
+                if self.args.partial_rollout
+                else None
+            )
+            task = asyncio.create_task(
+                # submit a group of samples as a single task.
+                generate_and_rm_group(
+                    self.args,
+                    group,
+                    sampling_params=self.sampling_params.copy(),
+                    evaluation=False,
                 )
             )
+            self.pendings.add(task)
+            if retry_group is not None:
+                self.pending_inputs[task] = retry_group
         self.remaining_batch_size += len(samples)
 
 
@@ -466,18 +479,27 @@ async def abort(args: Namespace, rollout_id: int) -> list[list[Sample]]:
 
     # make sure all the pending tasks are finished
     count = 0
+    pending_inputs = getattr(state, "pending_inputs", None)
     while state.pendings:
         done, state.pendings = await asyncio.wait(state.pendings, return_when=asyncio.FIRST_COMPLETED)
 
         if not args.partial_rollout:
+            if pending_inputs is not None:
+                for task in done:
+                    pending_inputs.pop(task, None)
             continue
 
         # for partial rollout, collect the partial samples into the data buffer
         for task in done:
+            retry_inputs = pending_inputs.pop(task, None) if pending_inputs is not None else None
             group = task.result()
-            if not any(sample.status == Sample.Status.ABORTED and sample.response_length > 0 for sample in group):
+            if not any(
+                sample.status == Sample.Status.ABORTED and sample.response_length > 0 for sample in iter_samples(group)
+            ):
                 continue
-            for sample in group:
+            if retry_inputs is not None:
+                group = prepare_retry_group(retry_inputs, group)
+            for sample in iter_samples(group):
                 if sample.response and "start_rollout_id" not in sample.metadata:
                     sample.metadata["start_rollout_id"] = rollout_id
             aborted_samples.append(group)
@@ -537,7 +559,10 @@ async def generate_rollout_async(
 
         # wait for the generation to finish
         done, state.pendings = await asyncio.wait(state.pendings, return_when=asyncio.FIRST_COMPLETED)
+        pending_inputs = getattr(state, "pending_inputs", None)
         for task in done:
+            if pending_inputs is not None:
+                pending_inputs.pop(task, None)
             group: list[Sample] = task.result()
 
             if do_print:

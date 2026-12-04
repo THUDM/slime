@@ -528,6 +528,100 @@ def test_partial_abort_buffers_and_resumes_only_aborted_siblings(monkeypatch):
     assert partial.reward == 2.0
 
 
+def test_partial_abort_handles_nested_fanout_groups(monkeypatch):
+    completed_segments = [
+        Sample(index=0, response="turn1", response_length=2, reward=1.0, status=Sample.Status.COMPLETED),
+        Sample(index=0, response="turn2", response_length=3, reward=1.0, status=Sample.Status.COMPLETED),
+    ]
+    flat_input = Sample(index=1, prompt="flat", status=Sample.Status.PENDING)
+    aborted_flat = Sample(index=1, response="partial", response_length=2, status=Sample.Status.ABORTED)
+    original_fanout_input = Sample(index=2, prompt="retry me", status=Sample.Status.PENDING)
+    aborted_segments = [
+        Sample(index=2, response="seg1", response_length=2, status=Sample.Status.COMPLETED),
+        Sample(index=2, response="seg2", response_length=1, status=Sample.Status.ABORTED),
+    ]
+
+    async def exercise():
+        args = SimpleNamespace(
+            partial_rollout=True,
+            mask_offpolicy_in_partial_rollout=False,
+            group_rm=False,
+            custom_generate_function_path="test.retry_fanout",
+            rollout_sample_hook_path=None,
+            sglang_enable_deterministic_inference=False,
+            sglang_speculative_algorithm=False,
+        )
+        state = object.__new__(sglang_rollout.GenerateState)
+        state.args = args
+        state.sampling_params = {"max_new_tokens": 4}
+        state.reset()
+
+        real_generate_and_rm_group = sglang_rollout.generate_and_rm_group
+
+        async def fake_generate_and_rm_group(_args, group, sampling_params, evaluation=False):
+            # Simulate a custom generator mutating its input sample in place before returning.
+            if group[1] is original_fanout_input:
+                group[1].response = "mutated"
+                group[1].status = Sample.Status.ABORTED
+                return [completed_segments, aborted_segments]
+            return [completed_segments, aborted_flat]
+
+        monkeypatch.setattr(sglang_rollout, "generate_and_rm_group", fake_generate_and_rm_group)
+        state.submit_generate_tasks(
+            [
+                [completed_segments, flat_input],
+                [completed_segments, original_fanout_input],
+            ]
+        )
+        assert len(state.pending_inputs) == 2
+
+        monkeypatch.setattr(sglang_rollout, "GenerateState", lambda _args: state)
+        buffered = await sglang_rollout.abort(args, rollout_id=9)
+        assert len(buffered) == 2
+        assert state.pending_inputs == {}
+
+        resumed_fanout = next(g for g in buffered if isinstance(g[1], Sample) and g[1].index == 2)
+        mixed = next(g for g in buffered if g[1] is aborted_flat)
+        assert mixed[0] is completed_segments
+        assert resumed_fanout[0] is completed_segments
+        # Snapshot captured by submit_generate_tasks must preserve the unmutated original input.
+        assert resumed_fanout[1].prompt == "retry me"
+        assert resumed_fanout[1].response == ""
+        assert resumed_fanout[1].status == Sample.Status.PENDING
+        assert all(seg.metadata["start_rollout_id"] == 9 for seg in completed_segments)
+        assert aborted_flat.metadata["start_rollout_id"] == 9
+
+        # The retried fan-out group must be accepted by generate_and_rm_group without ValueError.
+        async def retry_fanout(_args, sample, _sampling_params):
+            assert sample is resumed_fanout[1]
+            return [Sample(index=2, response="fresh", response_length=1, reward=1.0, status=Sample.Status.COMPLETED)]
+
+        async def batched_reward(_args, samples):
+            assert samples == []
+            return []
+
+        monkeypatch.setattr(sglang_rollout, "generate_and_rm_group", real_generate_and_rm_group)
+        monkeypatch.setattr(sglang_rollout, "load_function", lambda _path: retry_fanout)
+        monkeypatch.setattr(sglang_rollout, "batched_async_rm", batched_reward)
+        state.aborted = False
+        state.semaphore = asyncio.Semaphore(2)
+        state.generation_pacer = AsyncPacer()
+        state.dp_rank_context = lambda: nullcontext(None)
+        retried = await real_generate_and_rm_group(args, resumed_fanout, {"max_new_tokens": 4})
+        assert retried[0] is completed_segments
+        assert len(retried[1]) == 1 and retried[1][0].status == Sample.Status.COMPLETED
+
+        # When partial_rollout is disabled, submit_generate_tasks must skip snapshotting.
+        args.partial_rollout = False
+        state.reset()
+        monkeypatch.setattr(sglang_rollout, "generate_and_rm_group", fake_generate_and_rm_group)
+        state.submit_generate_tasks([[completed_segments, flat_input]])
+        assert state.pending_inputs == {}
+        await asyncio.gather(*state.pendings)
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("custom", [False, True])
 def test_generation_pacing_preserves_concurrency_cancellation_and_reuse(monkeypatch, custom):
     async def exercise():
