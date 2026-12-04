@@ -51,7 +51,7 @@ def post_process_rewards(args, samples: list[Sample], **kwargs):
         for reward in raw_rewards
     ]
     teacher_log_probs = [
-        t_log_prob[-response_length:]
+        t_log_prob[-response_length:] if response_length else t_log_prob[:0]
         for t_log_prob, response_length in zip(teacher_log_probs, response_lengths, strict=False)
     ]
 
