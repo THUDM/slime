@@ -47,23 +47,6 @@ hf download --repo-type dataset zhuzilin/aime-2024 \
 
 ## Weight Conversion
 
-Before running weight conversion or training, run the following command:
-
-```bash
-cat > /root/Megatron-LM/megatron/core/dist_checkpointing/strategies/filesystem_async.py <<'EOF'
-import importlib
-import sys
-
-sys.modules[__name__] = importlib.import_module("nvidia_resiliency_ext.checkpointing.async_ckpt.filesystem_async")
-EOF
-```
-
-Otherwise both weight conversion and training fail with:
-
-```text
-ModuleNotFoundError: No module named 'megatron.core.dist_checkpointing.strategies.filesystem_async'
-```
-
 On ROCm, the shared conversion script requires `--use-cpu-initialization` so that model weights are initialized and saved on CPU.
 
 ```bash
