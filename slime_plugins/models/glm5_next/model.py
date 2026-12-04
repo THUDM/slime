@@ -1,5 +1,7 @@
 """Small VLM wrapper, following slime's native Qwen3.5 integration."""
 
+import inspect
+
 import torch
 from megatron.core.models.gpt import GPTModel
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
@@ -18,6 +20,12 @@ class Glm5NextModel(MegatronModule):
         self.post_process = post_process
         self.image_token_id = hf_config.image_token_id
         self.video_token_id = hf_config.video_token_id
+        logit_dtype = getattr(args, "logit_dtype", None)
+        logit_dtype_kwargs = (
+            {"logit_dtype": logit_dtype}
+            if logit_dtype is not None and "logit_dtype" in inspect.signature(GPTModel).parameters
+            else {}
+        )
         self.language_model = GPTModel(
             config=config,
             transformer_layer_spec=spec,
@@ -29,6 +37,7 @@ class Glm5NextModel(MegatronModule):
             share_embeddings_and_output_weights=False,
             position_embedding_type="none",
             vp_stage=vp_stage,
+            **logit_dtype_kwargs,
         )
         self.model = torch.nn.Module()
         if pre_process:
