@@ -103,5 +103,18 @@ def test_raw_generate_image_shorthand(processor):
     assert proc._normalize_prompt_for_fast_path(NATIVE + "<image>", 2) == NATIVE * 2
 
 
+def test_subclass_image_placeholder(processor, monkeypatch):
+    from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
+
+    proc, tokenizer = processor
+    # PaddleOCR-VL replaces the token table after Qwen's constructor returns.
+    native = "<|IMAGE_START|><|IMAGE_PLACEHOLDER|><|IMAGE_END|>"
+    tokens = MultimodalSpecialTokens(image_token=native).build(None)
+    monkeypatch.setattr(proc, "mm_tokens", tokens)
+    ids = tokenizer.encode(native, add_special_tokens=False)
+    assert proc._mm_tokens_for_prompt(ids, 1) is tokens
+    assert proc._normalize_prompt_for_fast_path(native + "<image>", 1) == native + "<image>"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
