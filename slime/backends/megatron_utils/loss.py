@@ -1273,26 +1273,36 @@ def policy_loss_function(
             "total_lengths": total_lengths,
             "response_lengths": response_lengths,
         }
+        if not args.use_tis:
+            # --get-mismatch-metrics alone: pass copies, so a tis_func that edits
+            # its inputs in place cannot change the loss.
+            tis_kwargs["pg_loss"] = pg_loss.detach().clone()
+            for name in ("train_log_probs", "rollout_log_probs", "loss_masks"):
+                tis_kwargs[name] = [tensor.detach().clone() for tensor in tis_kwargs[name]]
 
         if args.custom_tis_function_path is not None:
             tis_func = load_function(args.custom_tis_function_path)
         else:
             tis_func = vanilla_tis_function
-        pg_loss, modified_response_masks, tis_metrics = tis_func(**tis_kwargs)
+        corrected_pg_loss, modified_response_masks, tis_metrics = tis_func(**tis_kwargs)
 
-        # [decouple IS and rejection] Rebuild sum_of_sample_mean with
-        # modified_response_masks for numerator correction (rejected tokens
-        # zeroed in pg_loss). Denominators stay the precomputed per-rollout
-        # totals from ``rollout_mask_sums`` (based on original loss_masks) —
-        # same normalizer as the outer reducer, so pg_loss and the rest of the
-        # reported metrics live in the same per-rollout-mean space.
-        sum_of_sample_mean = get_sum_of_sample_mean(
-            total_lengths,
-            response_lengths,
-            modified_response_masks,
-            batch["rollout_mask_sums"],
-            args.calculate_per_token_loss,
-        )
+        # --get-mismatch-metrics alone only reports metrics: keep the loss and
+        # masks even if a custom tis_func reweights or masks them.
+        if args.use_tis:
+            pg_loss = corrected_pg_loss
+            # [decouple IS and rejection] Rebuild sum_of_sample_mean with
+            # modified_response_masks for numerator correction (rejected tokens
+            # zeroed in pg_loss). Denominators stay the precomputed per-rollout
+            # totals from ``rollout_mask_sums`` (based on original loss_masks) —
+            # same normalizer as the outer reducer, so pg_loss and the rest of the
+            # reported metrics live in the same per-rollout-mean space.
+            sum_of_sample_mean = get_sum_of_sample_mean(
+                total_lengths,
+                response_lengths,
+                modified_response_masks,
+                batch["rollout_mask_sums"],
+                args.calculate_per_token_loss,
+            )
 
     sc_terms = {}
     if use_score_centering:
@@ -1308,7 +1318,7 @@ def policy_loss_function(
     if getattr(args, "custom_pg_loss_reducer_function_path", None) is not None:
         custom_pg_loss_reducer_func = load_function(args.custom_pg_loss_reducer_function_path)
         # Determine which loss_masks to use for pg_loss reducer
-        pg_loss_masks = modified_response_masks if (args.get_mismatch_metrics or args.use_tis) else batch["loss_masks"]
+        pg_loss_masks = modified_response_masks if args.use_tis else batch["loss_masks"]
         pg_loss_reducer = custom_pg_loss_reducer_func(
             total_lengths, response_lengths, pg_loss_masks, args.calculate_per_token_loss
         )
