@@ -479,19 +479,16 @@ async def abort(args: Namespace, rollout_id: int) -> list[list[Sample]]:
 
     # make sure all the pending tasks are finished
     count = 0
-    pending_inputs = getattr(state, "pending_inputs", None)
+    pending_inputs = getattr(state, "pending_inputs", {})
     while state.pendings:
         done, state.pendings = await asyncio.wait(state.pendings, return_when=asyncio.FIRST_COMPLETED)
 
         if not args.partial_rollout:
-            if pending_inputs is not None:
-                for task in done:
-                    pending_inputs.pop(task, None)
             continue
 
         # for partial rollout, collect the partial samples into the data buffer
         for task in done:
-            retry_inputs = pending_inputs.pop(task, None) if pending_inputs is not None else None
+            retry_inputs = pending_inputs.pop(task, None)
             group = task.result()
             if not any(
                 sample.status == Sample.Status.ABORTED and sample.response_length > 0 for sample in iter_samples(group)
@@ -504,6 +501,7 @@ async def abort(args: Namespace, rollout_id: int) -> list[list[Sample]]:
                     sample.metadata["start_rollout_id"] = rollout_id
             aborted_samples.append(group)
             count += len(group)
+    pending_inputs.clear()
 
     if args.partial_rollout:
         logger.info(f"Collected {count} partial samples into the data buffer")
@@ -559,10 +557,9 @@ async def generate_rollout_async(
 
         # wait for the generation to finish
         done, state.pendings = await asyncio.wait(state.pendings, return_when=asyncio.FIRST_COMPLETED)
-        pending_inputs = getattr(state, "pending_inputs", None)
+        pending_inputs = getattr(state, "pending_inputs", {})
         for task in done:
-            if pending_inputs is not None:
-                pending_inputs.pop(task, None)
+            pending_inputs.pop(task, None)
             group: list[Sample] = task.result()
 
             if do_print:
