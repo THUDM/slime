@@ -11,6 +11,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from slime.backends.sglang_utils.server_control import unregister_worker
 from slime.backends.sglang_utils.sglang_config import ServerGroupConfig
 from slime.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, add_default_ray_env_vars
+from slime.utils.cleanup import Cleanup
 
 logger = logging.getLogger(__name__)
 
@@ -39,8 +40,10 @@ def reset_weights_update_groups(groups, *, timeout):
         except Exception as error:
             logger.warning("Retiring unresponsive engine before trainer reset: %s", error)
             unresponsive.add((group_index, engine_id))
-    for group_index, engine_id in sorted(unresponsive):
-        groups[group_index].retire_engine(engine_id, timeout=timeout)
+    # Retire every failed engine before raising the first retire error.
+    with Cleanup() as cleanup:
+        for group_index, engine_id in sorted(unresponsive):
+            cleanup.run("retire unresponsive engine", groups[group_index].retire_engine, engine_id, timeout=timeout)
 
     resets = {
         engine.reset_weights_update_groups.remote(): (group_index, index // group.nodes_per_engine)
@@ -57,8 +60,11 @@ def reset_weights_update_groups(groups, *, timeout):
         except Exception as error:
             logger.warning("Retiring engine %s after trainer reset failed: %s", engine, error)
             failed.add(engine)
-    for group_index, engine_id in sorted(failed):
-        groups[group_index].retire_engine(engine_id, timeout=timeout)
+    with Cleanup() as cleanup:
+        for group_index, engine_id in sorted(failed):
+            cleanup.run(
+                "retire engine after failed reset", groups[group_index].retire_engine, engine_id, timeout=timeout
+            )
 
 
 @dataclasses.dataclass
@@ -113,14 +119,21 @@ class ServerGroup:
                 if self.needs_offload:
                     # Shared-GPU training must wait for confirmed server exit;
                     # failed or timed-out shutdown must stop the handoff.
-                    ray.get(shutdowns, timeout=timeout)
+                    ray.wait(shutdowns, num_returns=len(shutdowns), timeout=timeout)
+                    for shutdown in shutdowns:
+                        try:
+                            ray.get(shutdown, timeout=0)
+                        except ray.exceptions.ActorDiedError as error:
+                            # The server exits with its dead actor (parent-death signal).
+                            logger.warning("Engine actor died before shutdown; its server exits with it: %s", error)
                 else:
                     ray.wait(shutdowns, num_returns=len(shutdowns), timeout=timeout)
         finally:
             for engine in engines:
                 if engine is not None:
                     ray.kill(engine, no_restart=True)
-        self.all_engines[first : first + self.nodes_per_engine] = [None] * self.nodes_per_engine
+            # A killed handle never serves again; only an empty slot is recovered.
+            self.all_engines[first : first + self.nodes_per_engine] = [None] * self.nodes_per_engine
 
     def parallel_config(self) -> dict[str, Any]:
         """Return the SGLang parallel args that affect rank-local expert routing."""
