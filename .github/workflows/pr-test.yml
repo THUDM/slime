@@ -276,6 +276,11 @@ jobs:
               "test_file": "test_glm52_layerwise_zero_e2e.py"
             },
             {
+              "num_gpus": 8,
+              "test_file": "test_nemotron35_super_vl_proxy_e2e.py",
+              "timeout_minutes": 45
+            },
+            {
               "enable_eval": "0",
               "num_gpus": 8,
               "test_file": "test_qwen3_30B_A3B.py",
@@ -973,6 +978,24 @@ jobs:
                 },
                 {
                   "num_gpus": 0,
+                  "test_file": "utils/test_megatron_server_startup.py"
+                },
+                {
+                  "num_gpus": 0,
+                  "test_file": "utils/test_megatron_server_update.py"
+                },
+                {
+                  "num_gpus": 0,
+                  "test_file": "utils/test_megatron_server_ledger.py"
+                }
+              ]
+            },
+            {
+              "shard": "cpu-3",
+              "straw": false,
+              "tests": [
+                {
+                  "num_gpus": 0,
                   "test_file": "test_dp_schedule.py"
                 },
                 {
@@ -982,13 +1005,7 @@ jobs:
                 {
                   "num_gpus": 0,
                   "test_file": "test_train_data_utils.py"
-                }
-              ]
-            },
-            {
-              "shard": "cpu-3",
-              "straw": false,
-              "tests": [
+                },
                 {
                   "num_gpus": 0,
                   "test_file": "test_rollout_data_utils.py"
@@ -1004,7 +1021,13 @@ jobs:
                 {
                   "num_gpus": 0,
                   "test_file": "test_metric_report_dist.py"
-                },
+                }
+              ]
+            },
+            {
+              "shard": "cpu-4",
+              "straw": false,
+              "tests": [
                 {
                   "num_gpus": 0,
                   "test_file": "test_loss_cp_invariance.py"
@@ -1016,13 +1039,7 @@ jobs:
                 {
                   "num_gpus": 0,
                   "test_file": "test_logprob_response_spans.py"
-                }
-              ]
-            },
-            {
-              "shard": "cpu-4",
-              "straw": false,
-              "tests": [
+                },
                 {
                   "num_gpus": 0,
                   "test_file": "observability/test_trace_utils.py"
@@ -1038,10 +1055,20 @@ jobs:
                 {
                   "num_gpus": 0,
                   "test_file": "test_cispo_loss.py"
-                },
+                }
+              ]
+            },
+            {
+              "shard": "cpu-5",
+              "straw": false,
+              "tests": [
                 {
                   "num_gpus": 0,
                   "test_file": "test_policy_loss.py"
+                },
+                {
+                  "num_gpus": 0,
+                  "test_file": "test_mismatch_metrics_loss.py"
                 },
                 {
                   "num_gpus": 0,
@@ -1050,13 +1077,7 @@ jobs:
                 {
                   "num_gpus": 0,
                   "test_file": "test_ppo_logprob_entropy.py"
-                }
-              ]
-            },
-            {
-              "shard": "cpu-5",
-              "straw": false,
-              "tests": [
+                },
                 {
                   "num_gpus": 0,
                   "test_file": "test_discounted_returns.py"
@@ -1068,7 +1089,13 @@ jobs:
                 {
                   "num_gpus": 0,
                   "test_file": "test_rm_f1.py"
-                },
+                }
+              ]
+            },
+            {
+              "shard": "cpu-6",
+              "straw": false,
+              "tests": [
                 {
                   "num_gpus": 0,
                   "test_file": "test_rm_gpqa.py"
@@ -1084,13 +1111,7 @@ jobs:
                 {
                   "num_gpus": 0,
                   "test_file": "test_rm_deepscaler.py"
-                }
-              ]
-            },
-            {
-              "shard": "cpu-6",
-              "straw": false,
-              "tests": [
+                },
                 {
                   "num_gpus": 0,
                   "test_file": "test_sample.py"
@@ -1102,7 +1123,13 @@ jobs:
                 {
                   "num_gpus": 0,
                   "test_file": "test_docs_consistency.py"
-                },
+                }
+              ]
+            },
+            {
+              "shard": "cpu-7",
+              "straw": false,
+              "tests": [
                 {
                   "num_gpus": 0,
                   "test_file": "test_process_rollout_data.py"
@@ -1118,13 +1145,7 @@ jobs:
                 {
                   "num_gpus": 0,
                   "test_file": "test_fully_async_rollout.py"
-                }
-              ]
-            },
-            {
-              "shard": "cpu-7",
-              "straw": false,
-              "tests": [
+                },
                 {
                   "num_gpus": 0,
                   "test_file": "test_pipeline_rl.py"
@@ -1136,7 +1157,13 @@ jobs:
                 {
                   "num_gpus": 0,
                   "test_file": "test_disk_delta_checkpoint_index.py"
-                },
+                }
+              ]
+            },
+            {
+              "shard": "cpu-8",
+              "straw": false,
+              "tests": [
                 {
                   "num_gpus": 0,
                   "test_file": "test_rollout_buffer_order.py"
@@ -1147,18 +1174,16 @@ jobs:
                 },
                 {
                   "num_gpus": 0,
+                  "test_file": "test_http_post_retry.py"
+                },
+                {
+                  "num_gpus": 0,
                   "test_file": "test_sglang_runtime.py"
                 },
                 {
                   "num_gpus": 0,
                   "test_file": "test_cuda_stack_offload.py"
-                }
-              ]
-            },
-            {
-              "shard": "cpu-8",
-              "straw": false,
-              "tests": [
+                },
                 {
                   "num_gpus": 0,
                   "test_file": "test_optional_straw.py"
@@ -1166,7 +1191,13 @@ jobs:
                 {
                   "num_gpus": 0,
                   "test_file": "test_rollout_sample_hooks.py"
-                },
+                }
+              ]
+            },
+            {
+              "shard": "cpu-9",
+              "straw": false,
+              "tests": [
                 {
                   "num_gpus": 0,
                   "test_file": "test_hf_to_megatron.py"
@@ -1186,13 +1217,7 @@ jobs:
                 {
                   "num_gpus": 0,
                   "test_file": "test_reloadable_process_group_world.py"
-                }
-              ]
-            },
-            {
-              "shard": "cpu-9",
-              "straw": false,
-              "tests": [
+                },
                 {
                   "num_gpus": 0,
                   "test_file": "test_reloadable_process_group_memory_check.py"
@@ -1200,7 +1225,13 @@ jobs:
                 {
                   "num_gpus": 0,
                   "test_file": "test_reloadable_process_group_megatron_bindings.py"
-                },
+                }
+              ]
+            },
+            {
+              "shard": "cpu-10",
+              "straw": false,
+              "tests": [
                 {
                   "num_gpus": 0,
                   "test_file": "test_placement_group.py"
@@ -1220,13 +1251,7 @@ jobs:
                 {
                   "num_gpus": 0,
                   "test_file": "test_expert_routing.py"
-                }
-              ]
-            },
-            {
-              "shard": "cpu-10",
-              "straw": false,
-              "tests": [
+                },
                 {
                   "num_gpus": 0,
                   "test_file": "test_glm5_indexer_short_context.py"
@@ -1234,7 +1259,13 @@ jobs:
                 {
                   "num_gpus": 0,
                   "test_file": "test_glm5_next_ops.py"
-                },
+                }
+              ]
+            },
+            {
+              "shard": "cpu-11",
+              "straw": false,
+              "tests": [
                 {
                   "num_gpus": 0,
                   "test_file": "test_model_provider_freeze.py"
@@ -1254,13 +1285,7 @@ jobs:
                 {
                   "num_gpus": 0,
                   "test_file": "utils/test_hf_checkpoint_saver.py"
-                }
-              ]
-            },
-            {
-              "shard": "cpu-11",
-              "straw": false,
-              "tests": [
+                },
                 {
                   "num_gpus": 0,
                   "test_file": "utils/test_loss_mask_type_qwen35.py"
@@ -1268,7 +1293,13 @@ jobs:
                 {
                   "num_gpus": 0,
                   "test_file": "plugin_contracts/test_plugin_rollout_contracts.py"
-                },
+                }
+              ]
+            },
+            {
+              "shard": "cpu-12",
+              "straw": false,
+              "tests": [
                 {
                   "num_gpus": 0,
                   "test_file": "plugin_contracts/test_plugin_runtime_hook_contracts.py"
@@ -1623,6 +1654,11 @@ jobs:
             {
               "num_gpus": 8,
               "test_file": "test_glm52_layerwise_zero_e2e.py"
+            },
+            {
+              "num_gpus": 8,
+              "test_file": "test_nemotron35_super_vl_proxy_e2e.py",
+              "timeout_minutes": 45
             },
             {
               "enable_eval": "0",

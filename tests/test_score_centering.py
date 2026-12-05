@@ -610,7 +610,7 @@ def test_full_argument_validation_accepts_sc_tis_with_rollout_logprobs(monkeypat
 def test_shared_weight_rule_preserves_legacy_callbacks(mode):
     from slime.backends.megatron_utils.loss import icepop_function, vanilla_tis_function
 
-    a = args(tis_clip_low=0.5, tis_clip=2.0)
+    a = args(tis_clip_low=0.5, tis_clip=2.0, use_tis=True)
     ratios = torch.tensor([0.1, 0.5, 1.0, 2.0, 5.0])
     old, sampler = ratios.log() - 3, torch.full_like(ratios, -3)
     actual_ratios = (old - sampler).exp()
