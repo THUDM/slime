@@ -164,16 +164,52 @@ def first_fit_pack(total_lengths, max_tokens_per_bin):
     an oversized sample lands alone in its own bin with sum equal to its length.
     """
     bins: list[list[int]] = []
-    bin_sums: list[int] = []
+    free_capacity: list[int] = []
+    # Linear scan is cheaper when there are few bins. Build the index only
+    # once it can amortize the cost, keeping the original first-fit order.
     for idx, length in enumerate(total_lengths):
-        for j in range(len(bins)):
-            if bin_sums[j] + length <= max_tokens_per_bin:
+        for j, capacity in enumerate(free_capacity):
+            if capacity >= length:
                 bins[j].append(idx)
-                bin_sums[j] += length
+                free_capacity[j] -= length
                 break
         else:
             bins.append([idx])
-            bin_sums.append(length)
+            free_capacity.append(max_tokens_per_bin - length)
+            if len(bins) == 128:
+                break
+    else:
+        return bins
+
+    # Each internal node stores the largest free capacity below it.
+    leaf_count = 1 << (len(total_lengths) - 1).bit_length()
+    free = [float("-inf")] * (leaf_count * 2)
+    free[leaf_count : leaf_count + len(bins)] = free_capacity
+    for node in range(leaf_count - 1, 0, -1):
+        free[node] = max(free[2 * node], free[2 * node + 1])
+
+    first_unpacked = idx + 1
+    for idx in range(first_unpacked, len(total_lengths)):
+        length = total_lengths[idx]
+        if free[1] >= length:
+            node = 1
+            while node < leaf_count:
+                node *= 2
+                if free[node] < length:
+                    node += 1
+            bins[node - leaf_count].append(idx)
+            free[node] -= length
+        else:
+            node = leaf_count + len(bins)
+            bins.append([idx])
+            free[node] = max_tokens_per_bin - length
+
+        while node > 1:
+            node //= 2
+            capacity = max(free[2 * node], free[2 * node + 1])
+            if free[node] == capacity:
+                break
+            free[node] = capacity
     return bins
 
 

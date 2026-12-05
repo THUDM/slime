@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from slime.utils.dp_schedule import build_dp_schedule
+from slime.utils.seqlen_balancing import first_fit_pack
 
 
 NUM_GPUS = 0
@@ -324,3 +325,20 @@ def test_rejects_when_fewer_rollouts_than_gbs():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+@pytest.mark.parametrize("lengths", [[], [0, 20, 4], [7] * 127 + [11, 4, 3, 7, 20, 10, 0] * 64])
+def test_first_fit_preserves_linear_bin_order(lengths):
+    expected: list[list[int]] = []
+    remaining: list[int] = []
+    for idx, length in enumerate(lengths):
+        for j, capacity in enumerate(remaining):
+            if capacity >= length:
+                expected[j].append(idx)
+                remaining[j] -= length
+                break
+        else:
+            expected.append([idx])
+            remaining.append(10 - length)
+
+    assert first_fit_pack(lengths, 10) == expected
