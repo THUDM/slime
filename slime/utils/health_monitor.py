@@ -142,7 +142,9 @@ class RolloutHealthMonitor:
                 return
             if not force:
                 with self._schedule:
-                    if self._pause_event.is_set() or (scheduled_at is not None and scheduled_at != self._next_check_at):
+                    if self._pause_event.is_set() or (
+                        scheduled_at is not None and scheduled_at != self._next_check_at
+                    ):
                         return
             retire_error = None
             if force:
