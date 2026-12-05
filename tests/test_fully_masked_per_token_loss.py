@@ -63,7 +63,11 @@ class TestFullyMaskedPerTokenLoss(unittest.TestCase):
 
         def metric(*reports):
             return reduce_metrics(
-                list(reports), calculate_per_token_loss=True, step_global_batch_size=2, cp_size=1, dp_with_cp_group=None
+                list(reports),
+                calculate_per_token_loss=True,
+                step_global_batch_size=2,
+                cp_size=1,
+                dp_with_cp_group=None,
             )["loss"]
 
         valid, masked = torch.ones(2), torch.zeros(3)
