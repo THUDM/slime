@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import pytest
 
+from slime.rollout.rm_hub.deepscaler import get_deepscaler_rule_based_reward
 from slime.rollout.rm_hub.math_utils import (
     _strip_string,
     extract_answer,
@@ -188,6 +189,24 @@ def test_grade_answer_mathd_canonical_equivalences(given, gt):
 @pytest.mark.unit
 def test_grade_answer_mathd_rejects_different():
     assert grade_answer_mathd("42", "43") is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("unit", [r"\text{ cm}", r"\text{ apples}", r"\text{ cm}^2", r"\text{ m}^{3}"])
+def test_grade_answer_verl_strips_right_units(unit):
+    assert grade_answer_verl(rf"\boxed{{5 {unit}}}", "5") is True
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "hedged",
+    [r"5 \text{ or } 6", r"5\text{ or }6", r"5 \text{ and } 60", r"5 \text{ (or maybe 6)}"],
+)
+def test_grade_answer_verl_rejects_hedged_answers(hedged):
+    """Text followed by another number is not a unit: stripping it would grade
+    ``5 or 6`` as the first candidate and reward hedging."""
+    assert grade_answer_verl(rf"\boxed{{{hedged}}}", "5") is False
+    assert get_deepscaler_rule_based_reward(rf"</think>\boxed{{{hedged}}}", "5") == 0
 
 
 # ---------------------------------------------------------------------------
