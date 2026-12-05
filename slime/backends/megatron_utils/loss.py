@@ -1273,6 +1273,12 @@ def policy_loss_function(
             "total_lengths": total_lengths,
             "response_lengths": response_lengths,
         }
+        if not args.use_tis:
+            # --get-mismatch-metrics alone: pass copies, so a tis_func that edits
+            # its inputs in place cannot change the loss.
+            tis_kwargs["pg_loss"] = pg_loss.detach().clone()
+            for name in ("train_log_probs", "rollout_log_probs", "loss_masks"):
+                tis_kwargs[name] = [tensor.detach().clone() for tensor in tis_kwargs[name]]
 
         if args.custom_tis_function_path is not None:
             tis_func = load_function(args.custom_tis_function_path)

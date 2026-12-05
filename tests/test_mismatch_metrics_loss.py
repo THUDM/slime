@@ -76,6 +76,14 @@ def tis_function_ignoring_use_tis(args, *, pg_loss, train_log_probs, rollout_log
     return pg_loss * 2.0, masks, {"custom_log_ratio": log_ratio.detach()}
 
 
+def tis_function_editing_inputs_in_place(args, *, pg_loss, loss_masks, **kwargs):
+    """A custom TIS function that reweights pg_loss and masks tokens in place, whether or not --use-tis is set."""
+    pg_loss.mul_(2.0)
+    for mask in loss_masks:
+        mask[0] = 0
+    return pg_loss, loss_masks, {}
+
+
 def mean_reducer(total_lengths, response_lengths, loss_masks, calculate_per_token_loss):
     from slime.backends.megatron_utils.cp_utils import get_sum_of_sample_mean
 
@@ -179,6 +187,39 @@ def test_mismatch_metrics_ignore_custom_tis_loss_and_masks(reducer_path, monkeyp
     # The same function still corrects the loss once --use-tis is on.
     assert not torch.equal(tis_loss, base_loss)
     assert not torch.equal(tis_grad, base_grad)
+
+
+def test_mismatch_metrics_ignore_in_place_edits_of_tis_inputs(monkeypatch):
+    """A custom TIS function that edits pg_loss and loss_masks in place must not change the loss under
+    --get-mismatch-metrics alone."""
+    from megatron.core import mpu
+
+    from slime.backends.megatron_utils import loss as loss_module
+    from slime.backends.megatron_utils.cp_utils import get_sum_of_sample_mean
+
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_group", lambda: None, raising=False)
+    monkeypatch.setattr(mpu, "get_context_parallel_world_size", lambda: 1, raising=False)
+    monkeypatch.setattr(mpu, "get_context_parallel_rank", lambda: 0, raising=False)
+    logits = torch.randn(1, 16, 12)
+    tis_path = f"{__name__}.tis_function_editing_inputs_in_place"
+
+    def run(**overrides):
+        batch = make_batch()
+        reducer = get_sum_of_sample_mean(
+            batch["total_lengths"], batch["response_lengths"], batch["loss_masks"], batch["rollout_mask_sums"]
+        )
+        leaf = logits.clone().requires_grad_()
+        loss, reported = loss_module.policy_loss_function(make_args(**overrides), batch, leaf, reducer)
+        return loss, torch.autograd.grad(loss, leaf)[0], reported, batch
+
+    base_loss, base_grad, base_reported, _ = run()
+    loss, grad, reported, batch = run(get_mismatch_metrics=True, custom_tis_function_path=tis_path)
+
+    torch.testing.assert_close(loss, base_loss, rtol=0, atol=0)
+    torch.testing.assert_close(grad, base_grad, rtol=0, atol=0)
+    torch.testing.assert_close(reported["pg_loss"], base_reported["pg_loss"], rtol=0, atol=0)
+    for mask, expected in zip(batch["loss_masks"], make_batch()["loss_masks"], strict=True):
+        assert torch.equal(mask, expected)
 
 
 if __name__ == "__main__":
