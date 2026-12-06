@@ -177,6 +177,28 @@ def test_is_correct_minerva_takes_last_answer_match():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("solution_str", "gt", "expected_correct", "expected_pred"),
+    [
+        ("Reasoning...\n\nAnswer: 16", "16", True, "16"),
+        ("Reasoning...\n\n**Answer:** 16", "16", True, "16"),
+        ("Reasoning...\n\n**answer :** 16", "16", True, "16"),
+        ("Reasoning...\n\n**Answer:**\n\n16", "16", True, "16"),
+        ("Reasoning...\n\n**Answer**: 16", "16", True, "16"),
+        ("Reasoning...\n\n**Answer:** 15", "16", False, "15"),
+        ("The answer is \\boxed{16}\n\n**Answer:**", "16", False, "[INVALID]"),
+    ],
+)
+def test_is_correct_minerva_bold_answer_label(solution_str, gt, expected_correct, expected_pred):
+    """A bold Markdown label must not leak its closing ``**`` into the
+    extracted answer (``**Answer:** 16`` used to give ``**16``)."""
+    correct, pred = is_correct_minerva(solution_str, gt)
+    assert correct is expected_correct
+    assert pred == expected_pred
+    assert compute_score(solution_str, gt)["score"] == (1.0 if expected_correct else -1.0)
+
+
+@pytest.mark.unit
 def test_is_correct_minerva_no_answer_marker_is_invalid():
     """No ``Answer: ...`` in text → ``[INVALID]`` sentinel → mismatch."""
     correct, _ = is_correct_minerva("just a number 42", "42")
