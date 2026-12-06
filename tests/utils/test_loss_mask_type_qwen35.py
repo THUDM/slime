@@ -149,6 +149,48 @@ class FakeQwen35Tokenizer:
         return last_query_index
 
 
+class FakeQwen25Tokenizer:
+    """A tiny char-level tokenizer that models the Qwen2.5 chat template used by the `qwen` loss mask type.
+
+    It adds a default system prompt when the first message is not a system message
+    and wraps consecutive tool responses in a single user turn.
+    """
+
+    default_system = "DEFAULT_SYSTEM"
+
+    def __call__(self, text, add_special_tokens=False):
+        return {"input_ids": [ord(ch) for ch in text]}
+
+    def decode(self, token_ids):
+        return "".join(chr(token_id) for token_id in token_ids)
+
+    def get_added_vocab(self):
+        return {}
+
+    def apply_chat_template(self, messages, tokenize=True, tools=None, add_generation_prompt=False, **kwargs):
+        rendered = ""
+        if messages[0]["role"] != "system":
+            rendered += f"<|im_start|>system\n{self.default_system}<|im_end|>\n"
+
+        for index, message in enumerate(messages):
+            if message["role"] == "tool":
+                if index == 0 or messages[index - 1]["role"] != "tool":
+                    rendered += "<|im_start|>user"
+                rendered += f"\n<tool_response>\n{message['content']}\n</tool_response>"
+                if index == len(messages) - 1 or messages[index + 1]["role"] != "tool":
+                    rendered += "<|im_end|>\n"
+                continue
+
+            rendered += f"<|im_start|>{message['role']}\n{message['content']}"
+            for tool_call in message.get("tool_calls") or []:
+                rendered += f"\n<tool_call>\n{tool_call['function']['name']}\n</tool_call>"
+            rendered += "<|im_end|>\n"
+
+        if add_generation_prompt:
+            rendered += "<|im_start|>assistant\n"
+        return [ord(ch) for ch in rendered] if tokenize else rendered
+
+
 def test_qwen3_and_qwen3_5_match_on_single_turn_qwen35_data():
     tokenizer = FakeQwen35Tokenizer()
     messages = [
@@ -265,6 +307,33 @@ def test_qwen3_matches_full_template_for_consecutive_tool_responses():
 
     assert token_ids == expected_token_ids
     assert loss_mask == expected_loss_mask
+
+
+def test_qwen_matches_full_template_for_consecutive_tool_responses():
+    tokenizer = FakeQwen25Tokenizer()
+    messages = [
+        {"role": "user", "content": "USER"},
+        {
+            "role": "assistant",
+            "content": "CALL",
+            "tool_calls": [
+                {"function": {"name": "terminal", "arguments": {"command": "cat a.py"}}},
+                {"function": {"name": "terminal", "arguments": {"command": "cat b.py"}}},
+            ],
+        },
+        {"role": "tool", "content": "CONTENTS_A"},
+        {"role": "tool", "content": "CONTENTS_B"},
+        {"role": "assistant", "content": "DONE"},
+    ]
+
+    generator = MultiTurnLossMaskGenerator(tokenizer, tokenizer_type="qwen")
+    token_ids, loss_mask = generator.get_loss_mask(messages)
+
+    assert token_ids == tokenizer.apply_chat_template(messages, tokenize=True)
+    assert generator.get_text_from_loss_mask(token_ids, loss_mask) == [
+        "CALL\n<tool_call>\nterminal\n</tool_call>\n<tool_call>\nterminal\n</tool_call><|im_end|>\n",
+        "DONE<|im_end|>\n",
+    ]
 
 
 if __name__ == "__main__":
