@@ -187,7 +187,8 @@ def is_correct_minerva(
     gt: str,
     gt_need_extract: bool = False,
     # Bold labels (`**Answer:** 16`, `**Answer**: 16`) consume their own closing `**`.
-    answer_pattern: str = r"(?i)(?:\*\*Answer(?:\*\*\s*:|\s*:\*\*)|(?<!\*)Answer\s*:)\s*([^\n]+)",
+    # Plain labels can occur inside Markdown; do not consume an empty label's closing stars as its answer.
+    answer_pattern: str = r"(?i)(?:\*\*Answer(?:\*\*\s*:|\s*:\*\*)|Answer\s*:(?!\*\*\s*(?:$|<)))\s*([^\n]+)",
 ) -> tuple[bool, str]:
     """Check if the solution is correct according to Minerva criteria.
 
