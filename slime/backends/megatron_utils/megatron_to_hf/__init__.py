@@ -9,7 +9,7 @@ from .nemotron_h import convert_nemotron_h_to_hf
 from .nemotron_h_vl import convert_nemotron_h_vl_to_hf
 from .processors import quantize_params, remove_padding
 from .qwen2 import convert_qwen2_to_hf
-from .qwen3_5 import convert_qwen3_5_to_hf
+from .qwen3_5 import _is_qwen3_5_model_name, convert_qwen3_5_to_hf
 from .qwen3_next import convert_qwen3_next_to_hf
 from .qwen3_vl import convert_qwen3vl_to_hf
 from .qwen3moe import convert_qwen3moe_to_hf
@@ -38,7 +38,7 @@ _cached_tensors = {}
 
 # TODO optimize code details
 def _convert_to_hf_core(args, model_name, name, param):
-    model_name = model_name.lower().replace("_", "").replace("-", "")
+    model_name = model_name.lower().replace("_", "").replace("-", "").replace(".", "")
     if "nemotron" in model_name:
         # VL members must be recognized before the plain one: `nemotron_h_omni`
         # squashes to a name that still contains "nemotron", so it would
@@ -62,7 +62,7 @@ def _convert_to_hf_core(args, model_name, name, param):
         converted_named_tensors = convert_glm4_to_hf(args, name, param)
     elif "qwen3next" in model_name:
         converted_named_tensors = convert_qwen3_next_to_hf(args, name, param)
-    elif "qwen35" in model_name:
+    elif _is_qwen3_5_model_name(model_name):
         converted_named_tensors = convert_qwen3_5_to_hf(args, name, param)
     elif "qwen3vl" in model_name:
         converted_named_tensors = convert_qwen3vl_to_hf(args, name, param)

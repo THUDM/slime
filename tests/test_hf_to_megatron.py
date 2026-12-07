@@ -30,6 +30,7 @@ from slime.backends.megatron_utils.hf_to_megatron.qwen import (
     qwen_hf_tensor,
     qwen_moe_hf_tensor,
 )
+from slime.backends.megatron_utils.hf_to_megatron.qwen3_5 import qwen3_5_hf_tensor
 from slime.backends.megatron_utils.hf_to_megatron.qwen3_next import qwen3_next_hf_tensor
 from slime.backends.megatron_utils.megatron_to_hf import _convert_to_hf_core, convert_to_hf
 from slime.backends.megatron_utils.megatron_to_hf.deepseekv3 import convert_deepseekv3_to_hf
@@ -231,11 +232,12 @@ def test_hf_and_megatron_mappings_round_trip(loader, exporter, model_type, name,
         ("deepseek_v3", "model.layers.3"),
         ("glm4_moe", "model.layers.3"),
         ("qwen3_next", "mtp.layers.1"),
+        ("qwen3_5", "mtp.layers.1"),
         ("qwen3_5_moe", "mtp.layers.1"),
     ],
 )
 def test_mtp_live_module_names_export_and_load(model_type, hf_prefix, mtp_module, component, shape, hf_suffixes):
-    if model_type == "qwen3_next" and component.endswith(".weight"):
+    if model_type in ("qwen3_next", "qwen3_5_moe") and component.endswith(".weight"):
         component = component.replace("mlp.", "mlp.experts.") + "3"
         hf_suffixes = [suffix.replace("mlp.", "mlp.experts.3.") for suffix in hf_suffixes]
     parameter = torch.arange(torch.tensor(shape).prod()).reshape(shape)
@@ -452,6 +454,124 @@ def test_reader_dequantizes_block_scaled_fp8(tmp_path):
 
     assert loaded.dtype == torch.bfloat16
     assert torch.equal(loaded, weight.to(torch.bfloat16) * 2)
+
+
+@pytest.mark.unit
+def test_qwen35_moe_loads_3d_bf16_routed_experts():
+    gate_up = torch.arange(4 * 6 * 8, dtype=torch.bfloat16).reshape(4, 6, 8)
+    down = torch.arange(4 * 8 * 3, dtype=torch.bfloat16).reshape(4, 8, 3)
+    reader_3d = Reader(
+        **{
+            "model.language_model.layers.2.mlp.experts.gate_up_proj": gate_up,
+            "model.language_model.layers.2.mlp.experts.down_proj": down,
+        }
+    )
+    cfg = _config("qwen3_5_moe")
+    assert torch.equal(
+        qwen3_5_hf_tensor("module.module.decoder.layers.2.mlp.experts.linear_fc1", reader_3d, cfg),
+        gate_up,
+    )
+    assert torch.equal(
+        qwen3_5_hf_tensor("module.module.decoder.layers.2.mlp.experts.linear_fc1.weight3", reader_3d, cfg),
+        gate_up[3],
+    )
+    assert torch.equal(
+        qwen3_5_hf_tensor("module.module.decoder.layers.2.mlp.experts.linear_fc2.weight1", reader_3d, cfg),
+        down[1],
+    )
+
+
+@pytest.mark.unit
+def test_qwen35_moe_loads_2d_fp8_routed_experts(tmp_path):
+    cfg = _config("qwen3_5_moe")
+    # Official Qwen3.5-*-FP8 checkpoints store per-expert 2D FP8 weights + weight_scale_inv.
+    gate_fp8 = torch.ones((128, 128), dtype=torch.float8_e4m3fn)
+    up_fp8 = torch.full((128, 128), 2.0, dtype=torch.float8_e4m3fn)
+    down_fp8 = torch.full((128, 128), 0.5, dtype=torch.float8_e4m3fn)
+    save_file(
+        {
+            "model.language_model.layers.0.mlp.experts.2.gate_proj.weight": gate_fp8,
+            "model.language_model.layers.0.mlp.experts.2.gate_proj.weight_scale_inv": torch.tensor([[3.0]]),
+            "model.language_model.layers.0.mlp.experts.2.up_proj.weight": up_fp8,
+            "model.language_model.layers.0.mlp.experts.2.up_proj.weight_scale_inv": torch.tensor([[0.5]]),
+            "model.language_model.layers.0.mlp.experts.2.down_proj.weight": down_fp8,
+            "model.language_model.layers.0.mlp.experts.2.down_proj.weight_scale_inv": torch.tensor([[4.0]]),
+        },
+        tmp_path / "model.safetensors",
+    )
+    fp8_reader = SafetensorReader(tmp_path)
+    fc1 = qwen3_5_hf_tensor("module.module.decoder.layers.0.mlp.experts.linear_fc1.weight2", fp8_reader, cfg)
+    fc2 = qwen3_5_hf_tensor("module.module.decoder.layers.0.mlp.experts.linear_fc2.weight2", fp8_reader, cfg)
+    expected_fc1 = torch.cat(
+        (
+            torch.full((128, 128), 3.0, dtype=torch.bfloat16),
+            torch.full((128, 128), 1.0, dtype=torch.bfloat16),
+        ),
+        dim=0,
+    )
+    assert torch.equal(fc1, expected_fc1)
+    assert torch.equal(fc2, torch.full((128, 128), 2.0, dtype=torch.bfloat16))
+
+
+@pytest.mark.unit
+def test_qwen35_moe_rejects_mixed_2d_and_3d_or_unindexed_2d_experts():
+    cfg = _config("qwen3_5_moe")
+    mixed_reader = Reader(
+        **{
+            "model.language_model.layers.0.mlp.experts.gate_up_proj": torch.zeros((2, 6, 8)),
+            "model.language_model.layers.0.mlp.experts.0.gate_proj.weight": torch.ones((3, 8)),
+            "model.language_model.layers.0.mlp.experts.0.up_proj.weight": torch.ones((3, 8)),
+            "model.language_model.layers.0.mlp.experts.down_proj": torch.zeros((2, 8, 3)),
+            "model.language_model.layers.0.mlp.experts.0.down_proj.weight": torch.ones((8, 3)),
+        }
+    )
+    with pytest.raises(ValueError, match="Ambiguous Qwen3.5 MoE expert checkpoint"):
+        qwen3_5_hf_tensor("module.module.decoder.layers.0.mlp.experts.linear_fc1.weight0", mixed_reader, cfg)
+    with pytest.raises(ValueError, match="Ambiguous Qwen3.5 MoE expert checkpoint"):
+        qwen3_5_hf_tensor("module.module.decoder.layers.0.mlp.experts.linear_fc2.weight0", mixed_reader, cfg)
+    # Non-zero expert lookup probes both the target expert (gate and up) and expert 0.
+    for extra_key in (
+        "model.language_model.layers.1.mlp.experts.3.gate_proj.weight",
+        "model.language_model.layers.1.mlp.experts.3.up_proj.weight",
+        "model.language_model.layers.1.mlp.experts.0.up_proj.weight",
+    ):
+        mixed_probe_reader = Reader(
+            **{
+                "model.language_model.layers.1.mlp.experts.gate_up_proj": torch.zeros((4, 6, 8)),
+                extra_key: torch.ones((3, 8)),
+            }
+        )
+        with pytest.raises(ValueError, match="Ambiguous Qwen3.5 MoE expert checkpoint"):
+            qwen3_5_hf_tensor("module.module.decoder.layers.1.mlp.experts.linear_fc1.weight3", mixed_probe_reader, cfg)
+
+    gate0 = torch.arange(24, dtype=torch.bfloat16).reshape(3, 8)
+    up0 = torch.arange(24, dtype=torch.bfloat16).reshape(3, 8) + 100
+    down0 = torch.arange(24, dtype=torch.bfloat16).reshape(8, 3) + 200
+    split_only_reader = Reader(
+        **{
+            "model.language_model.layers.0.mlp.experts.0.gate_proj.weight": gate0,
+            "model.language_model.layers.0.mlp.experts.0.up_proj.weight": up0,
+            "model.language_model.layers.0.mlp.experts.0.down_proj.weight": down0,
+        }
+    )
+    with pytest.raises(ValueError, match="Unindexed Qwen3.5 MoE parameter"):
+        qwen3_5_hf_tensor("module.module.decoder.layers.0.mlp.experts.linear_fc1", split_only_reader, cfg)
+    assert torch.equal(
+        qwen3_5_hf_tensor(
+            "module.module.language_model.decoder.layers.0.mlp.experts.linear_fc1.weight0", split_only_reader, cfg
+        ),
+        torch.cat((gate0, up0), dim=0),
+    )
+    assert torch.equal(
+        qwen3_5_hf_tensor(
+            "module.module.language_model.decoder.layers.0.mlp.experts.linear_fc2.weight0", split_only_reader, cfg
+        ),
+        down0,
+    )
+
+    partial_2d_reader = Reader(**{"model.language_model.layers.0.mlp.experts.0.gate_proj.weight": gate0})
+    with pytest.raises(KeyError, match=r"experts.0.up_proj.weight"):
+        qwen3_5_hf_tensor("module.module.decoder.layers.0.mlp.experts.linear_fc1.weight0", partial_2d_reader, cfg)
 
 
 if __name__ == "__main__":
