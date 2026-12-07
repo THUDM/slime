@@ -230,8 +230,16 @@ def test_is_correct_minerva_mixed_markdown_sentence():
 
 
 @pytest.mark.unit
-def test_is_correct_minerva_last_markdown_sentence():
-    solution = "Answer: $41$\n**Answer: $42$**"
+@pytest.mark.parametrize(("first", "last"), [("41", "42"), ("42", "43")])
+def test_is_correct_minerva_last_markdown_sentence(first, last):
+    solution = f"Answer: ${first}$\n**Answer: ${last}$**"
+    assert is_correct_minerva(solution, "42") == (last == "42", last)
+    assert compute_score(solution, "42")["score"] == (1.0 if last == "42" else -1.0)
+
+
+@pytest.mark.unit
+def test_is_correct_minerva_markdown_answer_with_angle_brackets():
+    solution = "Answer:**<span>$42$</span>**"
     assert is_correct_minerva(solution, "42") == (True, "42")
     assert compute_score(solution, "42")["score"] == 1.0
 
