@@ -162,5 +162,39 @@ def test_cancelling_update_task_cleans_up_state_and_resolves_future(monkeypatch)
     assert "/ckpt/next" in loaded
 
 
+@pytest.mark.parametrize("bad_timeout", ["not-a-number", True, -1, 0, "nan", "inf", 10**400])
+def test_invalid_timeout_returns_400_without_wedging_server(monkeypatch, bad_timeout):
+    monkeypatch.setattr(megatron_server.ray, "get", lambda value: value)
+    idle = {"queue_size": 0, "inflight_size": 0}
+    sample_manager = SimpleNamespace(get_loads=SimpleNamespace(remote=lambda: idle))
+    args = Namespace(load="/ckpt/old", ref_load="/ckpt/old", megatron_server_update_timeout_s=60.0)
+    loaded = []
+
+    def update_from_disk(model_path):
+        loaded.append(model_path)
+        return {"loaded": model_path}
+
+    async def exercise():
+        app = megatron_server._build_http_app(sample_manager, args, update_from_disk_fn=update_from_disk)
+        async with TestServer(app, handler_cancellation=True) as server:
+            async with aiohttp.ClientSession() as client:
+                async with client.post(
+                    server.make_url("/update_weights_from_disk"),
+                    json={"model_path": "/ckpt/new", "timeout_s": bad_timeout},
+                ) as response:
+                    assert response.status == 400
+                # Server must not be stuck in "updating" state.
+                async with client.post(server.make_url("/generate"), json={}) as response:
+                    assert response.status == 400
+                async with client.post(
+                    server.make_url("/update_weights_from_disk"),
+                    json={"model_path": "/ckpt/new"},
+                ) as response:
+                    assert response.status == 200, await response.text()
+
+    asyncio.run(exercise())
+    assert loaded == ["/ckpt/new"]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
