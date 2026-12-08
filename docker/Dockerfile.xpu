@@ -1,0 +1,113 @@
+# Intel XPU (Arc / Data Center GPU) rollout image: SGLang + slime's SGLang patch stack + slime.
+# Same SGLang commit and patch stack as docker/Dockerfile; the GPU stack follows SGLang's docker/xpu.Dockerfile.
+#
+#   docker build -f docker/Dockerfile.xpu . -t slimerl/slime:xpu
+#
+# Build context is the repository root.
+FROM intel/deep-learning-essentials:2026.1.3-devel-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+ARG PYTHON_VERSION=3.12
+ARG COMPUTE_RUNTIME_VERSION=26.27.39122.11
+ARG IGC_VERSION=2.38.2+22051
+ARG GMM_VERSION=22.10.0
+ARG TORCH_VERSION=2.13.0
+ARG SGLANG_VERSION=0.5.21
+ARG SGLANG_COMMIT=e00930c5489053f26d86b179cee0d087f846acbb
+ARG PATCH_VERSION=v0.5.21
+ARG MEGATRON_COMMIT=ae76c60e6c35d913867d6dd7bad0f30b128b54e7
+ARG TMS_COMMIT=a5c99f11b18ebb8e9fda71a68812e476ae49e417
+# NIXL Python package, for running a NIXL weight-transfer receiver from the same image.
+ARG INSTALL_NIXL=1
+USER root
+
+# ====================================== Intel GPU runtime ============================================
+RUN apt-get update && apt-get install -y software-properties-common curl git && \
+    add-apt-repository -y ppa:kobuk-team/intel-graphics && apt-get update && \
+    apt-get install -y libze1 intel-metrics-discovery clinfo intel-gsc libze-dev && \
+    cd /tmp && igc_url="https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION%%+*}" && \
+    cr_url="https://github.com/intel/compute-runtime/releases/download/${COMPUTE_RUNTIME_VERSION}" && \
+    curl -fsSL -O "${igc_url}/intel-igc-core-2_${IGC_VERSION}_amd64.deb" && \
+    curl -fsSL -O "${igc_url}/intel-igc-opencl-2_${IGC_VERSION}_amd64.deb" && \
+    curl -fsSL -O "${cr_url}/libze-intel-gpu1_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb" && \
+    curl -fsSL -O "${cr_url}/intel-opencl-icd_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb" && \
+    curl -fsSL -O "${cr_url}/intel-ocloc_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb" && \
+    curl -fsSL -O "${cr_url}/libigdgmm12_${GMM_VERSION}_amd64.deb" && \
+    apt-get install -y --allow-downgrades ./*.deb && rm -f /tmp/*.deb && \
+    apt-mark hold libze-intel-gpu1 intel-opencl-icd intel-ocloc libigdgmm12 intel-igc-core-2 intel-igc-opencl-2 && \
+    apt-get install -y python3-dev build-essential libssl-dev protobuf-compiler && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN curl -LsSf https://astral.sh/uv/install.sh | sh && \
+    curl --proto '=https' --retry 3 --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
+ENV PATH="/root/.local/bin:/root/.cargo/bin:$PATH" VIRTUAL_ENV="/opt/venv" UV_PYTHON_INSTALL_DIR=/opt/uv/python
+RUN uv venv --python ${PYTHON_VERSION} --seed ${VIRTUAL_ENV}
+ENV PATH="$VIRTUAL_ENV/bin:$PATH"
+WORKDIR /sgl-workspace
+
+RUN uv pip install --no-cache torch==${TORCH_VERSION}+xpu torchvision==0.28.0+xpu torchaudio==2.11.0+xpu \
+      --index-url https://download.pytorch.org/whl/xpu && \
+    uv pip install --no-cache msgspec blake3 py-cpuinfo compressed_tensors gguf partial_json_parser einops tabulate
+
+# ====================================== SGLang + slime patches ============================================
+RUN git clone https://github.com/sgl-project/sglang.git /sgl-workspace/sglang && \
+    git -C /sgl-workspace/sglang checkout ${SGLANG_COMMIT}
+COPY docker/patch/${PATCH_VERSION}/sglang*.patch /sgl-workspace/sglang/
+RUN cd /sgl-workspace/sglang && \
+    for patch in sglang.patch sglang-top_p.patch sglang-release_hicache.patch sglang-pull_weights.patch sglang-deterministic.patch sglang-radio_layerscale.patch sglang-nemotron-multi-image.patch; do \
+      if [ ! -f "$patch" ]; then \
+        if [ "$patch" = "sglang.patch" ]; then \
+          echo "Required patch is missing: $patch" >&2; \
+          exit 1; \
+        fi; \
+        continue; \
+      fi; \
+      if ! git apply --check "$patch"; then \
+        echo "Patch $patch does not apply to SGLang ${SGLANG_COMMIT}." >&2; \
+        exit 1; \
+      fi; \
+      git apply "$patch" || exit 1; \
+    done && \
+    rm sglang*.patch
+RUN cd /sgl-workspace/sglang/python && cp pyproject_xpu.toml pyproject.toml && \
+    SETUPTOOLS_SCM_PRETEND_VERSION=${SGLANG_VERSION} uv pip install --no-cache "." \
+      --extra-index-url https://download.pytorch.org/whl/xpu --index-strategy unsafe-best-match && \
+    uv pip install --no-cache --no-deps xgrammar==0.1.33 && \
+    rm -rf /sgl-workspace/sglang/test
+
+# release/resume_memory_occupation (same ref as SGLang's docker/xpu.Dockerfile)
+RUN TMS_PLATFORM=xpu uv pip install --no-cache --no-build-isolation \
+      git+https://github.com/fzyzcjy/torch_memory_saver.git@${TMS_COMMIT}
+
+# ====================================== slime dependencies ============================================
+# Keep SGLang's transformers pin and the kernels range it declares (>=0.12,<0.13): newer kernels
+# rejects transformers 5.12.1's LayerRepository() calls without a version.
+# Megatron is installed as pure-python source (argument parsing only; training runs elsewhere).
+COPY requirements.txt /tmp/requirements.txt
+RUN grep -v -E "^sglang-router" /tmp/requirements.txt > /tmp/req.txt && \
+    uv pip install --no-cache -r /tmp/req.txt "torch==${TORCH_VERSION}+xpu" "transformers==5.12.1" "kernels==0.12.2" \
+      --index-url https://pypi.org/simple --extra-index-url https://download.pytorch.org/whl/xpu --index-strategy unsafe-best-match && \
+    uv pip install --no-cache --no-deps \
+      https://github.com/zhuzilin/sgl-router/releases/download/v0.3.2-9daabcd/sglang_router-0.3.2-cp38-abi3-manylinux_2_28_x86_64.whl && \
+    git clone https://github.com/NVIDIA/Megatron-LM.git /root/Megatron-LM && \
+    git -C /root/Megatron-LM checkout ${MEGATRON_COMMIT} && \
+    uv pip install --no-cache --no-deps -e /root/Megatron-LM && \
+    rm -f /tmp/requirements.txt /tmp/req.txt
+RUN if [ "$INSTALL_NIXL" = "1" ]; then uv pip install --no-cache nixl; fi
+
+# ====================================== Install main package ============================================
+ARG SLIME_COMMIT=local
+COPY . /root/slime/
+RUN if [ "$SLIME_COMMIT" != "local" ]; then \
+      rm -rf /root/slime && \
+      git clone https://github.com/THUDM/slime.git /root/slime && \
+      git -C /root/slime checkout "$SLIME_COMMIT"; \
+    fi && uv pip install --no-cache --no-deps -e /root/slime
+
+RUN grep -q '"/get_weight_version"' /sgl-workspace/sglang/python/sglang/srt/entrypoints/http_server.py && \
+    python -c "import torch, sglang, sglang_router, ray, torch_memory_saver, slime; \
+from slime.utils.accelerator import get_accelerator; \
+print(torch.__version__, sglang.__version__, sglang_router.__version__, ray.__version__)"
+
+WORKDIR /root/slime
+CMD ["bash"]
