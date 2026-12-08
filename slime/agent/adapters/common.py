@@ -29,6 +29,7 @@ from aiohttp import web
 from slime.agent.parsing import parse_model_output
 from slime.agent.trajectory import REPLAY_FIELDS, TrajectoryManager, TurnRecord
 from slime.observability.trace_utils import TraceHandle, bind_trace_carrier, build_sglang_meta_trace_attrs, trace_span
+from slime.utils.http_utils import sglang_admin_headers
 from slime.utils.score_centering import score_centering_request
 from slime.utils.types import Sample
 
@@ -708,7 +709,11 @@ async def _abort_sglang_request(sglang_url: str, rid: str, logger: logging.Logge
 
             async def abort_worker(url: str) -> None:
                 try:
-                    async with session.post(f"{url}/abort_request", json={"rid": rid}):
+                    async with session.post(
+                        f"{url}/abort_request",
+                        json={"rid": rid},
+                        headers=sglang_admin_headers(None, f"{url}/abort_request"),
+                    ):
                         pass
                 except Exception:
                     pass
