@@ -26,6 +26,8 @@ from .npu import NPUAccelerator
 from .npu import is_npu_available as _is_npu_available
 from .supa import SUPAAccelerator
 from .supa import is_supa_available as _is_supa_available
+from .xpu import XPUAccelerator
+from .xpu import is_xpu_available as _is_xpu_available
 
 logger = logging.getLogger(__name__)
 
@@ -243,6 +245,10 @@ def _bootstrap_torch_supa_if_needed() -> bool:
     return _try_import_torch_supa()
 
 
+def is_xpu_available() -> bool:
+    return _is_xpu_available()
+
+
 def _cuda_available() -> bool:
     try:
         return bool(torch.cuda.is_available() and torch.cuda.device_count() > 0)
@@ -263,6 +269,9 @@ def _register_builtin_backends() -> None:
         register_accelerator(
             "supa", SUPAAccelerator, is_supa_available, priority=150, communication_backends=("bccl",)
         )
+    if "xpu" not in _REGISTRY:
+        # Below CUDA so mixed hosts keep the historical CUDA default.
+        register_accelerator("xpu", XPUAccelerator, is_xpu_available, priority=50, communication_backends=("xccl",))
 
 
 def _requested_name() -> str | None:
@@ -302,6 +311,8 @@ def _make_selected(name: str, explicit: bool) -> Accelerator:
             detail = "torch.npu is unavailable; install torch_npu and ensure an Ascend device is visible"
         elif name == "supa":
             detail = "torch.supa is unavailable; install a SUPA-enabled PyTorch runtime that provides torch_supa"
+        elif name == "xpu":
+            detail = "torch.xpu is unavailable; install a PyTorch XPU build and ensure an Intel GPU is visible"
         elif name == "cuda":
             detail = "torch.cuda.is_available() is false or no CUDA device is visible"
         else:
