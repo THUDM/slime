@@ -102,6 +102,7 @@ class AsyncRolloutWorker:
         self.output_queue: queue.Queue[tuple[int, list[Sample]]] = queue.Queue()
         self.poll_interval = 0.01
         self.worker_thread: threading.Thread | None = None
+        self._shutdown_deadline: float | None = None
         self.state = GenerateState(args)
 
     # -- public --------------------------------------------------------------
@@ -138,11 +139,21 @@ class AsyncRolloutWorker:
             self.output_queue.put(result)
 
     def close(self):
-        self.running = False
+        timeout = max(0.0, float(getattr(self.args, "rollout_cleanup_timeout", 60)))
+        with self.condition:
+            # Repeated close calls share the original deadline, rather than
+            # granting unfinished generation a fresh cleanup budget.
+            if self._shutdown_deadline is None:
+                self._shutdown_deadline = time.monotonic() + timeout
+            self.running = False
+            self.condition.notify_all()
+        logger.info("fully-async: closing with %gs cleanup budget", timeout)
         if self.worker_thread is not None:
-            self.worker_thread.join(timeout=35)
+            self.worker_thread.join(timeout=max(0.0, self._shutdown_deadline - time.monotonic()))
             if self.worker_thread.is_alive():
-                raise TimeoutError("Generation did not stop within 35 seconds")
+                raise TimeoutError(f"Generation did not stop within {timeout:g} seconds")
+        if self.error is not None:
+            raise self.error
 
     def get_completed_groups(self, limit: int | None = None) -> list[tuple[int, list[Sample]]]:
         """Pop up to ``limit`` completed groups (all of them when ``None``).
@@ -238,10 +249,24 @@ class AsyncRolloutWorker:
                 "fully-async: waiting for %d in-flight tasks to drain",
                 len(active_tasks),
             )
-            try:
-                await asyncio.wait(active_tasks, timeout=30)
-            except Exception:  # noqa: BLE001
-                pass
+            deadline = self._shutdown_deadline
+            if deadline is None:
+                deadline = time.monotonic() + max(0.0, float(getattr(self.args, "rollout_cleanup_timeout", 60)))
+            # Keep the existing graceful-drain cap, but reserve time for
+            # cancellation and event-loop teardown within the same budget.
+            _, pending = await asyncio.wait(active_tasks, timeout=min(30.0, max(0.0, deadline - time.monotonic() - 5)))
+            if pending:
+                logger.info("fully-async: cancelling %d remaining generation tasks", len(pending))
+                for task in pending:
+                    task.cancel()
+                # Await group/child cancellation before asyncio.run tears down
+                # the loop. Otherwise runner shutdown owns an unbounded wait.
+                _, pending = await asyncio.wait(pending, timeout=max(0.0, deadline - time.monotonic()))
+                if pending:
+                    logger.error("fully-async: %d generation tasks exceeded the cleanup deadline", len(pending))
+                    for task in list(pending)[:3]:
+                        task.print_stack()
+                    raise TimeoutError("Generation cancellation exceeded the cleanup deadline")
 
     def _make_done_cb(self, gid: int, input_group: list[Sample]):
         # Interrupted segments cannot reopen their closed agent sessions.
