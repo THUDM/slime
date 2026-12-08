@@ -19,7 +19,7 @@ accelerator vendors; the run below trains on NVIDIA and rolls out on Intel XPU.
 
 Index file (`v<N>.json`):
 
-```json
+```text
 {"version": 3, "agent_name": "...", "agent_meta": "<b64 NIXL agent metadata>", "mem_type": "VRAM",
  "xfer_descs": [[addr, len, dev_id], ...], "total_bytes": <sum of region lengths>,
  "tensors": [{"name": "model.embed_tokens.weight", "dtype": "bfloat16", "shape": [151936, 1024],
