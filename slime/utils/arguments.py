@@ -159,14 +159,50 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
             parser.add_argument(
                 "--update-weight-transport",
-                choices=["nccl", "disk"],
+                choices=["nccl", "disk", "nixl"],
                 default="nccl",
                 help=(
                     "Carrier for weight sync. In full mode, 'nccl' broadcasts chunks and "
                     "'disk' writes a complete HF checkpoint under --update-weight-disk-dir "
                     "before engines reload it. Delta mode is 'disk' only: each host applies the "
-                    "published deltas into its local checkpoint and reloads via update_weights_from_disk."
+                    "published deltas into its local checkpoint and reloads via update_weights_from_disk. "
+                    "'nixl' (full mode, non-colocate) packs the HF-converted weights into NIXL-registered "
+                    "trainer GPU buckets, publishes a JSON index under --update-weight-nixl-dir, and each "
+                    "engine's NIXL receiver (engine port + --update-weight-nixl-port-offset) RDMA-READs them."
                 ),
+            )
+            parser.add_argument(
+                "--update-weight-nixl-dir",
+                type=str,
+                default=None,
+                help="Shared directory for the per-version NIXL index files (v<N>.json). Required with --update-weight-transport=nixl.",
+            )
+            parser.add_argument(
+                "--update-weight-nixl-port-offset",
+                type=int,
+                default=100,
+                help="Each engine's NIXL receiver listens on the engine's HTTP port plus this offset.",
+            )
+            parser.add_argument(
+                "--update-weight-nixl-num-buckets",
+                type=int,
+                default=1,
+                help=(
+                    "Spread the NIXL send buffer over this many local GPUs of the rank-0 trainer "
+                    "(cuda:0..N-1 as visible to that process) so several PCIe/NIC paths are used."
+                ),
+            )
+            parser.add_argument(
+                "--update-weight-nixl-crc",
+                action="store_true",
+                default=False,
+                help="Debug: include a crc32 over the whole published buffer in the index (slow).",
+            )
+            parser.add_argument(
+                "--update-weight-nixl-timeout",
+                type=float,
+                default=600.0,
+                help="Seconds to wait for each engine's NIXL receiver to finish one update.",
             )
             parser.add_argument(
                 "--release-train",
@@ -2242,6 +2278,15 @@ def slime_validate_args(args):
             "--update-weight-transport=disk requires --update-weight-disk-dir to point at "
             "a filesystem shared between the trainer and the rollout engines."
         )
+    if args.update_weight_transport == "nixl":
+        if not args.update_weight_nixl_dir:
+            raise ValueError(
+                "--update-weight-transport=nixl requires --update-weight-nixl-dir (shared with the engines)."
+            )
+        if args.update_weight_mode != "full":
+            raise ValueError("--update-weight-transport=nixl requires --update-weight-mode=full.")
+        if args.colocate:
+            raise ValueError("--update-weight-transport=nixl is not supported with --colocate.")
     if args.release_train:
         if args.use_critic:
             raise ValueError("--release-train does not support critic training yet.")

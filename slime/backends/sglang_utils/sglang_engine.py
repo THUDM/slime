@@ -433,6 +433,21 @@ class SGLangEngine(RayActor):
             payload["weight_version"] = weight_version
         return self._make_request("update_weights_from_disk", payload)
 
+    def nixl_update(self, version: int, meta_path: str, timeout: float = 600.0):
+        """Ask this engine's NIXL receiver (engine port + offset) to READ the published weights
+        described by *meta_path* and load them as *version*. Raises on any non-ok reply."""
+        url = (
+            f"http://{self.server_host}:{int(self.server_port) + self.args.update_weight_nixl_port_offset}/nixl_update"
+        )
+        response = _admin_post(url, json={"version": int(version), "meta_path": meta_path}, timeout=timeout)
+        try:
+            out = response.json() if response.content else {}
+        except ValueError:
+            out = {"raw": response.text[:2000]}
+        if response.status_code != 200 or not out.get("ok") or str(out.get("weight_version")) != str(version):
+            raise RuntimeError(f"NIXL update failed on {url}: HTTP {response.status_code} {out}")
+        return out
+
     def init_weights_update_group(self, master_address, master_port, rank_offset, world_size, group_name, backend):
         # A lost reply can leave a live NCCL group behind. Reset every attempted
         # group on reattachment, including those whose creation never replied.
