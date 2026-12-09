@@ -238,7 +238,7 @@ class UpdateWeightFromTensor:
         # with the unfinished transfer and prevent its peers from launching.
         # Include ranks without local transfers so every batch has one fence.
         dist.barrier(group=get_gloo_group())
-        torch.cuda.synchronize()
+        accelerator.synchronize()
 
         hf_named_tensors = []
         for expert_param, tensor in local_params:

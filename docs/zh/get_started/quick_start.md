@@ -17,7 +17,7 @@
 
 GPU CI 主要覆盖 H100/H200。使用其他平台时，请先核对具体训练配方的硬件和并行配置要求。
 
-不方便使用 Docker 时，可使用{ref}`下方的 conda 方案 <conda>`。AMD 支持见 [AMD 使用教程](../platform_support/amd_tutorial.md)。
+不方便使用 Docker 时，可使用{ref}`下方的 conda 方案 <conda>`。AMD 支持见 [AMD 使用教程](../platform_support/amd_tutorial.md)，Intel GPU 支持见 [Intel XPU](../platform_support/intel_xpu.md)。
 
 ### 拉取并启动 Docker 容器
 
