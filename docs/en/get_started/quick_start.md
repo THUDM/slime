@@ -17,7 +17,7 @@ New builds use the same CUDA 13 image for Hopper and Blackwell. On supported dat
 
 GPU CI primarily covers H100/H200. Check each recipe's hardware and parallelism requirements before running it on other platforms.
 
-For installation without Docker, use the {ref}`conda path below <conda>`. For AMD, see the [AMD tutorial](../platform_support/amd_tutorial.md).
+For installation without Docker, use the {ref}`conda path below <conda>`. For AMD, see the [AMD tutorial](../platform_support/amd_tutorial.md); for Intel GPUs, see [Intel XPU](../platform_support/intel_xpu.md).
 
 ### Pull and Start Docker Container
 
