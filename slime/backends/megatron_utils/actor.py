@@ -333,6 +333,7 @@ class MegatronTrainRayActor(TrainRayActor):
             "data_pad_size_multiplier": self.args.data_pad_size_multiplier,
             "sequence_parallel": self.args.sequence_parallel,
             "allgather_cp": self.args.allgather_cp,
+            "layer_ids": layer_ids,
         }
         for _ in range(sum(num_microbatches)):
             iterator = data_iterator[0]
@@ -354,16 +355,16 @@ class MegatronTrainRayActor(TrainRayActor):
                     prepare_kwargs=prepare_kwargs,
                 )
                 disk_prefetcher.add(source)
-                for replay, layer_id in zip(RoutingReplay.all_routing_replays, layer_ids, strict=True):
-                    replay.record(RoutedExpertsLayerRef(source, layer_id))
+                for local_layer_idx, replay in enumerate(RoutingReplay.all_routing_replays):
+                    replay.record(RoutedExpertsLayerRef(source, local_layer_idx))
             elif layer_ids:
                 rollout_routed_experts = prepare_routed_experts_for_routing_replay(
                     values,
                     batch["tokens"],
                     **prepare_kwargs,
                 )
-                for replay, layer_id in zip(RoutingReplay.all_routing_replays, layer_ids, strict=True):
-                    replay.record(rollout_routed_experts[:, layer_id])
+                for local_layer_idx, replay in enumerate(RoutingReplay.all_routing_replays):
+                    replay.record(rollout_routed_experts[:, local_layer_idx])
 
             # Drop manager-owned references as soon as this microbatch has
             # been registered, bounding actor RSS during setup.
