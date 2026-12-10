@@ -60,6 +60,17 @@ logging.getLogger("megatron").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
+_LAST_PP_STAGE_ONLY_ROLLOUT_KEYS = frozenset(
+    (
+        "rollout_topk_token_ids",
+        "rollout_topk_log_probs",
+        "rollout_top_p_token_ids",
+        "rollout_top_p_token_offsets",
+        "rollout_top_p_log_probs",
+    )
+)
+
+
 class MegatronTrainRayActor(TrainRayActor):
     @with_defer(lambda: Timer().start("train_wait"))
     def init(
@@ -223,10 +234,15 @@ class MegatronTrainRayActor(TrainRayActor):
     def _get_rollout_data(self, rollout_data_ref: Box) -> RolloutBatch:
         # Fetch data through ray on CPU, not sure if this will be performance bottleneck.
         # Both first pp stage and the last pp stage will receive the data.
+        # Score-centering / top-p sampler replay tensors are only consumed on the
+        # last PP stage (loss, log-prob replay, metrics, debug dump); skip reading
+        # and CP-slicing them on earlier PP stages.
+        is_last_pp_stage = mpu.is_pipeline_last_stage(ignore_virtual=True)
         rollout_data = process_rollout_data(
             rollout_data_ref,
             mpu.get_data_parallel_rank(with_context_parallel=False),
             mpu.get_data_parallel_world_size(with_context_parallel=False),
+            exclude_keys=None if is_last_pp_stage else _LAST_PP_STAGE_ONLY_ROLLOUT_KEYS,
         )
         # TODO: this is ugly, move to somewhere else?
         # move tokens to GPU in advance
