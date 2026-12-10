@@ -300,7 +300,7 @@ class Dataset:
         return len(self.samples)
 
 
-def process_rollout_data(rollout_data_ref, dp_rank, dp_size):
+def process_rollout_data(rollout_data_ref, dp_rank, dp_size, *, exclude_keys=None):
     assert len(rollout_data_ref) == dp_size
     from slime.data.transport import TrainBatchRef, unpack_rollout_payload
 
@@ -315,7 +315,10 @@ def process_rollout_data(rollout_data_ref, dp_rank, dp_size):
             for rank, ref in enumerate(references)
         ):
             raise ValueError("Training ranks received inconsistent batch identities or DP plans")
-    rollout_data = unpack_rollout_payload(reference)
+    rollout_data = unpack_rollout_payload(reference, exclude_keys=exclude_keys)
+    if exclude_keys:
+        for key in exclude_keys:
+            rollout_data.pop(key, None)
 
     # Keep `partition` in rollout_data: each local sample's position in the
     # flattened rollout batch (== its index in the rollout debug dump's

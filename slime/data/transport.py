@@ -182,8 +182,13 @@ class TrainBatchRef(DiskPayloadRef):
     selection: dict | None = field(default=None, kw_only=True)
     schedule: dict | None = field(default=None, kw_only=True)
 
-    def load(self, *, root=None):
-        value = super().load(root=root, selection=self.selection)
+    def load(self, *, root=None, exclude_keys=None):
+        selection = self.selection
+        if exclude_keys and selection is not None:
+            selection = {key: value for key, value in selection.items() if key not in exclude_keys}
+        value = super().load(root=root, selection=selection)
+        if exclude_keys and selection is None and isinstance(value, dict):
+            value = {key: item for key, item in value.items() if key not in exclude_keys}
         if self.schedule is not None:
             value.update(self.schedule)
         return value
@@ -372,9 +377,12 @@ def release_payload_publications(args, payloads):
             store.release_publications(refs[offset : offset + 128])
 
 
-def unpack_rollout_payload(value):
+def unpack_rollout_payload(value, *, exclude_keys=None):
     while isinstance(value, DiskPayloadRef):
-        value = value.load()
+        if isinstance(value, TrainBatchRef) and exclude_keys:
+            value = value.load(exclude_keys=exclude_keys)
+        else:
+            value = value.load()
     return value
 
 
