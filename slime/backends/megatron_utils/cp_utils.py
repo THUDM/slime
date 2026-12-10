@@ -251,6 +251,22 @@ def slice_log_prob_with_cp(
         return torch.cat([chunk_1, chunk_2], dim=0)
 
 
+def _normalize_routed_experts_layer_ids(
+    layer_ids: Sequence[int] | None,
+    total_num_layers: int,
+) -> tuple[tuple[int, ...] | None, slice | list[int] | None]:
+    if layer_ids is None:
+        return None, None
+    selected = tuple(int(layer_id) for layer_id in layer_ids)
+    if not selected:
+        raise ValueError("layer_ids must be non-empty when provided.")
+    if any(layer_id < 0 or layer_id >= total_num_layers for layer_id in selected):
+        raise ValueError(f"layer_ids {selected} out of range for total_num_layers={total_num_layers}.")
+    if all(selected[i + 1] == selected[i] + 1 for i in range(len(selected) - 1)):
+        return selected, slice(selected[0], selected[-1] + 1)
+    return selected, list(selected)
+
+
 def _make_routed_experts_pad(
     rows: int,
     num_layers: int,
@@ -260,9 +276,21 @@ def _make_routed_experts_pad(
     device: torch.device,
     dtype: torch.dtype,
     row_offset: int = 0,
+    total_num_layers: int | None = None,
+    layer_ids: Sequence[int] | None = None,
 ) -> torch.Tensor:
     if rows == 0:
         return torch.empty((0, num_layers, topk), device=device, dtype=dtype)
+
+    if layer_ids is not None:
+        full_layers = total_num_layers if total_num_layers is not None else num_layers
+        row_ids = torch.arange(rows, device=device, dtype=torch.int64).add_(row_offset)
+        layer_idx = torch.tensor(layer_ids, device=device, dtype=torch.int64)
+        k_idx = torch.arange(topk, device=device, dtype=torch.int64)
+        pad_experts = (
+            row_ids[:, None, None] * (full_layers * topk) + layer_idx[None, :, None] * topk + k_idx[None, None, :]
+        ) % num_experts
+        return pad_experts.to(dtype=dtype)
 
     numel_per_row = num_layers * topk
     pad_experts = (
@@ -298,6 +326,8 @@ def _fill_routed_experts_pad(
     *,
     num_experts: int,
     row_offset: int = 0,
+    total_num_layers: int | None = None,
+    layer_ids: Sequence[int] | None = None,
 ) -> None:
     if rows == 0:
         return
@@ -311,6 +341,8 @@ def _fill_routed_experts_pad(
             device=dst.device,
             dtype=dst.dtype,
             row_offset=row_offset,
+            total_num_layers=total_num_layers,
+            layer_ids=layer_ids,
         )
     )
 
@@ -323,6 +355,9 @@ def _fill_padded_sample_range(
     sample_end: int,
     *,
     num_experts: int,
+    total_num_layers: int | None = None,
+    layer_ids: Sequence[int] | None = None,
+    layer_selector: slice | list[int] | None = None,
 ) -> None:
     """Copy a range from ``experts + sample-tail-pad + cp-pad`` into ``dst``."""
     if sample_start >= sample_end:
@@ -336,7 +371,10 @@ def _fill_padded_sample_range(
     real_end = min(sample_end, actual_len)
     if real_start < real_end:
         out_start = dst_start + real_start - sample_start
-        dst[out_start : out_start + real_end - real_start].copy_(experts[real_start:real_end])
+        src = experts[real_start:real_end]
+        if layer_selector is not None:
+            src = src[:, layer_selector]
+        dst[out_start : out_start + real_end - real_start].copy_(src)
 
     # The per-sample row added before CP slicing.
     tail_start = max(sample_start, actual_len)
@@ -349,6 +387,8 @@ def _fill_padded_sample_range(
             tail_end - tail_start,
             num_experts=num_experts,
             row_offset=tail_start - actual_len,
+            total_num_layers=total_num_layers,
+            layer_ids=layer_ids,
         )
 
     # Extra rows added by CP padding. This is a separate pad call in the old
@@ -363,6 +403,8 @@ def _fill_padded_sample_range(
             cp_pad_end - cp_pad_start,
             num_experts=num_experts,
             row_offset=cp_pad_start - token_len,
+            total_num_layers=total_num_layers,
+            layer_ids=layer_ids,
         )
 
 
@@ -374,6 +416,9 @@ def _fill_routed_experts_allgather_range(
     *,
     total_rows: int,
     num_experts: int,
+    total_num_layers: int | None = None,
+    layer_ids: Sequence[int] | None = None,
+    layer_selector: slice | list[int] | None = None,
 ) -> None:
     pos = 0
     for experts in rollout_routed_experts:
@@ -388,6 +433,9 @@ def _fill_routed_experts_allgather_range(
                 overlap_start - pos,
                 overlap_end - pos,
                 num_experts=num_experts,
+                total_num_layers=total_num_layers,
+                layer_ids=layer_ids,
+                layer_selector=layer_selector,
             )
         pos += sample_len
         if pos >= range_end:
@@ -402,6 +450,8 @@ def _fill_routed_experts_allgather_range(
             overlap_end - overlap_start,
             num_experts=num_experts,
             row_offset=overlap_start - total_rows,
+            total_num_layers=total_num_layers,
+            layer_ids=layer_ids,
         )
 
 
@@ -413,6 +463,9 @@ def _fill_routed_experts_cp_range(
     *,
     total_rows: int,
     num_experts: int,
+    total_num_layers: int | None = None,
+    layer_ids: Sequence[int] | None = None,
+    layer_selector: slice | list[int] | None = None,
 ) -> None:
     pos = 0
     for experts, sample_out_len, chunks in sample_specs:
@@ -437,6 +490,9 @@ def _fill_routed_experts_cp_range(
                         src_start,
                         src_end,
                         num_experts=num_experts,
+                        total_num_layers=total_num_layers,
+                        layer_ids=layer_ids,
+                        layer_selector=layer_selector,
                     )
                 chunk_out_start += chunk_len
         pos += sample_out_len
@@ -452,6 +508,8 @@ def _fill_routed_experts_cp_range(
             overlap_end - overlap_start,
             num_experts=num_experts,
             row_offset=overlap_start - total_rows,
+            total_num_layers=total_num_layers,
+            layer_ids=layer_ids,
         )
 
 
@@ -463,11 +521,14 @@ def prepare_routed_experts_for_routing_replay(
     data_pad_size_multiplier: int,
     sequence_parallel: bool,
     allgather_cp: bool,
+    layer_ids: Sequence[int] | None = None,
 ) -> torch.Tensor:
-    """Align routes with training tokens, reading only this rank's lazy rows."""
+    """Align routes with training tokens, reading only this rank's lazy rows and local layers."""
     assert len(rollout_routed_experts) == len(tokens)
     assert len(rollout_routed_experts) > 0
     _, num_layers, topk = rollout_routed_experts[0].shape
+    selected_layer_ids, layer_selector = _normalize_routed_experts_layer_ids(layer_ids, num_layers)
+    output_num_layers = len(selected_layer_ids) if selected_layer_ids is not None else num_layers
     for experts, token_ids in zip(rollout_routed_experts, tokens, strict=False):
         assert experts.shape[0] == token_ids.shape[0] - 1, f"{experts.shape}, {token_ids.shape}"
         assert experts.shape[1:] == (
@@ -522,7 +583,7 @@ def prepare_routed_experts_for_routing_replay(
 
     routed_experts = _new_routed_experts_buffer(
         range_end - range_start,
-        num_layers,
+        output_num_layers,
         topk,
         rollout_routed_experts[0],
     )
@@ -534,6 +595,9 @@ def prepare_routed_experts_for_routing_replay(
             rollout_routed_experts,
             total_rows=total_rows,
             num_experts=num_experts,
+            total_num_layers=num_layers,
+            layer_ids=selected_layer_ids,
+            layer_selector=layer_selector,
         )
     else:
         _fill_routed_experts_cp_range(
@@ -543,5 +607,8 @@ def prepare_routed_experts_for_routing_replay(
             sample_specs,
             total_rows=total_rows,
             num_experts=num_experts,
+            total_num_layers=num_layers,
+            layer_ids=selected_layer_ids,
+            layer_selector=layer_selector,
         )
     return routed_experts
