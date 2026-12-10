@@ -13,6 +13,9 @@ pkill -9 python
 
 set -euxo pipefail
 
+# rocm/primus base image presets these and they conflict with --attention-backend
+unset NVTE_FLASH_ATTN NVTE_FUSED_ATTN NVTE_UNFUSED_ATTN
+
 
 ### AMD Support ###
 SLIME_DIR="${SLIME_DIR:-/root}" # Default path if not set in environment
@@ -34,13 +37,14 @@ export HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-"0,1,2,3,4,5,6,7"} #You can ch
 export PYTHONUNBUFFERED=1
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
-source "${SCRIPT_DIR}/models/qwen3-4B.sh"
+source "${SCRIPT_DIR}/models/qwen3-4B-Instruct-2507.sh"
 
+# Use the 256K-context Instruct-2507 checkpoint and its converted training weights.
 CKPT_ARGS=(
-   --hf-checkpoint ${MODEL_DIR}/Qwen3-4B
-   --ref-load ${MODEL_DIR}/Qwen3-4B_torch_dist
-   --load ${MODEL_DIR}/Qwen3-4B_slime/
-   --save ${MODEL_DIR}/Qwen3-4B_slime/
+   --hf-checkpoint ${MODEL_DIR}/Qwen3-4B-Instruct-2507
+   --ref-load ${MODEL_DIR}/Qwen3-4B-Instruct-2507_torch_dist
+   --load ${MODEL_DIR}/Qwen3-4B-Instruct-2507_slime/
+   --save ${MODEL_DIR}/Qwen3-4B-Instruct-2507_slime/
    --save-interval 20
 )
 
@@ -50,8 +54,9 @@ ROLLOUT_ARGS=(
    --label-key label
    --apply-chat-template
    --rollout-shuffle
-   --rm-type deepscaler
-   --num-rollout 3000
+   --rm-type dapo
+   --reward-key score
+   --num-rollout 100
    --rollout-batch-size 32
    --n-samples-per-prompt 8
    --rollout-max-response-len 8192
@@ -62,10 +67,11 @@ ROLLOUT_ARGS=(
 )
 
 EVAL_ARGS=(
-   --eval-interval 20
+   --eval-interval 10
+   --skip-eval-before-train
    --eval-prompt-data aime ${DATA_DIR}/aime-2024/aime-2024.jsonl
    --n-samples-per-eval-prompt 16
-   --eval-max-response-len 16384
+   --eval-max-response-len 8192
    --eval-top-p 1
 )
 
@@ -73,7 +79,7 @@ PERF_ARGS=(
    --tensor-model-parallel-size 2
    --sequence-parallel
    --pipeline-model-parallel-size 1
-   --context-parallel-size 1
+   --context-parallel-size 2
    --expert-model-parallel-size 1
    --expert-tensor-parallel-size 1
 
@@ -83,6 +89,7 @@ PERF_ARGS=(
 
    # --micro-batch-size 1
    --use-dynamic-batch-size
+   --log-probs-chunk-size 1024
    --max-tokens-per-gpu 9216
 )
 
@@ -139,13 +146,13 @@ NUM_GPUS=$(echo ${HIP_VISIBLE_DEVICES} | tr ',' '\n' | wc -l)
 ray start --head --node-ip-address ${MASTER_ADDR} --num-gpus ${NUM_GPUS} --disable-usage-stats --dashboard-host=0.0.0.0 --dashboard-port=8265
 
 
-# "PYTHONPATH": "/workspace/Megatron-LM/",
+# "PYTHONPATH": "/root/Megatron-LM/",
 MEGATRON_LM_PATH=$(pip list | grep megatron-core | awk '{print $NF}')
 
 ray job submit --address="http://127.0.0.1:8265" \
    --runtime-env-json='{
      "env_vars": {
-        "PYTHONPATH": "/workspace/Megatron-LM/",
+        "PYTHONPATH": "/root/Megatron-LM/",
         "CUDA_DEVICE_MAX_CONNECTIONS": "1"
      }
    }' \
