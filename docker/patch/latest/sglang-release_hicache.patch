@@ -1,8 +1,8 @@
 diff --git a/python/sglang/srt/arg_groups/field_order.py b/python/sglang/srt/arg_groups/field_order.py
-index 20c35da6..3d07bc8a 100644
+index 70812db2c3..9a734c4320 100644
 --- a/python/sglang/srt/arg_groups/field_order.py
 +++ b/python/sglang/srt/arg_groups/field_order.py
-@@ -364,6 +364,7 @@ POSITIONAL_FIELD_ORDER = (
+@@ -360,6 +360,7 @@ POSITIONAL_FIELD_ORDER = (
      "hicache_storage_backend",
      "hicache_storage_prefetch_policy",
      "hicache_storage_backend_extra_config",
@@ -11,10 +11,10 @@ index 20c35da6..3d07bc8a 100644
      "hicache_storage_prefetch_retry_max_attempts",
      "enable_unified_cache_external_linker",
 diff --git a/python/sglang/srt/arg_groups/fields/memory.py b/python/sglang/srt/arg_groups/fields/memory.py
-index 992caf72..e69ea6b7 100644
+index f1a89ab1d5..6b8b9583a4 100644
 --- a/python/sglang/srt/arg_groups/fields/memory.py
 +++ b/python/sglang/srt/arg_groups/fields/memory.py
-@@ -175,6 +175,7 @@ class Memory(msgspec.Struct):
+@@ -192,6 +192,7 @@ class Memory(msgspec.Struct):
          Optional[str],
          "A dictionary in JSON string format, or a string starting with a leading '@' and a config file in JSON/YAML/TOML format, containing extra configuration for the storage backend.",
      ] = None
@@ -23,90 +23,78 @@ index 992caf72..e69ea6b7 100644
          int,
          Arg(
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index 6d1a4056..2f92a45c 100644
+index 0b4b92d46c..8886e8d3dc 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
 +++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 @@ -1,5 +1,7 @@
  from __future__ import annotations
-
+ 
 +from sglang.srt.runtime_context import get_memory
 +
  import logging
  import time
  import traceback
-@@ -337,10 +339,18 @@ class SchedulerWeightUpdaterManager:
-         if tags is None or len(tags) == 0:
+@@ -510,9 +512,9 @@ class SchedulerWeightUpdaterManager:
              tags = GPU_MEMORY_ALL_TYPES
-
-+        tags_to_offload = []
-         for tag in tags:
-+            if tag not in self.offload_tags and tag not in tags_to_offload:
-+                tags_to_offload.append(tag)
-+
-+        if not tags_to_offload:
-+            return ReleaseMemoryOccupationReqOutput()
-+
-+        for tag in tags_to_offload:
-             self.offload_tags.add(tag)
-
+ 
+         # Only tags not yet released; each is recorded once its own release succeeds.
+-        tags = set(tags) - self.offload_tags
++        tags_to_offload = set(tags) - self.offload_tags
+ 
 -        if GPU_MEMORY_TYPE_KV_CACHE in tags:
 +        if GPU_MEMORY_TYPE_KV_CACHE in tags_to_offload:
              if scheduler is not None:
-                 if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
-                     for queue_name in (
-@@ -356,8 +366,14 @@ class SchedulerWeightUpdaterManager:
-                         queue.release_memory_occupation()
-             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
+                 # Held requests keep no KV and wait out the release.
+                 assert_empty(scheduler.request_lists(), PD_KINDS - {ListKind.PD_HELD})
+@@ -528,8 +530,14 @@ class SchedulerWeightUpdaterManager:
+             # Cannot be refused: its idle gate is the check at the top.
              self.flush_cache()
+             self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
 +            if scheduler is not None and get_memory().release_hicache:
 +                release = getattr(
 +                    scheduler.tree_cache, "release_memory_occupation", None
 +                )
 +                if release is not None:
 +                    release()
-
+ 
 -        if GPU_MEMORY_TYPE_WEIGHTS in tags:
 +        if GPU_MEMORY_TYPE_WEIGHTS in tags_to_offload:
              self._assert_weight_cache_inactive("release_memory_occupation")
              self.stashed_model_static_state = _export_static_state(
                  self.tp_worker.model_runner.model
-@@ -365,7 +381,7 @@ class SchedulerWeightUpdaterManager:
-             torch.distributed.barrier(self.tp_cpu_group)
+@@ -538,7 +546,7 @@ class SchedulerWeightUpdaterManager:
              self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
-
+             self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
+ 
 -        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
 +        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags_to_offload:
              self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
-
-         torch.get_device_module().synchronize()
-@@ -378,13 +394,21 @@ class SchedulerWeightUpdaterManager:
-         if tags is None or len(tags) == 0:
+             self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
+ 
+@@ -555,13 +563,16 @@ class SchedulerWeightUpdaterManager:
              tags = GPU_MEMORY_ALL_TYPES
-
-+        tags_to_resume = []
-         for tag in tags:
-+            if tag in self.offload_tags and tag not in tags_to_resume:
-+                tags_to_resume.append(tag)
-+
+ 
+         # Only released tags; each is cleared once its own resume succeeds.
+-        tags = self.offload_tags.intersection(tags)
++        tags_to_resume = self.offload_tags.intersection(tags)
+ 
+-        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
 +        if not tags_to_resume:
 +            return ResumeMemoryOccupationReqOutput()
 +
-+        for tag in tags_to_resume:
-             self.offload_tags.remove(tag)
-
--        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
 +        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags_to_resume:
              self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
-
+             self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
+ 
 -        if GPU_MEMORY_TYPE_WEIGHTS in tags:
 +        if GPU_MEMORY_TYPE_WEIGHTS in tags_to_resume:
              self._assert_weight_cache_inactive("resume_memory_occupation")
              self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
              torch.distributed.barrier(self.tp_cpu_group)
-@@ -394,10 +418,16 @@ class SchedulerWeightUpdaterManager:
-             )
+@@ -572,10 +583,16 @@ class SchedulerWeightUpdaterManager:
              del self.stashed_model_static_state
-
+             self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
+ 
 -        if GPU_MEMORY_TYPE_KV_CACHE in tags:
 +        if GPU_MEMORY_TYPE_KV_CACHE in tags_to_resume:
              self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
@@ -119,15 +107,97 @@ index 6d1a4056..2f92a45c 100644
 +                    if resume is not None:
 +                        resume()
                  if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
-                     for queue_name in (
-                         "disagg_decode_transfer_queue",
+                     queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
+                     if queue is not None:
+diff --git a/python/sglang/srt/mem_cache/kv/memory/host_backing.py b/python/sglang/srt/mem_cache/kv/memory/host_backing.py
+index 381a75c277..d6fb120b64 100644
+--- a/python/sglang/srt/mem_cache/kv/memory/host_backing.py
++++ b/python/sglang/srt/mem_cache/kv/memory/host_backing.py
+@@ -8,7 +8,10 @@ from contextlib import contextmanager
+ import torch
+ 
+ from sglang.srt.mem_cache.device_pool_info import PageEnvelopeBufferInfo
+-from sglang.srt.mem_cache.pool_host.base import host_memory_preflight
++from sglang.srt.mem_cache.pool_host.base import (
++    _trim_host_allocator,
++    host_memory_preflight,
++)
+ from sglang.srt.mem_cache.pool_host.common import (
+     ALLOC_MEMORY_FUNCS,
+     _cuda_host_unregister,
+@@ -188,6 +191,10 @@ class _SharedPageEnvelopeHostBacking:
+         self.pin_memory = pin_memory
+         self.lock = threading.RLock()
+         alloc_func = ALLOC_MEMORY_FUNCS[device_buffers[0].device]
++        self._alloc_func = alloc_func
++        self._total_bytes = total_bytes
++        self._allocation_device = device
++        self._released_users: set[str] = set()
+         self.raw = alloc_func(
+             (total_bytes,),
+             dtype=torch.uint8,
+@@ -231,6 +238,7 @@ class _SharedPageEnvelopeHostBacking:
+     def release(self, name: str) -> None:
+         with self.lock:
+             self._users.discard(name)
++            self._released_users.discard(name)
+             self.destroy_if_unused()
+ 
+     def destroy_if_unused(self) -> None:
+@@ -248,6 +256,46 @@ class _SharedPageEnvelopeHostBacking:
+             finally:
+                 self._finish_compaction()
+ 
++    def release_memory_occupation(self, name: str) -> None:
++        with self.lock:
++            self._released_users.add(name)
++            if self._released_users != self._users or self.raw is None:
++                return
++            events = self._begin_compaction()
++            try:
++                for event in events:
++                    event.synchronize()
++                if self.pin_memory and (_is_cuda or _is_hip):
++                    _cuda_host_unregister(self.raw)
++                self.raw = None
++                self.fd = None
++            finally:
++                self._finish_compaction()
++            _trim_host_allocator()
++
++    def resume_memory_occupation(self, name: str) -> None:
++        with self.lock:
++            if self.raw is None:
++                preflight = host_memory_preflight(
++                    [self._total_bytes],
++                    allocator=self.allocator,
++                    device=self._allocation_device,
++                    book=False,
++                )
++                if preflight.allocation_bytes > preflight.available_bytes:
++                    raise ValueError(
++                        "Not enough host memory to resume the unified HiCache pool."
++                    )
++                self.raw = self._alloc_func(
++                    (self._total_bytes,),
++                    dtype=torch.uint8,
++                    device=self._allocation_device,
++                    pin_memory=self.pin_memory,
++                    allocator=self.allocator,
++                )
++                self.fd = getattr(self.allocator, "fd", None)
++            self._released_users.discard(name)
++
+     def page_buffer(self, name: str) -> torch.Tensor:
+         side = self.sides[name]
+         return self.raw[: side.page_num * side.page_bytes].view(
 diff --git a/python/sglang/srt/mem_cache/pool_host/base.py b/python/sglang/srt/mem_cache/pool_host/base.py
-index 972b1cb6..25358d55 100644
+index be34721266..0ebf69a73f 100644
 --- a/python/sglang/srt/mem_cache/pool_host/base.py
 +++ b/python/sglang/srt/mem_cache/pool_host/base.py
 @@ -1,6 +1,9 @@
  from __future__ import annotations
-
+ 
  import abc
 +import ctypes
 +import ctypes.util
@@ -135,10 +205,10 @@ index 972b1cb6..25358d55 100644
  import logging
  import threading
  from collections.abc import Iterable
-@@ -102,6 +105,28 @@ def host_memory_budget_bytes(requested_bytes: int = 0) -> int:
-     return free // ranks_per_host()
-
-
+@@ -356,6 +359,28 @@ def host_memory_preflight(
+     )
+ 
+ 
 +try:
 +    _libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
 +    _libc.malloc_trim.argtypes = [ctypes.c_size_t]
@@ -163,63 +233,34 @@ index 972b1cb6..25358d55 100644
 +
  def sync_fixed_hicache_size(size: int, host_size: int) -> int:
      """Sync fixed-size HiCache token capacity across PP ranks.
-
-@@ -219,8 +244,20 @@ class HostKVCache(abc.ABC):
-                 device_capacity,
+ 
+@@ -493,6 +518,14 @@ class HostKVCache(abc.ABC):
+                 self.device_capacity_tokens,
              )
-
--        # Verify there is enough available host memory.
--        requested_bytes = self.size * self.size_per_token
+ 
 +        self._check_host_memory_available()
-+
-+        self.lock = threading.RLock()
 +        self._host_memory_released = False
 +        self._init_host_buffers()
-+
-+        # A lock for synchronized operations on memory allocation and state transitions.
-+        self.clear()
 +
 +    def _requested_host_memory_bytes(self) -> int:
 +        return self.size * self.size_per_token
 +
 +    def _check_host_memory_available(self) -> None:
-+        requested_bytes = self._requested_host_memory_bytes()
-         available_bytes = host_memory_budget_bytes(requested_bytes)
-         if requested_bytes > available_bytes:
-             raise ValueError(
-@@ -229,33 +266,73 @@ class HostKVCache(abc.ABC):
-                 f"{available_bytes / 1e9:.2f} GB free. Please reduce the "
-                 f"size of the hierarchical cache."
-             )
--        else:
--            draft_layer_num = self.layer_num - self.target_layer_num
--            if draft_layer_num > 0:
--                logger.info(
--                    "Allocating %s hierarchical KV host pool: %d tokens, "
--                    "%.2f GB host memory, packed MTP KV layers: "
--                    "target_layers=%d, draft_layers=%d, total_layers=%d.",
--                    pool_label,
--                    self.size,
--                    requested_bytes / 1e9,
--                    self.target_layer_num,
--                    draft_layer_num,
--                    self.layer_num,
--                )
--            else:
--                logger.info(
--                    "Allocating %s hierarchical KV host pool: %d tokens, %.2f GB host memory.",
--                    pool_label,
--                    self.size,
--                    requested_bytes / 1e9,
--                )
-+        logger.info("Allocating %.2f GB host memory for hierarchical cache.", requested_bytes / 1e9)
-
+         # Verify there is enough available host memory.
+         budget_device = self._transfer_device
+         allocation_bytes, available_bytes = host_memory_preflight(
+@@ -527,6 +560,7 @@ class HostKVCache(abc.ABC):
+                     allocation_bytes / 1e9,
+                 )
+ 
 +    def _init_host_buffers(self) -> None:
          self.kv_buffer = self.init_kv_buffer()
          self.fd = getattr(self.allocator, "fd", None)
-
--        # A lock for synchronized operations on memory allocation and state transitions.
--        self.lock = threading.RLock()
+ 
+@@ -540,6 +574,69 @@ class HostKVCache(abc.ABC):
+         """
+         return [self.size * self.size_per_token]
+ 
 +    def _post_init_host_buffers(self) -> None:
 +        pass
 +
@@ -281,17 +322,19 @@ index 972b1cb6..25358d55 100644
 +        self._init_host_buffers()
 +        self._post_init_host_buffers()
 +        self._host_memory_released = False
-         self.clear()
-
++        self.clear()
++
      def destroy(self):
+         """Unregister pinned host buffers in userspace before process exit.
+ 
 diff --git a/python/sglang/srt/mem_cache/pool_host/dsa.py b/python/sglang/srt/mem_cache/pool_host/dsa.py
-index e6d3d624..8655d22d 100644
+index cde89877fa..6c0d6aba89 100644
 --- a/python/sglang/srt/mem_cache/pool_host/dsa.py
 +++ b/python/sglang/srt/mem_cache/pool_host/dsa.py
-@@ -52,6 +52,23 @@ class DSAIndexerPoolHost(HostKVCache):
-
-     device_pool: DSATokenToKVPool
-
+@@ -62,6 +62,23 @@ logger = logging.getLogger(__name__)
+ class DSAIndexerPoolHost(HostKVCache):
+     """Host index pages with precomputed device-layer to compact-host-layer binding."""
+ 
 +    def _host_buffer_attr_names(self):
 +        return ("index_k_with_scale_buffer",)
 +
@@ -311,8 +354,8 @@ index e6d3d624..8655d22d 100644
 +
      def __init__(
          self,
-         device_pool: DSATokenToKVPool,
-@@ -105,6 +122,7 @@ class DSAIndexerPoolHost(HostKVCache):
+         buffer_info: IndexKeyBufferInfo,
+@@ -157,6 +174,7 @@ class DSAIndexerPoolHost(HostKVCache):
                  "skipping indexer buffer allocation",
                  self.size,
              )
@@ -320,22 +363,22 @@ index e6d3d624..8655d22d 100644
              self.lock = threading.RLock()
              self.clear()
              return
-@@ -139,6 +157,7 @@ class DSAIndexerPoolHost(HostKVCache):
+@@ -191,6 +209,7 @@ class DSAIndexerPoolHost(HostKVCache):
          self.init_kv_buffer()
          self._init_write_back_staging_buffers()
          self.lock = threading.RLock()
 +        self._host_memory_released = False
          self.clear()
-
-     def get_size_per_token(self):
+ 
+     def destroy(self):
 diff --git a/python/sglang/srt/mem_cache/pool_host/group.py b/python/sglang/srt/mem_cache/pool_host/group.py
-index 4abe9b3e..1fcf3ce7 100644
+index 9380bd6a8f..36da284aea 100644
 --- a/python/sglang/srt/mem_cache/pool_host/group.py
 +++ b/python/sglang/srt/mem_cache/pool_host/group.py
-@@ -35,6 +35,18 @@ class PoolEntry:
+@@ -42,6 +42,18 @@ class PoolEntry:
  class HostPoolGroup:
      """Allocation facade for an anchor host pool and its side pools."""
-
+ 
 +    def release_memory_occupation(self) -> None:
 +        for entry in self.entries:
 +            release = getattr(entry.host_pool, "release_memory_occupation", None)
@@ -352,13 +395,13 @@ index 4abe9b3e..1fcf3ce7 100644
          if not entries:
              raise ValueError("HostPoolGroup requires at least one pool entry.")
 diff --git a/python/sglang/srt/mem_cache/pool_host/mamba.py b/python/sglang/srt/mem_cache/pool_host/mamba.py
-index 79accc17..35e43a56 100644
+index 0418a3cdf9..f1ea8e9cc4 100644
 --- a/python/sglang/srt/mem_cache/pool_host/mamba.py
 +++ b/python/sglang/srt/mem_cache/pool_host/mamba.py
-@@ -72,6 +72,15 @@ def _npu_hicache_mamba_io_mode() -> str:
-
-
- class MambaPoolHost(HostKVCache):
+@@ -107,6 +107,15 @@ class MambaPoolHost(HostKVCache):
+     slot_state_device_tensors: tuple = ()
+     slot_state_buffers: tuple = ()
+ 
 +    def _host_buffer_attr_names(self):
 +        return ("kv_buffer", "temporal_buffer", "conv_buffer")
 +
@@ -370,33 +413,41 @@ index 79accc17..35e43a56 100644
 +
      def __init__(
          self,
-         device_pool: MambaPool,
-@@ -166,6 +175,7 @@ class MambaPoolHost(HostKVCache):
+         buffer_info: MambaStateBufferInfo,
+@@ -246,6 +255,7 @@ class MambaPoolHost(HostKVCache):
          self.kv_buffer = self.init_kv_buffer()
          self._configure_npu_mamba_io()
          self._init_write_back_staging_buffers()
 +        self._host_memory_released = False
          self.lock = threading.RLock()
          self.clear()
-
+ 
 diff --git a/python/sglang/srt/mem_cache/pool_host/mha.py b/python/sglang/srt/mem_cache/pool_host/mha.py
-index 198a15a7..61aff24c 100644
+index fdd5f48f75..5e6eed6d95 100644
 --- a/python/sglang/srt/mem_cache/pool_host/mha.py
 +++ b/python/sglang/srt/mem_cache/pool_host/mha.py
-@@ -161,6 +161,9 @@ class MHATokenToKVPoolHost(HostKVCache):
+@@ -259,6 +259,17 @@ class MHATokenToKVPoolHost(HostKVCache):
              element_size=self.element_dim * self.dtype.itemsize,
          )
-
-+        self._post_init_host_buffers()
+ 
++        # Kept so resume_memory_occupation can rebuild the write-back staging.
++        self._resume_buffer_info = buffer_info
++        self._resume_write_back_staging = write_back_staging
++        self._post_init_host_buffers(buffer_info, write_back_staging)
 +
-+    def _post_init_host_buffers(self) -> None:
-         if self.layout == "page_first":
-             # Transpose [page, layer, ...] -> [layer, page, ...] to get per-layer views
-             # This swaps strides without copying data
-@@ -779,6 +782,12 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
-
-     device_pool: MHATokenToKOnlyPool
-
++    def _post_init_host_buffers(
++        self, buffer_info=None, write_back_staging=None
++    ) -> None:
++        if buffer_info is None:
++            buffer_info = getattr(self, "_resume_buffer_info", None)
++            write_back_staging = getattr(self, "_resume_write_back_staging", None)
+         if self.layout == "page_unified":
+             # No per-component per-layer view exists: a layer's K and V are
+             # interleaved inside each head group's block. The page_unified
+@@ -946,6 +957,12 @@ class MHATokenToKVPoolHost(HostKVCache):
+ class MHATokenToKOnlyPoolHost(HostKVCache):
+     """Host pool for MiniMax sparse index-K buffers (no index V)."""
+ 
 +    def _host_buffer_attr_names(self):
 +        return ("k_buffer",)
 +
@@ -405,18 +456,18 @@ index 198a15a7..61aff24c 100644
 +
      def __init__(
          self,
-         device_pool: MHATokenToKOnlyPool,
-@@ -824,6 +833,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
+         buffer_info: IndexKeyBufferInfo,
+@@ -1020,6 +1037,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
          )
-
+ 
          self.init_kv_buffer()
 +        self._host_memory_released = False
          self.lock = threading.RLock()
          self.clear()
-
-@@ -835,6 +845,9 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
+ 
+@@ -1031,6 +1049,9 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
              dtype=torch.uint64,
-             device=self.device_pool.device,
+             device=self._transfer_device,
          )
 +        self._post_init_host_buffers()
 +
@@ -425,121 +476,49 @@ index 198a15a7..61aff24c 100644
              transposed = self.k_buffer.transpose(0, 1)
              self.k_data_refs = [transposed[i] for i in range(self.layer_num)]
 diff --git a/python/sglang/srt/mem_cache/pool_host/mla.py b/python/sglang/srt/mem_cache/pool_host/mla.py
-index b60325f8..9a2cbd22 100644
+index 7ac6df4065..dd8857e991 100644
 --- a/python/sglang/srt/mem_cache/pool_host/mla.py
 +++ b/python/sglang/srt/mem_cache/pool_host/mla.py
-@@ -67,6 +67,9 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
-     device_pool: MLATokenToKVPool
-     mtp_draft_device_pools: tuple[MLATokenToKVPool, ...] = ()
-
+@@ -100,6 +100,9 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
+     the shared HostKVCache signature but use the captured tensors and slot map.
+     """
+ 
 +    def _host_buffer_attr_names(self):
 +        return ("kv_buffer", "k_buffer", "v_buffer", "index_k_buffer", "index_k_scale_buffer")
 +
      def __init__(
          self,
-         device_pool: MLATokenToKVPool,
-@@ -127,6 +130,9 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
+         buffer_info: MLABufferInfo | MLAHostAllocation,
+@@ -301,6 +304,13 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
              element_size=self.kv_cache_dim * self.dtype.itemsize,
          )
-
-+        self._post_init_host_buffers()
+ 
++        # Kept so resume_memory_occupation can rebuild the write-back staging.
++        self._resume_write_back_staging = write_back_staging
++        self._post_init_host_buffers(write_back_staging)
 +
-+    def _post_init_host_buffers(self) -> None:
-         if self.layout in ("page_first", "page_first_kv_split"):
-             # Transpose [page, layer, ...] -> [layer, page, ...] to get per-layer views
-             # This swaps strides without copying data.  For page_first_kv_split,
++    def _post_init_host_buffers(self, write_back_staging=None) -> None:
++        if write_back_staging is None:
++            write_back_staging = getattr(self, "_resume_write_back_staging", None)
+         if self.layout == "page_unified":
+             # Transfers address the fused page buffer directly.
+             self.data_refs = []
 diff --git a/python/sglang/srt/mem_cache/pool_host/unified.py b/python/sglang/srt/mem_cache/pool_host/unified.py
-index f3aa0172..94d9e075 100644
+index 900363c617..017ccd1845 100644
 --- a/python/sglang/srt/mem_cache/pool_host/unified.py
 +++ b/python/sglang/srt/mem_cache/pool_host/unified.py
-@@ -6,7 +6,7 @@ from contextlib import contextmanager
-
- import torch
-
--from sglang.srt.mem_cache.pool_host.base import HostKVCache, host_memory_budget_bytes
-+from sglang.srt.mem_cache.pool_host.base import HostKVCache, host_memory_budget_bytes, _trim_host_allocator
- from sglang.srt.mem_cache.pool_host.common import (
-     ALLOC_MEMORY_FUNCS,
-     _cuda_host_unregister,
-@@ -174,6 +174,10 @@ class _SharedPageEnvelopeHostBacking:
-         self.allocator = get_allocator_from_storage(allocator_type)
-         self.lock = threading.RLock()
-         alloc_func = ALLOC_MEMORY_FUNCS[device_buffers[0].device]
-+        self._alloc_func = alloc_func
-+        self._total_bytes = total_bytes
-+        self._allocation_device = device
-+        self._released_users: set[str] = set()
-         self.raw = alloc_func(
-             (total_bytes,),
-             dtype=torch.uint8,
-@@ -203,6 +207,7 @@ class _SharedPageEnvelopeHostBacking:
-     def release(self, name: str) -> None:
-         with self.lock:
-             self._users.discard(name)
-+            self._released_users.discard(name)
-             self.destroy_if_unused()
-
-     def destroy_if_unused(self) -> None:
-@@ -211,14 +216,47 @@ class _SharedPageEnvelopeHostBacking:
-                 return
-             self._destroyed = True
-             events = self._begin_compaction()
-+            try:
-+                for event in events:
-+                    event.synchronize()
-+                if self.raw is not None and self.pin_memory and (_is_cuda or _is_hip):
-+                    _cuda_host_unregister(self.raw)
-+                self.raw = None
-+            finally:
-+                self._finish_compaction()
-+
-+    def release_memory_occupation(self, name: str) -> None:
-+        with self.lock:
-+            self._released_users.add(name)
-+            if self._released_users != self._users or self.raw is None:
-+                return
-+            events = self._begin_compaction()
-             try:
-                 for event in events:
-                     event.synchronize()
-                 if self.pin_memory and (_is_cuda or _is_hip):
-                     _cuda_host_unregister(self.raw)
-                 self.raw = None
-+                self.fd = None
-             finally:
-                 self._finish_compaction()
-+            _trim_host_allocator()
-+
-+    def resume_memory_occupation(self, name: str) -> None:
-+        with self.lock:
-+            if self.raw is None:
-+                available = host_memory_budget_bytes(self._total_bytes)
-+                if self._total_bytes > available:
-+                    raise ValueError("Not enough host memory to resume the unified HiCache pool.")
-+                self.raw = self._alloc_func(
-+                    (self._total_bytes,),
-+                    dtype=torch.uint8,
-+                    device=self._allocation_device,
-+                    pin_memory=self.pin_memory,
-+                    allocator=self.allocator,
-+                )
-+                self.fd = getattr(self.allocator, "fd", None)
-+            self._released_users.discard(name)
-
-     def page_buffer(self, name: str) -> torch.Tensor:
-         side = self.sides[name]
-@@ -695,6 +733,7 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
+@@ -126,6 +126,7 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
          self.fd = _shared_backing.fd
          self.lock = _shared_backing.lock
          self._destroyed = False
 +        self._host_memory_released = False
          _shared_backing.retain(pool_label)
-
+ 
      @classmethod
-@@ -815,6 +854,31 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
-             return host_indices, device_indices.cpu()
-         raise ValueError(f"Unsupported io backend: {io_backend}")
-
+@@ -266,6 +267,31 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
+         raw = self._shared_backing.raw
+         return raw.data_ptr(), raw.nbytes, side.page_bytes
+ 
 +    def release_memory_occupation(self) -> None:
 +        with self.lock:
 +            if self._host_memory_released:
@@ -569,13 +548,13 @@ index f3aa0172..94d9e075 100644
          if self._destroyed:
              return
 diff --git a/python/sglang/srt/mem_cache/unified_radix_cache.py b/python/sglang/srt/mem_cache/unified_radix_cache.py
-index 421a2157..34816e35 100644
+index e156d3c772..1d4c148930 100644
 --- a/python/sglang/srt/mem_cache/unified_radix_cache.py
 +++ b/python/sglang/srt/mem_cache/unified_radix_cache.py
-@@ -401,6 +401,21 @@ class UnifiedRadixCache(BasePrefixCache):
-
+@@ -543,6 +543,21 @@ class UnifiedRadixCache(BasePrefixCache):
+ 
          self.tree_core.kv_events.record_all_cleared()
-
+ 
 +    def release_memory_occupation(self) -> None:
 +        if self.enable_storage:
 +            logger.warning(
@@ -595,13 +574,13 @@ index 421a2157..34816e35 100644
          """Initialize HiCache infrastructure."""
          self.host_memory_mode = get_memory().hicache_host_memory_mode
 diff --git a/test/registered/unit/mem_cache/test_hybrid_pool_assembler.py b/test/registered/unit/mem_cache/test_hybrid_pool_assembler.py
-index eafba691..4ac0a4dc 100644
+index 10f024a80e..d156d25d99 100644
 --- a/test/registered/unit/mem_cache/test_hybrid_pool_assembler.py
 +++ b/test/registered/unit/mem_cache/test_hybrid_pool_assembler.py
-@@ -312,6 +312,32 @@ def _build_unified_host_pair(bundle):
-
-
- class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
+@@ -1993,6 +1993,32 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
+                 self.assertEqual(transfer.keys, hashes[-2:])
+                 cc.free_prefetch_host_buffers(operation, host_indices)
+ 
 +    def test_release_resume_shared_host_backing(self):
 +        full, swa = _build_unified_host_pair(_build_unified_swa_pool())
 +        self.addCleanup(full.destroy)
@@ -632,13 +611,13 @@ index eafba691..4ac0a4dc 100644
          page_size = 4
          full_pool, swa_pool = _build_unified_host_pair(
 diff --git a/test/registered/unit/mem_cache/test_mem_pool_host.py b/test/registered/unit/mem_cache/test_mem_pool_host.py
-index 360899c7..35a8ca83 100644
+index ef701ca060..c3933c0c69 100644
 --- a/test/registered/unit/mem_cache/test_mem_pool_host.py
 +++ b/test/registered/unit/mem_cache/test_mem_pool_host.py
-@@ -89,6 +89,20 @@ class TestHostKVCache(CustomTestCase):
+@@ -460,6 +460,20 @@ class TestHostKVCache(CustomTestCase):
                          host_pool.size * host_pool.size_per_token,
                      )
-
+ 
 +    def test_release_resume_drops_host_views_and_restores_capacity(self):
 +        import weakref
 +

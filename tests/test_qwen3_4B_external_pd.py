@@ -17,6 +17,7 @@ engines).
 """
 
 import os
+import secrets
 import socket
 import subprocess
 import tempfile
@@ -154,6 +155,8 @@ def _launch_sglang_server(
     disaggregation_bootstrap_port: int | None = None,
     disaggregation_ib_device: str | None = None,
     external_host: str = EXTERNAL_HOST,
+    api_key: str | None = None,
+    admin_api_key: str | None = None,
 ) -> subprocess.Popen:
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = ",".join(gpus)
@@ -178,6 +181,11 @@ def _launch_sglang_server(
         "--disaggregation-transfer-backend",
         "mooncake",
     ]
+    # SGLang 1.0 answers 403 on admin routes without an admin key, so an external server needs slime's key pair.
+    if api_key is not None:
+        cmd += ["--api-key", api_key]
+    if admin_api_key is not None:
+        cmd += ["--admin-api-key", admin_api_key]
     if disaggregation_ib_device is not None:
         cmd += ["--disaggregation-ib-device", disaggregation_ib_device]
     if disaggregation_bootstrap_port is not None:
@@ -201,7 +209,11 @@ def _launch_sglang_server(
         if process.poll() is not None:
             raise RuntimeError(f"{disaggregation_mode} server exited with code {process.returncode}; check {log_path}")
         try:
-            req = urllib.request.urlopen(f"http://{external_host}:{port}/server_info", timeout=2)
+            request = urllib.request.Request(
+                f"http://{external_host}:{port}/server_info",
+                headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
+            )
+            req = urllib.request.urlopen(request, timeout=2)
             if req.status == 200:
                 print(f"External sglang {disaggregation_mode} server is ready on GPUs {gpus}")
                 return process
@@ -220,6 +232,8 @@ def execute():
     print(f"Using external host for SGLang workers: {external_host}")
     print(f"Using SGLang disaggregation IB device: {disaggregation_ib_device}")
     processes: list[subprocess.Popen] = []
+    # One random key pair per run, shared by the external servers and slime.
+    api_key, admin_api_key = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
 
     # Restrict CUDA_VISIBLE_DEVICES to training GPUs before Ray starts so
     # ray's bundle allocator doesn't try to claim the external sglang GPUs.
@@ -238,6 +252,8 @@ def execute():
                     disaggregation_bootstrap_port=bootstrap_port,
                     disaggregation_ib_device=disaggregation_ib_device,
                     external_host=external_host,
+                    api_key=api_key,
+                    admin_api_key=admin_api_key,
                     log_path=f"/tmp/sglang_external_prefill_{idx}.log",
                 )
             )
@@ -250,6 +266,8 @@ def execute():
                     disaggregation_mode="decode",
                     disaggregation_ib_device=disaggregation_ib_device,
                     external_host=external_host,
+                    api_key=api_key,
+                    admin_api_key=admin_api_key,
                     log_path=f"/tmp/sglang_external_decode_{idx}.log",
                 )
             )
@@ -316,7 +334,10 @@ def execute():
         # inferred from /server_info on each external engine (1 prefill +
         # 1 decode, all tp=1).
         all_addrs = [f"{external_host}:{port}" for port in (*PREFILL_PORTS, *DECODE_PORTS)]
-        external_args = "--rollout-external-engine-addrs " + " ".join(all_addrs) + " "
+        external_args = (
+            "--rollout-external-engine-addrs " + " ".join(all_addrs) + " "
+            f"--sglang-api-key {api_key} --sglang-admin-api-key {admin_api_key} "
+        )
 
         # External engines have no NCCL group with the trainer, so weight
         # updates have to go through the disk-backed delta path: the trainer

@@ -238,8 +238,8 @@ def _train_args(
         "--log-probs-chunk-size 1024",
         # SGLang rollout (deterministic DSA + DeepEP low-latency + DeepGEMM)
         f"--rollout-num-gpus-per-engine {NUM_GPUS} --sglang-server-concurrency 128 "
-        "--sglang-mem-fraction-static 0.70 --sglang-enable-dp-attention --sglang-enable-dp-lm-head "
-        f"--sglang-ep-size {NUM_GPUS} --sglang-dp-size {NUM_GPUS} --sglang-moe-dp-size 1 "
+        "--sglang-mem-fraction-static 0.70 --sglang-enable-dp-lm-head "
+        f"--sglang-ep-size {NUM_GPUS} --sglang-attn-dp-size {NUM_GPUS} --sglang-moe-dp-size 1 "
         "--sglang-moe-dense-tp-size 1 --sglang-moe-a2a-backend deepep --sglang-deepep-mode low_latency "
         "--sglang-moe-runner-backend deep_gemm --sglang-fp8-gemm-runner-backend deep_gemm "
         f"--sglang-page-size 64 --sglang-kv-cache-dtype {kv_cache_dtype} --sglang-attention-backend dsa "

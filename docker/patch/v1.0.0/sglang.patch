@@ -1,0 +1,1504 @@
+diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
+index b0ba46a08e..a476d7ae5c 100644
+--- a/python/sglang/srt/arg_groups/fields/exec_.py
++++ b/python/sglang/srt/arg_groups/fields/exec_.py
+@@ -296,6 +296,7 @@ class ExecKernel(msgspec.Struct):
+         Arg(
+             help="Choose the runner backend for Blockwise FP8 GEMM operations. Options: 'auto' (default, auto-selects based on hardware; MXFP8 dense picks flashinfer_cutedsl on SM100/SM103 and FlashInfer CUTLASS on other supported Blackwell GPUs), 'deep_gemm' (JIT-compiled; enabled by default on NVIDIA Hopper (SM90) and Blackwell (SM100) when DeepGEMM is installed), 'flashinfer_trtllm' (optimal for Blackwell and low-latency), 'flashinfer_cutlass' (FlashInfer CUTLASS groupwise FP8 GEMM), 'flashinfer_cutedsl' (FlashInfer CuTe DSL MXFP8 GEMM on SM100/SM103), 'flashinfer_deepgemm' (Hopper SM90 only; uses swapAB optimization for small M dimensions in decoding), 'cutlass' (optimal for SM120 GPUs), 'triton' (fallback, widely compatible), 'aiter' (ROCm only), 'halops' (MXFP8 w8a8 dense GEMM from the optional HALOps wheel; SM100 only), 'xpu_scaled_mm' (Intel XPU only; torch scaled_mm, which auto already selects on XPU). ",
+             cli_name="--fp8-gemm-backend",
++            aliases=["--fp8-gemm-runner-backend"],
+             choices=FP8_GEMM_RUNNER_BACKEND_CHOICES,
+             resolvable=True,
+         ),
+@@ -305,6 +306,7 @@ class ExecKernel(msgspec.Struct):
+         Arg(
+             help="Choose the runner backend for NVFP4 GEMM operations. Options: 'auto' (default; selects flashinfer_cutedsl on SM100, marlin on SM80-SM90, flashinfer_cutlass otherwise (including SM120)), 'flashinfer_cutlass' (FlashInfer CUTLASS backend), 'flashinfer_cudnn' (FlashInfer cuDNN backend, optimal on CUDA 13+ with cuDNN 9.15+), 'flashinfer_cutedsl' (FlashInfer CuTe DSL backend), 'flashinfer_trtllm' (FlashInfer TensorRT-LLM backend, requires different weight preparation with shuffling), 'marlin' (weight-only W4A16 fallback for SM80+). ",
+             cli_name="--fp4-gemm-backend",
++            aliases=["--fp4-gemm-runner-backend"],
+             choices=FP4_GEMM_RUNNER_BACKEND_CHOICES,
+             resolvable=True,
+         ),
+@@ -322,6 +324,7 @@ class ExecKernel(msgspec.Struct):
+         Arg(
+             help="DSA (DeepSeek Sparse Attention) prefill backend. If not specified, auto-detects based on hardware and kv_cache_dtype. "
+             "'prims_ts': FlashInfer Prims-TS sparse MLA (SM100/SM103/SM107, fp8_e4m3 KV).",
++            aliases=["--nsa-prefill-backend"],
+             choices=[
+                 "flashmla_sparse",
+                 "flashmla_sparse_q8",
+@@ -387,6 +390,7 @@ class ExecKernel(msgspec.Struct):
+         Arg(
+             help="DSA (DeepSeek Sparse Attention) decode backend. If not specified, auto-detects based on hardware and kv_cache_dtype. "
+             "'prims_ts': FlashInfer Prims-TS sparse MLA (SM100/SM103/SM107, fp8_e4m3 KV).",
++            aliases=["--nsa-decode-backend"],
+             choices=[
+                 "flashmla_sparse",
+                 "flashmla_sparse_q8",
+@@ -593,6 +597,7 @@ class ExecMamba(msgspec.Struct):
+         str,
+         Arg(
+             help="The strategy to use for mamba radix cache.",
++            aliases=["--mamba-scheduler-strategy"],
+             choices=["auto", "no_buffer", "extra_buffer", "extra_buffer_lazy"],
+             resolvable=True,
+         ),
+@@ -717,10 +722,18 @@ class ExecGraph(msgspec.Struct):
+         ),
+     ] = None
+     cuda_graph_max_bs_decode: A[
+-        Optional[int], "Maximum batch size captured for the decode cuda graph."
++        Optional[int],
++        Arg(
++            help="Maximum batch size captured for the decode cuda graph.",
++            aliases=["--cuda-graph-max-bs"],
++        ),
+     ] = None
+     cuda_graph_max_bs_prefill: A[
+-        Optional[int], "Maximum batch size captured for the prefill cuda graph."
++        Optional[int],
++        Arg(
++            help="Maximum batch size captured for the prefill cuda graph.",
++            aliases=["--piecewise-cuda-graph-max-tokens"],
++        ),
+     ] = None
+     cuda_graph_max_seq_len_prefill: A[
+         Optional[int],
+@@ -729,11 +742,17 @@ class ExecGraph(msgspec.Struct):
+     ] = None
+     cuda_graph_bs_decode: A[
+         Optional[List[int]],
+-        "Explicit list of batch sizes to capture for the decode cuda graph.",
++        Arg(
++            help="Explicit list of batch sizes to capture for the decode cuda graph.",
++            aliases=["--cuda-graph-bs"],
++        ),
+     ] = None
+     cuda_graph_bs_prefill: A[
+         Optional[List[int]],
+-        "Explicit list of batch sizes to capture for the prefill cuda graph.",
++        Arg(
++            help="Explicit list of batch sizes to capture for the prefill cuda graph.",
++            aliases=["--piecewise-cuda-graph-tokens"],
++        ),
+     ] = None
+     cuda_graph_prefill_max_context: A[
+         Optional[int],
+diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
+index dc880377fb..65b506abd1 100644
+--- a/python/sglang/srt/disaggregation/decode.py
++++ b/python/sglang/srt/disaggregation/decode.py
+@@ -23,6 +23,7 @@ from __future__ import annotations
+ import contextlib
+ import hashlib
+ import logging
++import os
+ import random
+ import time
+ from collections import deque
+@@ -1468,6 +1469,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+                 self.gloo_group,
+             )
+ 
++        bootstrap_timeout = float(
++            os.environ.get("SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT", "600")
++        )
++        now = time.perf_counter()
++
+         for decode_req, poll in zip(self.queue.items(), polls):
+             if poll is None:
+                 continue
+@@ -1475,7 +1481,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+                 continue
+ 
+             if poll == KVPoll.Bootstrapping:
+-                pass
++                entry_time = (
++                    decode_req.req.time_stats.decode_prealloc_queue_entry_time
++                )
++                if entry_time > 0 and now - entry_time > bootstrap_timeout:
++                    error_message = (
++                        f"Decode prealloc timeout for request rank={self.tp_rank} "
++                        f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=} "
++                        f"after {bootstrap_timeout}s"
++                    )
++                    logger.error(error_message)
++                    prepare_abort(
++                        decode_req.req,
++                        error_message,
++                        status_code=HTTPStatus.GATEWAY_TIMEOUT,
++                    )
++                    if self.scheduler.metrics_reporter.enable_metrics:
++                        self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
+             elif poll == KVPoll.WaitingForInput:
+                 decode_req.waiting_for_input = True
+                 decode_req.req.time_stats.set_bootstrap_done_time()
+@@ -3670,6 +3692,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+         else:
+             polls = self._poll_with_metadata_gate()
+ 
++        transfer_timeout = float(
++            os.environ.get("SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT", "600")
++        )
++        now = time.perf_counter()
++
+         transferred_reqs = []
+         indices_to_remove = set()
+         # Queue-removed but held for deferred release; excluded from the metadata
+@@ -3810,7 +3837,17 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+                 KVPoll.WaitingForInput,
+                 KVPoll.Transferring,
+             ]:
+-                pass
++                entry_time = decode_req.req.time_stats.decode_transfer_queue_entry_time
++                if entry_time > 0 and now - entry_time > transfer_timeout:
++                    logger.error(
++                        "Decode transfer timeout for request rank=%s rid=%s room=%s "
++                        "after %ss",
++                        self.tp_rank,
++                        decode_req.req.rid,
++                        decode_req.req.bootstrap_room,
++                        transfer_timeout,
++                    )
++                    decode_req.kv_receiver.abort()
+             else:
+                 raise ValueError(f"Unexpected poll case: {poll}")
+ 
+diff --git a/python/sglang/srt/disaggregation/mooncake/conn.py b/python/sglang/srt/disaggregation/mooncake/conn.py
+index d99ea743dc..92432478b5 100644
+--- a/python/sglang/srt/disaggregation/mooncake/conn.py
++++ b/python/sglang/srt/disaggregation/mooncake/conn.py
+@@ -3102,12 +3102,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+                         if ret != 0:
+                             with self.session_lock:
+                                 self.session_failures[req.mooncake_session_id] += 1
+-                                # Failures should never happen if the session is not dead, if the session fails once, mark it as failed
+-                                if self.session_failures[req.mooncake_session_id] >= 1:
+-                                    self.failed_sessions.add(req.mooncake_session_id)
+-                                    logger.error(
+-                                        f"Session {req.mooncake_session_id} failed."
+-                                    )
+                             self._poison_unsettled_send(kv_chunk.room)
+                             self.conclude_failure(
+                                 bootstrap_room=kv_chunk.room,
+diff --git a/python/sglang/srt/disaggregation/prefill.py b/python/sglang/srt/disaggregation/prefill.py
+index 59b88e92dd..2520ec4a60 100644
+--- a/python/sglang/srt/disaggregation/prefill.py
++++ b/python/sglang/srt/disaggregation/prefill.py
+@@ -21,6 +21,7 @@ from __future__ import annotations
+ 
+ import hashlib
+ import logging
++import os
+ import time
+ from array import array
+ from collections import deque
+@@ -624,10 +625,31 @@ class PrefillBootstrapQueue:
+                 self.scheduler.attn_tp_cpu_group,
+             )
+ 
++        bootstrap_timeout = float(
++            os.environ.get("SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT", "600")
++        )
++        now = time.perf_counter()
++
+         for req, poll in zip(queue, polls):
+             if poll == KVPoll.Failed:
+                 self.scheduler.handle_bootstrap_failure(req)
+             elif poll == KVPoll.Bootstrapping:
++                # Abort requests stuck bootstrapping past the timeout.
++                # The request is removed through handle_bootstrap_failure,
++                # the queue-removing failure path that the KVPoll.Failed
++                # branch above also uses.
++                entry_time = req.time_stats.prefill_bootstrap_queue_entry_time
++                if entry_time > 0 and now - entry_time > bootstrap_timeout:
++                    logger.error(
++                        "Prefill bootstrap timed out after %.1fs for request "
++                        "rank=%s rid=%s room=%s",
++                        now - entry_time,
++                        self.tp_rank,
++                        req.rid,
++                        req.bootstrap_room,
++                    )
++                    self.scheduler.handle_bootstrap_failure(req)
++                    continue
+                 if not req.is_retracted and self.can_prefill_before_bootstrap(req):
+                     if not self.ensure_metadata_buffer(req):
+                         continue  # no more metadata buffer
+@@ -1363,6 +1385,11 @@ class SchedulerDisaggregationPrefillMixin:
+             self.attn_tp_cpu_group,
+         )
+ 
++        transfer_timeout = float(
++            os.environ.get("SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT", "600")
++        )
++        now = time.perf_counter()
++
+         # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
+         for req, poll in zip(transfer_queue, polls):
+             if rids_to_check is not None:
+@@ -1417,8 +1444,25 @@ class SchedulerDisaggregationPrefillMixin:
+                 continue
+ 
+             if poll in [KVPoll.WaitingForInput, KVPoll.Transferring]:
++                # Abort transfers stuck past the timeout. Unfinished requests
++                # simply stay in the queue; a timed-out request is removed via
++                # handle_inflight_transfer_failure (also used by the
++                # KVPoll.Failed branch below), which releases the KV cache
++                # and the sender.
++                entry_time = req.time_stats.prefill_transfer_queue_entry_time
++                if entry_time > 0 and now - entry_time > transfer_timeout:
++                    logger.error(
++                        "Prefill transfer timed out after %.1fs (state=%s) for "
++                        "request rank=%s rid=%s room=%s",
++                        now - entry_time,
++                        poll,
++                        get_parallel().tp_rank,
++                        req.rid,
++                        req.bootstrap_room,
++                    )
++                    self.handle_inflight_transfer_failure(req)
++                    done_reqs.append(req)
+                 # todo: set Transferring correctly in backend
+-                pass
+             elif poll == KVPoll.Success:  # transfer done
+                 if req.return_routed_experts:
+                     self.batch_result_processor._maybe_collect_routed_experts(req)
+@@ -2036,6 +2080,7 @@ class SchedulerDisaggregationPrefillMixin:
+         req.hidden_states_tensor = None
+         req.output_dsa_topk_indices = None
+         req.pending_bootstrap = True
++        req.time_stats.prefill_retry_count += 1
+         req.time_stats.reset_prefill_retry_time()
+         req.advance_cache_request_handle()
+         # A fresh lookup budget for the new attempt, as after a retraction.
+diff --git a/python/sglang/srt/entrypoints/engine.py b/python/sglang/srt/entrypoints/engine.py
+index 3d2360ecbe..33d0085867 100644
+--- a/python/sglang/srt/entrypoints/engine.py
++++ b/python/sglang/srt/entrypoints/engine.py
+@@ -89,6 +89,7 @@ from sglang.srt.managers.io_struct import (
+     LoadLoRAAdapterReqInput,
+     MultimodalDataInputFormat,
+     OpenSessionReqInput,
++    PostProcessWeightsReqInput,
+     ProfileReq,
+     ProfileReqType,
+     ReleaseMemoryOccupationReqInput,
+@@ -1814,6 +1815,20 @@ class Engine(EngineScoreMixin, EngineBase):
+             self.tokenizer_manager.update_weights_from_ipc(obj, None)
+         )
+ 
++    def post_process_weights(
++        self,
++        restore_weights_before_load: bool = False,
++        post_process_quantization: bool = False,
++    ):
++        """Optional post-processing for updated weights, e.g. quantization packing."""
++        obj = PostProcessWeightsReqInput(
++            restore_weights_before_load=restore_weights_before_load,
++            post_process_quantization=post_process_quantization,
++        )
++        return self.loop.run_until_complete(
++            self.tokenizer_manager.post_process_weights(obj, None)
++        )
++
+     def get_weights_by_name(self, name: str, truncate_size: int = 100):
+         """Get weights by parameter name."""
+         obj = GetWeightsByNameReqInput(name=name, truncate_size=truncate_size)
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index a60657fbd7..01b0c05ec3 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -161,6 +161,7 @@ from sglang.srt.managers.io_struct import (
+     PauseGenerationReqInput,
+     PdRoleSwitchReqInput,
+     PluginWeightUpdateReqInput,
++    PostProcessWeightsReqInput,
+     ProfileReq,
+     ReleaseMemoryOccupationReqInput,
+     ResumeMemoryOccupationReqInput,
+@@ -885,6 +886,14 @@ async def model_info():
+     return msgspec_to_builtins(result)
+ 
+ 
++@app.get("/get_weight_version")
++@app.get("/weight_version")
++async def weight_version():
++    """Get the current weight version."""
++    result = await model_info()
++    return {"weight_version": result.get("weight_version", None)}
++
++
+ @app.get("/get_server_info")
+ async def get_server_info(request: Request):
+     """Get the server information (deprecated - use /server_info instead)."""
+@@ -908,9 +917,18 @@ async def server_info(request: Request):
+     HiCache mirror by `GET /hicache/storage-backend`.
+     """
+     # Returns internal states per DP.
+-    internal_states: List[
+-        Dict[Any, Any]
+-    ] = await _global_state.tokenizer_manager.get_internal_state()
++    server_info_timeout = float(os.environ.get("SGLANG_SERVER_INFO_TIMEOUT", "2"))
++    try:
++        internal_states: List[Dict[Any, Any]] = await asyncio.wait_for(
++            _global_state.tokenizer_manager.get_internal_state(),
++            timeout=server_info_timeout,
++        )
++    except asyncio.TimeoutError:
++        logger.warning(
++            "Timed out getting internal state for /server_info after %.1fs; returning empty internal_states",
++            server_info_timeout,
++        )
++        internal_states = []
+ 
+     server_args = _global_state.tokenizer_manager.server_args
+ 
+@@ -1541,6 +1559,21 @@ async def update_weights_from_ipc(
+         return ORJSONResponse(content, status_code=HTTPStatus.BAD_REQUEST)
+ 
+ 
++@app.post("/post_process_weights")
++async def post_process_weights(
++    req: Annotated[PostProcessWeightsReqInput, Body()], request: Request
++):
++    """Optional post-processing for updated weights, e.g. quantization packing."""
++    success, message = await _global_state.tokenizer_manager.post_process_weights(
++        req, request
++    )
++
++    content = {"success": success, "message": message}
++    return ORJSONResponse(
++        content, status_code=200 if success else HTTPStatus.BAD_REQUEST
++    )
++
++
+ @app.post("/update_weight_version")
+ async def update_weight_version(
+     obj: Annotated[UpdateWeightVersionReqInput, Body()], request: Request
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+index 47c994815e..14f29c1a3f 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+@@ -2,6 +2,7 @@ from __future__ import annotations
+ 
+ import contextlib
+ import logging
++import os
+ from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple, Union
+ 
+ import torch
+@@ -211,6 +212,7 @@ class _IndexerTpSplit(NamedTuple):
+ if _is_cuda or _is_hip:
+     # Plain-torch graph helpers: usable wherever the split-op surface is.
+     from sglang.srt.layers.attention.dsa.head_gate import (
++        _match_head_gate_q_scale,
+         logits_head_gate_graph,
+         scale_head_gate_graph,
+     )
+@@ -459,6 +461,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+                 ),
+                 **k_norm_eps_kwargs,
+             )
++        env_neox_style = os.environ.get("INDEXER_ROPE_NEOX_STYLE")
++        if env_neox_style is not None:
++            if env_neox_style not in ("0", "1"):
++                raise ValueError(
++                    "INDEXER_ROPE_NEOX_STYLE must be either '0' or '1' when set."
++                )
++            is_neox_style = env_neox_style == "1"
++
+         self.rotary_emb = (
+             None
+             if self.skip_rope
+@@ -745,6 +755,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+     ):
+         weights = self._project_head_gates(x)
+         weights = weights * self.n_heads**-0.5
++        weights = _match_head_gate_q_scale(weights, q_scale)
+         weights = weights.unsqueeze(-1) * q_scale * self.softmax_scale
+         return weights
+ 
+@@ -752,6 +763,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+     def _apply_q_scale_and_softmax_scale(
+         self, weights: torch.Tensor, q_scale: torch.Tensor
+     ):
++        weights = _match_head_gate_q_scale(weights, q_scale)
+         return weights.unsqueeze(-1) * q_scale * self.softmax_scale
+ 
+     @torch.compile(dynamic=True)
+@@ -1052,6 +1064,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+ 
+         return False
+ 
++    def _maybe_repeat_query_heads(self, query: torch.Tensor) -> torch.Tensor:
++        if query.shape[1] < 32:
++            assert 32 % query.shape[1] == 0
++            query = query.repeat_interleave(32 // query.shape[1], dim=1)
++        return query
++
+     def _get_q_k_bf16(
+         self,
+         q_lora: torch.Tensor,
+@@ -2671,6 +2689,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+             query, key, weights_raw = self._get_q_k_bf16(
+                 q_lora, x, positions, enable_dual_stream, forward_batch=forward_batch
+             )
++            query = self._maybe_repeat_query_heads(query)
+             q_fp8, q_scale = self._quantize_query(query, act_quant)
+             with torch.cuda.stream(self.alt_stream):
+                 self._store_index_k_cache(
+@@ -2692,6 +2711,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+                 enable_dual_stream,
+                 forward_batch=forward_batch,
+             )
++            query = self._maybe_repeat_query_heads(query)
+ 
+             if enable_dual_stream:
+                 current_stream = torch.cuda.current_stream()
+diff --git a/python/sglang/srt/layers/attention/dsa/head_gate.py b/python/sglang/srt/layers/attention/dsa/head_gate.py
+index 264a12a0f0..615fb2caf0 100644
+--- a/python/sglang/srt/layers/attention/dsa/head_gate.py
++++ b/python/sglang/srt/layers/attention/dsa/head_gate.py
+@@ -9,6 +9,13 @@ _is_cuda = is_cuda()
+ _is_hip = is_hip()
+ 
+ 
++def _match_head_gate_q_scale(weights: torch.Tensor, q_scale: torch.Tensor) -> torch.Tensor:
++    if weights.shape[1] < q_scale.shape[1]:
++        assert q_scale.shape[1] % weights.shape[1] == 0
++        weights = weights.repeat_interleave(q_scale.shape[1] // weights.shape[1], dim=1)
++    return weights
++
++
+ if _is_cuda or _is_hip:
+ 
+     def _scale_head_gate_graph_fake_impl(
+@@ -43,7 +50,7 @@ if _is_cuda or _is_hip:
+         q_scale: torch.Tensor,
+     ) -> torch.Tensor:
+         return torch.empty(
+-            (x.shape[0], weight.shape[0], q_scale.shape[-1]),
++            (x.shape[0], q_scale.shape[1], q_scale.shape[-1]),
+             dtype=torch.float32,
+             device=x.device,
+         )
+@@ -59,5 +66,6 @@ if _is_cuda or _is_hip:
+     ) -> torch.Tensor:
+         out = torch.mm(x, weight.t(), out_dtype=torch.float32)
+         weights = out * n_heads_inv_sqrt
++        weights = _match_head_gate_q_scale(weights, q_scale)
+         weights = weights.unsqueeze(-1) * q_scale * softmax_scale
+         return weights
+diff --git a/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py b/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
+index 3e9f737f97..4c82cc773f 100644
+--- a/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
++++ b/python/sglang/srt/layers/quantization/compressed_tensors/compressed_tensors.py
+@@ -1452,6 +1452,10 @@ class CompressedTensorsLinearMethod(LinearMethodBase):
+     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+         layer.scheme.process_weights_after_loading(layer)
+ 
++    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
++        if hasattr(layer.scheme, "restore_weights_before_loading"):
++            layer.scheme.restore_weights_before_loading(layer)
++
+     def create_weights(
+         self,
+         layer: torch.nn.Module,
+@@ -1533,7 +1537,8 @@ class CompressedTensorsFusedMoEMethod(FusedMoEMethodBase):
+         layer.scheme.process_weights_after_loading(layer)
+ 
+     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+-        layer.scheme.restore_weights_before_loading(layer)
++        if hasattr(layer.scheme, "restore_weights_before_loading"):
++            layer.scheme.restore_weights_before_loading(layer)
+ 
+     def create_weights(
+         self,
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+index 5f74aed82f..931c7bab9d 100644
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -22,6 +22,8 @@ instead, such as sglang.srt.utils.common.
+ 
+ from __future__ import annotations
+ 
++from sglang.srt.managers.load_snapshot import LoadSnapshot
++
+ import copy
+ import logging
+ import pickle
+@@ -2243,6 +2245,8 @@ class UpdateWeightsFromTensorReqInput(BaseReq, kw_only=True):
+     weight_version: Optional[str] = None
+     # which runners the op applies to
+     selector: Literal["target", "draft", "all"] = "all"
++    # Legacy clients use this flag to update only the target model.
++    disable_draft_model: bool = False
+     # Whether to call torch.cuda.empty_cache() during flush
+     torch_empty_cache: bool = False
+ 
+@@ -2456,6 +2460,16 @@ class PluginWeightUpdateReqOutput(BaseReq, kw_only=True):
+         )
+ 
+ 
++class PostProcessWeightsReqInput(BaseReq, kw_only=True):
++    restore_weights_before_load: bool = False
++    post_process_quantization: bool = False
++
++
++class PostProcessWeightsReqOutput(BaseReq, kw_only=True):
++    success: bool
++    message: str
++
++
+ class CheckWeightsReqInput(BaseReq, kw_only=True):
+     action: str = "checksum"
+     allow_quant_error: bool = False
+@@ -2852,6 +2866,14 @@ class BlockReqInput(BaseReq, kw_only=True):
+     req_type: BlockReqType
+ 
+ 
++class GetLoadsReqInput(BaseReq, kw_only=True):
++    pass
++
++
++class GetLoadsReqOutput(BaseReq, kw_only=True):
++    snapshot: LoadSnapshot
++
++
+ class DumperControlReqInput(BaseReq, kw_only=True):
+     method: str
+     # JSON request body (guarded to be a dict at the /dumper endpoint).
+diff --git a/python/sglang/srt/managers/load_snapshot.py b/python/sglang/srt/managers/load_snapshot.py
+index d3547b545f..df7fa2e9d0 100644
+--- a/python/sglang/srt/managers/load_snapshot.py
++++ b/python/sglang/srt/managers/load_snapshot.py
+@@ -51,7 +51,7 @@ import mmap
+ import os
+ import struct
+ from contextlib import contextmanager
+-from typing import Optional
++from typing import Any, Optional
+ 
+ import msgspec
+ import msgspec.msgpack
+@@ -203,7 +203,7 @@ class QueueMetrics(msgspec.Struct, array_like=True):
+ # LoadSnapshot's nested sub-struct fields; every other struct field is a flat
+ # scalar returned under "core".
+ _SECTION_FIELDS = frozenset(
+-    {"memory", "speculative", "lora", "disaggregation", "queues"}
++    {"memory", "speculative", "lora", "disaggregation", "queues", "inflight"}
+ )
+ 
+ 
+@@ -239,8 +239,10 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
+     disaggregation: Optional[DisaggregationMetrics] = None
+     queues: Optional[QueueMetrics] = None
+ 
++    inflight: Optional[list[dict[str, Any]]] = None
++
+     VALID_SECTIONS = frozenset(
+-        {"core", "memory", "spec", "lora", "disagg", "queues", "all"}
++        {"core", "memory", "spec", "lora", "disagg", "queues", "inflight", "all"}
+     )
+ 
+     def to_dict(self, include: Optional[set[str]] = None) -> dict:
+@@ -269,6 +271,8 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
+                 continue
+             load[field] = msgspec.structs.asdict(section)
+ 
++        if self.inflight is not None and (include_all or "inflight" in include):
++            load["inflight"] = self.inflight
+         return load
+ 
+ 
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index 0a285fd44d..4de10f00b4 100644
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -787,6 +787,7 @@ class Req(ReqDllmMixin):
+         self.metrics_collector = metrics_collector
+         if time_stats is not None:
+             self.time_stats = SchedulerReqTimeStats.new_from_obj(time_stats)
++            self.time_stats.disagg_mode = disagg_mode
+         else:
+             self.time_stats = SchedulerReqTimeStats(disagg_mode=disagg_mode)
+         self.time_stats.set_metrics_collector(metrics_collector)
+@@ -2954,11 +2955,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+         retracted_reqs = []
+         reqs_to_abort: List[Req] = []
+         first_iter = True
++        num_minimum_reqs = (
++            0 if get_disagg().disaggregation_mode == "decode" else 1
++        )
+         while first_iter or (
+             not self.check_decode_mem(selected_indices=sorted_indices)
+         ):
+-            if len(sorted_indices) == 1:
+-                # Always keep at least one request
++            if len(sorted_indices) <= num_minimum_reqs:
++                # Unified mode keeps one request; decode disaggregation may retract all.
+                 break
+ 
+             first_iter = False
+@@ -3007,7 +3011,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+                     "retract_decode: aborted request %s: %s", req.rid, message
+                 )
+ 
+-        if len(sorted_indices) <= 1 and not self.check_decode_mem(
++        if sorted_indices and len(sorted_indices) <= num_minimum_reqs and not self.check_decode_mem(
+             selected_indices=sorted_indices
+         ):
+             # Even the last remaining request cannot fit in memory.
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 7239a840e6..55313005dd 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -192,6 +192,9 @@ from sglang.srt.managers.io_struct import (
+     PauseGenerationReqInput,
+     PdRoleSwitchReqInput,
+     PluginWeightUpdateReqInput,
++    PostProcessWeightsReqInput,
++    GetLoadsReqInput,
++    GetLoadsReqOutput,
+     ProfileReq,
+     ReleaseMemoryOccupationReqInput,
+     ReleaseMemoryOccupationReqOutput,
+@@ -2030,6 +2033,14 @@ class Scheduler(
+                     UpdateWeightVersionReqInput,
+                     self.handle_update_weight_version,
+                 ),
++                (
++                    GetLoadsReqInput,
++                    lambda req: GetLoadsReqOutput(snapshot=self.load_inquirer.get_loads(include_inflight=True)),
++                ),
++                (
++                    PostProcessWeightsReqInput,
++                    self.weight_updater.post_process_weights,
++                ),
+                 (
+                     GetWeightsByNameReqInput,
+                     self.weight_updater.get_weights_by_name,
+@@ -6568,6 +6579,12 @@ class Scheduler(
+                 # still runs one decode forward pass.
+                 # Then we reuse all existing code to clean up the KV cache allocation.
+                 logger.debug(f"Abort running request. {req.rid=}")
++                if self.disaggregation_mode == DisaggregationMode.PREFILL and hasattr(
++                    req, "disagg_kv_sender"
++                ):
++                    sender = getattr(req, "disagg_kv_sender", None)
++                    if sender is not None and hasattr(sender, "abort"):
++                        sender.abort()
+                 if recv_req.abort_message:
+                     # Timeout aborts carry an SLA message + 503 for the client.
+                     req.request_finish(
+diff --git a/python/sglang/srt/managers/scheduler_components/load_inquirer.py b/python/sglang/srt/managers/scheduler_components/load_inquirer.py
+index 2ccd192b21..8ae3441be1 100644
+--- a/python/sglang/srt/managers/scheduler_components/load_inquirer.py
++++ b/python/sglang/srt/managers/scheduler_components/load_inquirer.py
+@@ -105,7 +105,7 @@ class SchedulerLoadInquirer:
+             num_tokens += max(0, cr.seqlen - cr.prefix_len)
+         return num_tokens
+ 
+-    def get_loads(self) -> LoadSnapshot:
++    def get_loads(self, *, include_inflight: bool = False) -> LoadSnapshot:
+         """Build the per-DP-rank load snapshot for DP balancing and /v1/loads."""
+         stats = self.get_stats()
+         num_running_reqs = len(self.get_running_batch().reqs)
+@@ -221,6 +221,88 @@ class SchedulerLoadInquirer:
+             decode_host_staged_landed_reqs=decode_host_staged_landed,
+         )
+ 
++        inflight = None
++        if include_inflight:
++            now_perf = time.perf_counter()
++            inflight_queues = [("running", self.get_running_batch().reqs, None)]
++            if self.disaggregation_mode == DisaggregationMode.PREFILL:
++                inflight_queues += [
++                    ("waiting", self.get_waiting_queue(), "wait_queue_entry_time"),
++                    (
++                        "bootstrap",
++                        lists[ListKind.PD_BOOTSTRAP],
++                        "prefill_bootstrap_queue_entry_time",
++                    ),
++                    (
++                        "prefill_inflight",
++                        lists[ListKind.PD_SENDING],
++                        "prefill_transfer_queue_entry_time",
++                    ),
++                ]
++            elif self.disaggregation_mode == DisaggregationMode.DECODE:
++                inflight_queues += [
++                    ("waiting", self.get_waiting_queue(), "wait_queue_entry_time"),
++                    (
++                        "prealloc",
++                        lists[ListKind.PD_PREALLOC],
++                        "decode_prealloc_queue_entry_time",
++                    ),
++                    (
++                        "transfer",
++                        lists[ListKind.PD_RECEIVING],
++                        "decode_transfer_queue_entry_time",
++                    ),
++                    (
++                        "retracted",
++                        lists[ListKind.PD_RETRACTED],
++                        "decode_prealloc_queue_entry_time",
++                    ),
++                ]
++            else:
++                inflight_queues.append(
++                    ("waiting", self.get_waiting_queue(), "wait_queue_entry_time")
++                )
++
++            def describe_req(entry, stage, entry_time_field):
++                req = getattr(entry, "req", entry)
++                info = {
++                    "rid": getattr(req, "rid", None),
++                    "bootstrap_room": getattr(req, "bootstrap_room", None),
++                    "seqlen": getattr(entry, "seqlen", None),
++                    "stage": stage,
++                }
++                if entry_time_field is not None:
++                    time_stats = getattr(req, "time_stats", None)
++                    entry_time = (
++                        getattr(time_stats, entry_time_field, 0.0)
++                        if time_stats
++                        else 0.0
++                    )
++                    info["age_s"] = (
++                        round(now_perf - entry_time, 3) if entry_time else None
++                    )
++                if entry is not req:
++                    info["waiting_for_input"] = getattr(
++                        entry, "waiting_for_input", None
++                    )
++                    info["timeout_cancel_issued"] = getattr(
++                        entry, "timeout_cancel_issued", None
++                    )
++                return info
++
++            inflight = []
++            for name, queue, entry_time_field in inflight_queues:
++                inflight.append(
++                    {
++                        "name": name,
++                        "num_reqs": len(queue),
++                        "reqs": [
++                            describe_req(entry, name, entry_time_field)
++                            for entry in queue
++                        ],
++                    }
++                )
++
+         queues = QueueMetrics(
+             waiting=len(self.get_waiting_queue()),
+             grammar=stats.num_grammar_queue_reqs,
+@@ -258,4 +340,5 @@ class SchedulerLoadInquirer:
+             total_prefill_uncached_tokens=self.get_total_prefill_uncached_tokens(),
+             total_prefill_busy_us=self.get_total_prefill_busy_us(),
+             decode_moments=decode_moments,
++            inflight=inflight,
+         )
+diff --git a/python/sglang/srt/managers/scheduler_components/profiler_manager.py b/python/sglang/srt/managers/scheduler_components/profiler_manager.py
+index dcad49d618..37f7ac1b94 100644
+--- a/python/sglang/srt/managers/scheduler_components/profiler_manager.py
++++ b/python/sglang/srt/managers/scheduler_components/profiler_manager.py
+@@ -423,7 +423,7 @@ class SchedulerProfilerManager:
+                 if self.profiler_prefill_ct > self.profiler_target_prefill_ct:
+                     if self.profile_in_progress:
+                         self._stop_profile(stage=ForwardMode.EXTEND)
+-            elif batch.forward_mode.is_decode():
++            elif batch.forward_mode.is_decode() or batch.forward_mode.is_prebuilt():
+                 if self.profiler_decode_ct == 0:
+                     if self.profile_in_progress:
+                         # force trace flush (a prefill capture must not absorb decode steps)
+diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+index 5338ede62f..0b4b92d46c 100644
+--- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
++++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+@@ -43,6 +43,8 @@ from sglang.srt.managers.io_struct import (
+     InitWeightsUpdateGroupReqOutput,
+     PluginWeightUpdateReqInput,
+     PluginWeightUpdateReqOutput,
++    PostProcessWeightsReqInput,
++    PostProcessWeightsReqOutput,
+     ReleaseMemoryOccupationReqInput,
+     ReleaseMemoryOccupationReqOutput,
+     ResumeMemoryOccupationReqInput,
+@@ -224,12 +226,8 @@ class SchedulerWeightUpdaterManager:
+         recv_req: UpdateWeightsFromDistributedReqInput,
+     ) -> Tuple[bool, str]:
+         """Update the online model parameter, fanning out to the selected runners."""
+-        if self._session is None:
+-            return UpdateWeightsFromDistributedReqOutput(
+-                success=False,
+-                message="update_weights_from_distributed must run between "
+-                "begin_weight_update() and end_weight_update()",
+-            )
++        # Legacy clients stream buckets while paused and run post_process_weights
++        # themselves. New clients can still use an explicit begin/end session.
+         with self._observe_weight_load("distributed"):
+             self.scheduler.wait_for_launched_forward()
+             # only the target runner joined the update group; drafts load its receive
+@@ -250,9 +248,10 @@ class SchedulerWeightUpdaterManager:
+                     weights, recv_req.selector
+                 )
+             if success:
+-                self._session = msgspec.structs.replace(
+-                    self._session, loaded_weights=True
+-                )
++                if self._session is not None:
++                    self._session = msgspec.structs.replace(
++                        self._session, loaded_weights=True
++                    )
+                 self.record_weight_version_after_update(recv_req.weight_version)
+                 success, message = self.flush_cache_after_weight_update(
+                     recv_req, success, message
+@@ -276,19 +275,16 @@ class SchedulerWeightUpdaterManager:
+ 
+     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
+         """Update the online model parameter from tensors on the selected runners."""
+-        if self._session is None:
+-            return UpdateWeightsFromTensorReqOutput(
+-                success=False,
+-                message="update_weights_from_tensor must run between "
+-                "begin_weight_update() and end_weight_update()",
+-            )
++        # Legacy clients stream buckets while paused and run post_process_weights
++        # themselves. New clients can still use an explicit begin/end session.
+         with self._observe_weight_load("tensor"):
+             self.scheduler.wait_for_launched_forward()
+             named_tensors = self.tp_worker.deserialize_own_rank(
+                 recv_req.serialized_named_tensors
+             )
+             success, message = True, "Success"
+-            for _, runner in self._select_runners(recv_req.selector):
++            selector = "target" if recv_req.disable_draft_model else recv_req.selector
++            for _, runner in self._select_runners(selector):
+                 success, message = runner.weight_updater.update_weights_from_tensor(
+                     named_tensors=named_tensors,
+                     load_format=recv_req.load_format,
+@@ -296,9 +292,10 @@ class SchedulerWeightUpdaterManager:
+                 if not success:
+                     break
+             if success:
+-                self._session = msgspec.structs.replace(
+-                    self._session, loaded_weights=True
+-                )
++                if self._session is not None:
++                    self._session = msgspec.structs.replace(
++                        self._session, loaded_weights=True
++                    )
+                 self.record_weight_version_after_update(recv_req.weight_version)
+                 success, message = self.flush_cache_after_weight_update(
+                     recv_req, success, message
+@@ -475,6 +472,20 @@ class SchedulerWeightUpdaterManager:
+             [count for count, _ in outcomes],
+         )
+ 
++    def post_process_weights(self, recv_req: PostProcessWeightsReqInput):
++        success, message = True, "Success"
++        for _, runner in self._select_runners():
++            success, message = runner.post_process_weights(
++                restore_weights_before_load=recv_req.restore_weights_before_load,
++                post_process_quantization=recv_req.post_process_quantization,
++            )
++            if not success:
++                break
++        if not success:
++            logger.error(message)
++        torch.distributed.barrier(group=self.tp_cpu_group)
++        return PostProcessWeightsReqOutput(success=success, message=message)
++
+     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
+         scheduler = self.scheduler
+         idle = self.is_fully_idle(
+diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sglang/srt/managers/tokenizer_control_mixin.py
+index c9f1e07550..1926013e90 100644
+--- a/python/sglang/srt/managers/tokenizer_control_mixin.py
++++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
+@@ -61,6 +61,10 @@ from sglang.srt.managers.io_struct import (
+     PdRoleSwitchReqOutput,
+     PluginWeightUpdateReqInput,
+     PluginWeightUpdateReqOutput,
++    PostProcessWeightsReqInput,
++    GetLoadsReqInput,
++    GetLoadsReqOutput,
++    PostProcessWeightsReqOutput,
+     ProfileReq,
+     ProfileReqOutput,
+     ProfileReqType,
+@@ -125,6 +129,8 @@ _COMMUNICATOR_SPECS = [
+     ("update_weights_from_tensor", UpdateWeightsFromTensorReqOutput),
+     ("update_weights_from_ipc", UpdateWeightsFromIPCReqOutput),
+     ("update_weight_version", UpdateWeightVersionReqOutput),
++    ("post_process_weights", PostProcessWeightsReqOutput),
++    ("get_loads", GetLoadsReqOutput),
+     ("get_weights_by_name", GetWeightsByNameReqOutput),
+     ("release_memory_occupation", ReleaseMemoryOccupationReqOutput),
+     ("resume_memory_occupation", ResumeMemoryOccupationReqOutput),
+@@ -918,6 +924,16 @@ class TokenizerControlMixin:
+         self.auto_create_handle_loop()
+         await self.resume_memory_occupation_communicator(obj)
+ 
++    async def post_process_weights(
++        self: TokenizerManager,
++        obj: PostProcessWeightsReqInput,
++        request: Optional[fastapi.Request] = None,
++    ) -> Tuple[bool, str]:
++        self.auto_create_handle_loop()
++        async with self.model_update_lock.writer_lock:
++            results = await self.post_process_weights_communicator(obj)
++        return FanOutCommunicator.merge_results(results)
++
+     async def check_weights(
+         self: TokenizerManager,
+         obj: CheckWeightsReqInput,
+@@ -1050,6 +1066,10 @@ class TokenizerControlMixin:
+         ):
+             return []
+ 
++        if include is None or "all" in include or "inflight" in include:
++            responses = await self.get_loads_communicator(GetLoadsReqInput())
++            return [res.snapshot for res in responses if dp_rank is None or res.snapshot.dp_rank == dp_rank]
++
+         reader = self.load_snapshot_reader
+         if dp_rank is not None:
+             load = reader.read(dp_rank)
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 4ac9f3023e..bb3538fe7a 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -3590,7 +3590,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                 # On a decrease the collector drops the negative delta; restart
+                 # the baseline from the new count.
+                 state.time_stats.set_last_time()
+-                state.last_completion_tokens = completion_tokens
++            state.last_completion_tokens = completion_tokens
+ 
+         if state.finished:
+             spec_verify_ct = (
+diff --git a/python/sglang/srt/managers/tp_worker.py b/python/sglang/srt/managers/tp_worker.py
+index eaaa2e077d..540998c0f9 100644
+--- a/python/sglang/srt/managers/tp_worker.py
++++ b/python/sglang/srt/managers/tp_worker.py
+@@ -39,6 +39,7 @@ from sglang.srt.managers.io_struct import (
+     InitWeightsUpdateGroupReqInput,
+     LoadLoRAAdapterFromTensorsReqInput,
+     LoadLoRAAdapterReqInput,
++    PostProcessWeightsReqInput,
+     SendWeightsToRemoteInstanceReqInput,
+     UnloadLoRAAdapterReqInput,
+ )
+@@ -194,6 +195,13 @@ class BaseTpWorker(ABC):
+         )
+         return success, message
+ 
++    def post_process_weights(self, recv_req: PostProcessWeightsReqInput):
++        success, message = self.model_runner.post_process_weights(
++            restore_weights_before_load=recv_req.restore_weights_before_load,
++            post_process_quantization=recv_req.post_process_quantization,
++        )
++        return success, message
++
+     def deserialize_own_rank(self, serialized_named_tensors):
+         """Each rank deserializes only its own payload (index tp_rank);
+         deserializing another rank's copy would break producer-side CUDA-IPC
+diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
+index f325a52a85..626d24d48f 100644
+--- a/python/sglang/srt/mem_cache/memory_pool.py
++++ b/python/sglang/srt/mem_cache/memory_pool.py
+@@ -5706,9 +5706,12 @@ class DSATokenToKVPool(MLATokenToKVPool):
+         tail_dtype = torch.bfloat16
+         tail_width = index_kpool + tail_extra_slots
+         with (
+-            torch.cuda.use_mem_pool(self.custom_mem_pool)
+-            if self.custom_mem_pool
+-            else nullcontext()
++            (
++                torch.cuda.use_mem_pool(self.custom_mem_pool)
++                if self.custom_mem_pool
++                else nullcontext()
++            ),
++            self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE),
+         ):
+             self._compress_tail_k: Optional[List[torch.Tensor]] = [
+                 torch.zeros(
+diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
+index 7693660b5b..00c9606a38 100644
+--- a/python/sglang/srt/mem_cache/radix_cache.py
++++ b/python/sglang/srt/mem_cache/radix_cache.py
+@@ -616,9 +616,7 @@ class RadixCache(BasePrefixCache):
+             node.lock_ref -= 1
+             self._update_leaf_status(node)
+             if node.parent is None:
+-                assert node is self.root_node, (
+-                    "This request holds the node from another tree"
+-                )
++                break
+             node = node.parent
+         return DecLockRefResult(delta=delta)
+ 
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index 3847368afc..1491b2cd47 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -510,7 +510,8 @@ class ModelRunner:
+         self.kv_offload_fenced_on_forward_stream = False
+ 
+         # CPU offload
+-        set_offloader(create_offloader())
++        if not is_draft_worker:
++            set_offloader(create_offloader())
+ 
+         self._weight_checker = WeightChecker(get_model=lambda: self.model)
+ 
+@@ -1984,6 +1985,12 @@ class ModelRunner:
+             placement.on_forward_end(forward_batch)
+ 
+         no_copy_to_cpu = not get_schedule().disable_overlap_schedule
++        cuda_graph_num_tokens = None
++        decode_graph_runner = getattr(self, "decode_cuda_graph_runner", None)
++        if getattr(decode_graph_runner, "bs", None):
++            cuda_graph_num_tokens = decode_graph_runner.bs * getattr(
++                decode_graph_runner, "num_tokens_per_bs", 1
++            )
+         if (
+             not self.is_draft_worker
+             and (experts_capturer := get_global_experts_capturer()) is not None
+@@ -1991,7 +1998,7 @@ class ModelRunner:
+             output.routed_experts_output = experts_capturer.on_forward_end(
+                 forward_batch=forward_batch,
+                 can_run_graph=output.can_run_graph,
+-                cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
++                cuda_graph_batch=cuda_graph_num_tokens,
+                 no_copy_to_cpu=no_copy_to_cpu,
+             )
+ 
+@@ -1999,7 +2006,7 @@ class ModelRunner:
+             output.indexer_topk_output = indexer_capturer.on_forward_end(
+                 forward_batch=forward_batch,
+                 can_run_graph=output.can_run_graph,
+-                cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
++                cuda_graph_batch=cuda_graph_num_tokens,
+                 no_copy_to_cpu=no_copy_to_cpu,
+             )
+ 
+@@ -2442,6 +2449,39 @@ class ModelRunner:
+         )
+         self._rearm_eplb_after_elastic_scale()
+ 
++    def post_process_weights(
++        self,
++        restore_weights_before_load: bool = False,
++        post_process_quantization: bool = False,
++    ):
++        """Run optional post-loading hooks, such as quantization repacking."""
++        from sglang.srt.model_loader.loader import device_loading_context
++
++        if self.device == "cuda":
++            target_device = torch.device("cuda", torch.cuda.current_device())
++        else:
++            target_device = torch.device(self.device)
++
++        if restore_weights_before_load:
++            for _, module in self.model.named_modules():
++                quant_method = getattr(module, "quant_method", None)
++                if quant_method is not None and hasattr(
++                    quant_method, "restore_weights_before_loading"
++                ):
++                    with device_loading_context(module, target_device):
++                        quant_method.restore_weights_before_loading(module)
++
++        if post_process_quantization:
++            for _, module in self.model.named_modules():
++                quant_method = getattr(module, "quant_method", None)
++                if quant_method is not None and hasattr(
++                    quant_method, "process_weights_after_loading"
++                ):
++                    with device_loading_context(module, target_device):
++                        quant_method.process_weights_after_loading(module)
++
++        return True, "Success"
++
+     def _report_elastic_scale_failure(self, error: str, effective_size: int) -> None:
+         if get_parallel().tp_rank != 0 or get_exec().moe.is_ep_scale_joiner:
+             return
+diff --git a/python/sglang/srt/models/glm4v_moe.py b/python/sglang/srt/models/glm4v_moe.py
+index 589a8d5df1..ceea89c5ef 100644
+--- a/python/sglang/srt/models/glm4v_moe.py
++++ b/python/sglang/srt/models/glm4v_moe.py
+@@ -42,6 +42,8 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
+ 
+         self.pp_group = get_parallel().pp_group
+         self.config = config
++        self.config.encoder_only = getattr(config, "encoder_only", False)
++        self.config.language_only = getattr(config, "language_only", False)
+         self.use_data_parallel = get_mm().mm_enable_dp_encoder
+         vision_utils.update_vit_attn_dummy_heads_config(self.config)
+         self.quant_config = quant_config
+@@ -50,11 +52,30 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
+         if self.num_fused_shared_experts:
+             log_info_on_rank0(logger, "Shared experts fusion optimization enabled.")
+ 
+-        self.model = Glm4MoeModel(
+-            config,
+-            quant_config,
+-            prefix=add_prefix("language_model", prefix),
+-        )
++        if not self.config.encoder_only:
++            self.model = Glm4MoeModel(
++                config,
++                quant_config,
++                prefix=add_prefix("language_model", prefix),
++            )
++
++            if self.pp_group.is_last_rank:
++                if self.pp_group.world_size == 1 and self.config.tie_word_embeddings:
++                    self.lm_head = self.model.embed_tokens
++                else:
++                    self.lm_head = ParallelLMHead(
++                        config.vocab_size,
++                        config.hidden_size,
++                        quant_config=quant_config,
++                        prefix=add_prefix("lm_head", prefix),
++                        use_attn_tp_group=get_parallel().enable_dp_lm_head,
++                    )
++            else:
++                # ranks other than the last rank will have a placeholder layer
++                self.lm_head = PPMissingLayer()
++        else:
++            self.lm_head = None
++
+         self.visual = Glm4vVisionModel(
+             config.vision_config,
+             quant_config=quant_config,
+@@ -62,24 +83,14 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
+             use_data_parallel=self.use_data_parallel,
+         )
+ 
+-        if self.pp_group.is_last_rank:
+-            if self.pp_group.world_size == 1 and self.config.tie_word_embeddings:
+-                self.lm_head = self.model.embed_tokens
+-            else:
+-                self.lm_head = ParallelLMHead(
+-                    config.vocab_size,
+-                    config.hidden_size,
+-                    quant_config=quant_config,
+-                    prefix=add_prefix("lm_head", prefix),
+-                    use_attn_tp_group=get_parallel().enable_dp_lm_head,
+-                )
+-        else:
+-            # ranks other than the last rank will have a placeholder layer
+-            self.lm_head = PPMissingLayer()
+-
+         self.logits_processor = LogitsProcessor(config)
+         self.pooler = Pooler(pooling_type=PoolingType.LAST, normalize=True)
+-        self.is_mrope_enabled = "mrope_section" in self.config.rope_scaling
++        rope_config = (
++            getattr(self.config, "rope_scaling", None)
++            or getattr(self.config, "rope_parameters", None)
++            or {}
++        )
++        self.is_mrope_enabled = "mrope_section" in rope_config
+ 
+         # For EAGLE3 support
+         self.capture_aux_hidden_states = False
+@@ -211,6 +222,10 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
+                 # Skip loading extra bias for GPTQ models.
+                 if name.endswith(".bias") and name not in params_dict:
+                     continue
++                if (
++                    self.config.encoder_only or self.config.language_only
++                ) and name not in params_dict:
++                    continue
+                 if name not in params_dict:
+                     continue
+ 
+@@ -226,6 +241,8 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
+                     param_name, weight_name, expert_id, shard_id = mapping
+                     if weight_name not in name:
+                         continue
++                    if "visual" in name or self.config.encoder_only:
++                        continue
+ 
+                     # Mark as expert weight regardless of whether we can process it
+                     is_expert_weight = True
+@@ -257,6 +274,10 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
+                     # Skip loading extra bias for GPTQ models.
+                     if name.endswith(".bias") and name not in params_dict:
+                         continue
++                    if (
++                        self.config.encoder_only or self.config.language_only
++                    ) and name not in params_dict:
++                        continue
+                     if name not in params_dict:
+                         continue
+ 
+diff --git a/python/sglang/srt/multimodal/processors/glm4v.py b/python/sglang/srt/multimodal/processors/glm4v.py
+index d4545e2ba8..83769f7dd1 100644
+--- a/python/sglang/srt/multimodal/processors/glm4v.py
++++ b/python/sglang/srt/multimodal/processors/glm4v.py
+@@ -7,7 +7,10 @@ import numpy as np
+ import torch
+ 
+ from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
+-from sglang.srt.managers.req_types import MultimodalProcessorOutput
++from sglang.srt.managers.req_types import (
++    MultimodalDataItem,
++    MultimodalProcessorOutput,
++)
+ from sglang.srt.models.glm4v import Glm4vForConditionalGeneration
+ from sglang.srt.models.glm4v_moe import Glm4vMoeForConditionalGeneration
+ from sglang.srt.multimodal.media_io import GLM_MEDIA_CONFIG_KEYS
+@@ -584,6 +587,39 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
+             return [offset for offset in all_offsets if is_video_offset(offset)]
+         return [offset for offset in all_offsets if not is_video_offset(offset)]
+ 
++    def get_mm_data(self, prompt, embeddings, img_grid_thw):
++        input_ids, offsets, _ = self.build_input_ids(prompt, img_grid_thw=img_grid_thw)
++        image_embeddings = (
++            embeddings.get(Modality.IMAGE, embeddings)
++            if isinstance(embeddings, dict)
++            else embeddings
++        )
++        mm_items = [
++            MultimodalDataItem(
++                modality=Modality.IMAGE,
++                offsets=offsets,
++                precomputed_embeddings=image_embeddings,
++            )
++        ]
++
++        mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
++            input_ids=torch.tensor(input_ids, dtype=torch.long).unsqueeze(0),
++            hf_config=self.hf_config,
++            image_grid_thw=img_grid_thw,
++            video_grid_thw=None,
++            attention_mask=None,
++        )
++
++        return MultimodalProcessorOutput(
++            input_ids=input_ids,
++            mm_items=mm_items,
++            im_start_id=self.IM_START_TOKEN_ID,
++            im_end_id=self.IM_END_TOKEN_ID,
++            im_token_id=self.IM_TOKEN_ID,
++            mrope_positions=mrope_positions.squeeze(1),
++            mrope_position_delta=mrope_position_delta,
++        )
++
+     def compute_mrope_positions(self, input_ids, mm_items):
+         image_grid_thw = None
+         video_grid_thw = None
+diff --git a/python/sglang/srt/multimodal/processors/qwen_vl.py b/python/sglang/srt/multimodal/processors/qwen_vl.py
+index 7225ac60e0..d4bd19b46a 100644
+--- a/python/sglang/srt/multimodal/processors/qwen_vl.py
++++ b/python/sglang/srt/multimodal/processors/qwen_vl.py
+@@ -993,7 +993,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+         **kwargs,
+     ):
+         entry_time = time.perf_counter()
+-        base_output = await self.load_mm_data(
++        base_output = await self.legacy_load_mm_data(
+             prompt=input_text,
+             image_data=image_data,
+             video_data=request_obj.video_data,
+diff --git a/python/sglang/srt/observability/http_request_metrics.py b/python/sglang/srt/observability/http_request_metrics.py
+index e63229af37..3f909ed8bf 100644
+--- a/python/sglang/srt/observability/http_request_metrics.py
++++ b/python/sglang/srt/observability/http_request_metrics.py
+@@ -114,6 +114,12 @@ def _get_fastapi_request_path(request) -> Tuple[str, bool]:
+     for route in request.app.routes:
+         match, child_scope = route.matches(request.scope)
+         if match == Match.FULL:
+-            return getattr(route, "path", request.url.path), True
++            path = getattr(route, "path", None) or getattr(route, "path_format", None)
++            if path is None:
++                child_route = child_scope.get("route")
++                path = getattr(child_route, "path", None) or getattr(
++                    child_route, "path_format", None
++                )
++            return path or request.url.path, True
+ 
+     return request.url.path, False
+diff --git a/python/sglang/srt/observability/req_time_stats.py b/python/sglang/srt/observability/req_time_stats.py
+index 49ce6a5963..8cb8474ad6 100644
+--- a/python/sglang/srt/observability/req_time_stats.py
++++ b/python/sglang/srt/observability/req_time_stats.py
+@@ -667,6 +667,20 @@ class SchedulerOutputTimeStats(
+     forward_entry_time: Optional[float] = None
+     prefill_finished_time: Optional[float] = None
+     queue_time: float = 0.0
++    # PD disaggregation timings in seconds, set only on the matching role.
++    pd_prefill_retry_count: Optional[int] = None
++    pd_prefill_bootstrap_queue_duration: Optional[float] = None
++    pd_prefill_bootstrap_duration: Optional[float] = None
++    pd_prefill_alloc_wait_duration: Optional[float] = None
++    pd_prefill_forward_duration: Optional[float] = None
++    pd_prefill_transfer_queue_duration: Optional[float] = None
++    pd_decode_prealloc_duration: Optional[float] = None
++    pd_decode_bootstrap_duration: Optional[float] = None
++    pd_decode_alloc_wait_duration: Optional[float] = None
++    pd_decode_transfer_duration: Optional[float] = None
++    pd_decode_forward_duration: Optional[float] = None
++    pd_transfer_speed_gb_s: Optional[float] = None
++    pd_transfer_total_mb: Optional[float] = None
+ 
+     def to_meta_info(self) -> Dict[str, float]:
+         return {
+@@ -720,6 +734,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
+ 
+     # bootstrap sub-phase tracking (PD disagg)
+     bootstrap_done_time: float = 0.0
++    prefill_retry_count: int = 0
+ 
+     # only for request tracing
+     scheduler_recv_time: float = 0.0
+@@ -763,8 +778,78 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
+             storage_staging_wait=_finished_wait(
+                 self.storage_staging_wait_s, self._storage_staging_wait
+             ),
++            **self._pd_output_fields(),
+         )
+ 
++    def _pd_output_fields(self) -> Dict[str, Any]:
++        """PD stage durations for meta_info (read by slime's observability)."""
++        fields: Dict[str, Any] = {}
++
++        def duration(key: str, start: float, end: float):
++            if start > 0.0 and end > 0.0 and end >= start:
++                fields[key] = end - start
++
++        if self.disagg_mode == DisaggregationMode.PREFILL:
++            fields["pd_prefill_retry_count"] = self.prefill_retry_count
++            duration(
++                "pd_prefill_bootstrap_queue_duration",
++                self.prefill_bootstrap_queue_entry_time,
++                self.wait_queue_entry_time,
++            )
++            duration(
++                "pd_prefill_bootstrap_duration",
++                self.prefill_bootstrap_queue_entry_time,
++                self.bootstrap_done_time,
++            )
++            duration(
++                "pd_prefill_alloc_wait_duration",
++                self.bootstrap_done_time,
++                self.wait_queue_entry_time,
++            )
++            duration(
++                "pd_prefill_forward_duration",
++                self.forward_entry_time,
++                self.completion_time,
++            )
++            duration(
++                "pd_prefill_transfer_queue_duration",
++                self.prefill_transfer_queue_entry_time,
++                self.completion_time,
++            )
++        elif self.disagg_mode == DisaggregationMode.DECODE:
++            duration(
++                "pd_decode_prealloc_duration",
++                self.decode_prealloc_queue_entry_time,
++                self.decode_transfer_queue_entry_time,
++            )
++            duration(
++                "pd_decode_bootstrap_duration",
++                self.decode_prealloc_queue_entry_time,
++                self.bootstrap_done_time,
++            )
++            duration(
++                "pd_decode_alloc_wait_duration",
++                self.bootstrap_done_time,
++                self.decode_transfer_queue_entry_time,
++            )
++            duration(
++                "pd_decode_transfer_duration",
++                self.decode_transfer_queue_entry_time,
++                self.wait_queue_entry_time,
++            )
++            duration(
++                "pd_decode_forward_duration",
++                self.forward_entry_time,
++                self.completion_time,
++            )
++        else:
++            return fields
++        if self.transfer_speed_gb_s > 0.0:
++            fields["pd_transfer_speed_gb_s"] = self.transfer_speed_gb_s
++        if self.transfer_total_mb > 0.0:
++            fields["pd_transfer_total_mb"] = self.transfer_total_mb
++        return fields
++
+     def set_scheduler_recv_time(self, ts=None):
+         calibrate_time_diff()
+         ts = ts or time.perf_counter()
+diff --git a/python/sglang/srt/server_args.py b/python/sglang/srt/server_args.py
+index 0683990cbf..f76e46a82e 100644
+--- a/python/sglang/srt/server_args.py
++++ b/python/sglang/srt/server_args.py
+@@ -36,6 +36,7 @@ from sglang.srt.arg_groups.arg_utils import (
+ from sglang.srt.arg_groups.argparse_actions import (
+     DeprecatedAction,
+     DeprecatedAliasStoreAction,
++    DeprecatedStoreConstAction,
+ )
+ from sglang.srt.arg_groups.choices import reject_removed_choice
+ from sglang.srt.arg_groups.model_override_base import (
+@@ -437,6 +438,26 @@ class ServerArgs:
+                 error_message=f"{flag} was removed in SGLang 1.0; {replacement}.",
+                 help=argparse.SUPPRESS,
+             )
++        parser.add_argument(
++            "--prefill-round-robin-balance",
++            action=DeprecatedAction,
++            help="Deprecated; prefill balancing is handled by the PD router.",
++        )
++        for legacy_flag, backend in (
++            ("--enable-breakable-cuda-graph", "breakable"),
++            ("--disable-piecewise-cuda-graph", "disabled"),
++            ("--enforce-piecewise-cuda-graph", "tc_piecewise"),
++        ):
++            new_flag = f"--cuda-graph-backend-prefill={backend}"
++            parser.add_argument(
++                legacy_flag,
++                action=DeprecatedStoreConstAction,
++                dest="cuda_graph_backend_prefill",
++                const_value=backend,
++                default=argparse.SUPPRESS,
++                new_flag=new_flag,
++                help=f"Deprecated alias for {new_flag}.",
++            )
+         # `mamba_max_states_per_path` is `no_cli=True`; any cap still applies.
+         parser.add_argument(
+             "--mamba-max-states-per-path",
+diff --git a/python/sglang/srt/speculative/eagle_draft_cuda_graph_runner.py b/python/sglang/srt/speculative/eagle_draft_cuda_graph_runner.py
+index e216861806..14c71fa12e 100644
+--- a/python/sglang/srt/speculative/eagle_draft_cuda_graph_runner.py
++++ b/python/sglang/srt/speculative/eagle_draft_cuda_graph_runner.py
+@@ -710,8 +710,10 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
+         if not _topk_in_place(forward_batch.spec_info, buffers):
+             copy_dsts += [buffers.topk_p[:raw_bs], buffers.topk_index[:raw_bs]]
+             copy_srcs += [
+-                forward_batch.spec_info.topk_p,
+-                forward_batch.spec_info.topk_index,
++                forward_batch.spec_info.topk_p.clamp(0.0, 1.0),
++                forward_batch.spec_info.topk_index.clamp(
++                    0, self.model_runner.model_config.vocab_size - 1
++                ),
+             ]
+         if self.model_runner.model_config.model_is_mrope:
+             if bs != raw_bs or forward_batch.mrope_positions is None:
+diff --git a/python/sglang/srt/utils/auth_levels.json b/python/sglang/srt/utils/auth_levels.json
+index 3e67cc93b7..dc20e6ee30 100644
+--- a/python/sglang/srt/utils/auth_levels.json
++++ b/python/sglang/srt/utils/auth_levels.json
+@@ -50,6 +50,7 @@
+   "/pd_role_switch": "admin_force",
+   "/ping": "normal",
+   "/plugin_weight_update": "admin_force",
++  "/post_process_weights": "admin_optional",
+   "/ready": "normal",
+   "/redoc": "normal",
+   "/release_memory_occupation": "admin_force",

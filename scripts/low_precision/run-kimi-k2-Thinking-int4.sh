@@ -126,8 +126,7 @@ SGLANG_ARGS=(
    --sglang-mem-fraction-static 0.7
 
    # dp attention
-   # --sglang-enable-dp-attention
-   # --sglang-dp-size 8
+   # --sglang-attn-dp-size 8
    # --sglang-moe-dense-tp-size 1
    # --sglang-enable-dp-lm-head
    # --sglang-disable-radix-cache

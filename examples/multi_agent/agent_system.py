@@ -6,6 +6,7 @@ from copy import deepcopy
 
 from slime.rollout.rm_hub import batched_async_rm
 from slime.utils.http_utils import post
+from slime.utils.sglang_auth import router_auth_headers
 from slime.utils.types import Sample
 
 from .prompts import SOLVER_PROMPT_TEMPLATE, generate_rewriter_template, generate_select_template
@@ -34,7 +35,7 @@ async def generate_response(args, prompt, key):
 
         payload = {"input_ids": prompt_token_ids, "sampling_params": current_sampling_params, "return_logprob": True}
 
-        output = await post(url, payload)
+        output = await post(url, payload, headers=router_auth_headers(args) or None)
 
         # Extract new response tokens
         if "output_token_logprobs" in output["meta_info"]:

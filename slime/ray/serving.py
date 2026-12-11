@@ -8,7 +8,7 @@ handles; health checks and recovery mutate only this owner's topology.
 import copy
 import logging
 import multiprocessing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import ray
 
@@ -16,6 +16,7 @@ from slime.ray.training_recovery import retained_rollout_configuration
 from slime.ray.utils import Lock
 from slime.utils.cleanup import Cleanup
 from slime.utils.health_monitor import RolloutHealthMonitor
+from slime.utils.sglang_auth import adopt_sglang_api_keys, credentials_from_args, ensure_sglang_api_keys
 
 
 @dataclass
@@ -29,6 +30,8 @@ class ServingDeployment:
     routers: dict
     engine_lock: object
     reused: bool = False
+    # SGLang API keys the servers run with; only the manager holds them, never driver/trainer args.
+    credentials: dict = field(default_factory=dict)
 
 
 @ray.remote
@@ -44,6 +47,8 @@ class ServingCluster:
         self.args = args
         self.restore_plan = restore_plan
         self.configuration = retained_rollout_configuration(args)
+        # New API keys are chosen only here; a restarted driver adopts them in attach_training.
+        ensure_sglang_api_keys(args)
         self.placements = {}
         self.servers = {}
         self.router_processes = []
@@ -100,6 +105,7 @@ class ServingCluster:
             routers=routers,
             engine_lock=self.lock,
             reused=reused,
+            credentials=credentials_from_args(self.args),
         )
 
     def validate_attachment(self, args):
@@ -130,6 +136,8 @@ class ServingCluster:
 
         self.validate_attachment(args)
         args = copy.deepcopy(args)
+        # Fail before touching the old trainer's resources if the new driver asks for other keys.
+        adopt_sglang_api_keys(self.args, args)
         # Only a validated successor may touch the old trainer's resources.
         # Stop health checks before replacing connections or GPU allocations.
         self.health_monitoring_pause()

@@ -18,6 +18,7 @@ from ray.job_submission import JobStatus, JobSubmissionClient
 
 import slime.utils.external_utils.command_utils as U
 from slime.ray.training_recovery import RECOVERY_NAMESPACE, training_session_name
+from slime.utils.sglang_auth import router_auth_headers
 
 MODEL_NAME = "Qwen2.5-0.5B-Instruct"
 MODEL_TYPE = "qwen2.5-0.5B"
@@ -310,10 +311,15 @@ def execute(
                 if kill_manager and manager_crash_phase == "after-failure":
                     ray.kill(manager, no_restart=True)
                     assert ray.get(serving.get_updatable_engines_and_lock.remote())[0]
+                # The router forwards the client's Authorization to the keyed workers.
+                router_headers = router_auth_headers(
+                    SimpleNamespace(**ray.get(serving.deployment.remote()).credentials)
+                )
                 with requests.Session() as http:
                     http.trust_env = False
                     response = http.post(
                         f"http://{before['router'][0]}:{before['router'][1]}/generate",
+                        headers=router_headers,
                         json={
                             "text": "The result of 1 + 1 is",
                             "sampling_params": {"max_new_tokens": 8, "temperature": 0},

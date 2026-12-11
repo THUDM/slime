@@ -49,7 +49,11 @@ class SGLangSparseMLA(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, kv, indices, scaling, d_v=512):
-        from sgl_kernel.flash_mla import flash_mla_sparse_fwd
+        try:
+            # SGLang 1.0 moved the kernel out of sgl_kernel.
+            from sglang.kernels.ops.attention.flash_mla_interface import flash_mla_sparse_fwd
+        except ImportError:
+            from sgl_kernel.flash_mla import flash_mla_sparse_fwd
 
         q = q.contiguous()
         kv = kv.contiguous()

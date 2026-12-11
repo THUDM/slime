@@ -48,7 +48,9 @@ def _start_router(args, *, has_pd_disaggregation: bool = False, force_new: bool 
     if hasattr(router_args, "disable_health_check"):
         router_args.disable_health_check = True
 
-    logger.info(f"Launch router with args: {router_args}")
+    from slime.utils.sglang_auth import redact_secrets_in_mapping
+
+    logger.info(f"Launch router with args: {redact_secrets_in_mapping(vars(router_args))}")
 
     process = multiprocessing.Process(
         target=run_router,

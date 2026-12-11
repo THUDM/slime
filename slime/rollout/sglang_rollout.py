@@ -29,6 +29,7 @@ from slime.utils.processing_utils import (
     load_processor,
     load_tokenizer,
 )
+from slime.utils.sglang_auth import router_auth_headers
 from slime.utils.types import Sample
 
 from .rm_hub import async_rm, batched_async_rm
@@ -69,7 +70,7 @@ def get_model_url(args: Namespace, model_name: str, endpoint: str = "/generate")
     model when multiple models are deployed via ``--sglang-config``::
 
         url = get_model_url(args, "ref", "/generate")
-        resp = await post(url, json=payload)
+        resp = await post(url, payload, headers=router_auth_headers(args) or None)
 
     Falls back to the default router if *model_name* is not found or
     ``sglang_model_routers`` is not set.
@@ -211,10 +212,12 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
         sample.tokens = prompt_ids
 
     # Use session_id for consistent hashing routing (SGLang Model Gateway)
-    headers = None
+    # The router forwards the client's Authorization header to the worker.
+    headers = router_auth_headers(args)
     if sample.session_id:
         if getattr(args, "router_policy", None) == "consistent_hashing":
-            headers = {"X-SMG-Routing-Key": sample.session_id}
+            headers = {**headers, "X-SMG-Routing-Key": sample.session_id}
+    headers = headers or None
 
     with trace_span(sample, "sglang_generate", attrs={"max_new_tokens": sampling_params["max_new_tokens"]}) as span:
         output = await post(
@@ -460,7 +463,7 @@ async def abort(args: Namespace, rollout_id: int) -> list[list[Sample]]:
             # returns. Prune dead URLs now so abort/drain itself can finish.
             workers = await get_live_router_workers(router_url, timeout=args.rollout_health_check_timeout)
         urls = [worker["url"] for worker in workers]
-        await abort_servers_until_idle(urls)
+        await abort_servers_until_idle(urls, keys=args)
 
     await asyncio.gather(*cancellable_tasks, return_exceptions=True)
 

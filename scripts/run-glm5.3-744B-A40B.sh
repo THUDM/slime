@@ -130,9 +130,8 @@ sglang:
         num_gpus: 64
         num_gpus_per_engine: 64
         overrides:
-          dp_size: 64
+          attn_dp_size: 64
           ep_size: 64
-          enable_dp_attention: true
           enable_dp_lm_head: true
           moe_dense_tp_size: 1
           load_balance_method: follow_bootstrap_room
@@ -143,9 +142,8 @@ sglang:
         num_gpus: 192
         num_gpus_per_engine: 64
         overrides:
-          dp_size: 64
+          attn_dp_size: 64
           ep_size: 64
-          enable_dp_attention: true
           enable_dp_lm_head: true
           moe_dense_tp_size: 1
           load_balance_method: round_robin
@@ -160,9 +158,8 @@ SGLANG_ARGS=(
    --rollout-num-gpus-per-engine 64
    --sglang-mem-fraction-static 0.70
 
-   --sglang-enable-dp-attention
    --sglang-ep-size 64
-   --sglang-dp-size 64
+   --sglang-attn-dp-size 64
    --sglang-moe-dense-tp-size 1
    --sglang-enable-dp-lm-head
 

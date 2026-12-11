@@ -2,7 +2,7 @@ from argparse import ArgumentParser, Namespace
 
 import pytest
 
-from slime.backends.sglang_utils.arguments import add_sglang_arguments, validate_args
+from slime.backends.sglang_utils.arguments import add_sglang_arguments, sglang_dp_degree, validate_args
 
 NUM_GPUS = 0
 
@@ -38,6 +38,50 @@ def test_validate_args_canonicalizes_moe_data_parallel_size():
     assert args.sglang_moe_dp_size == 1
 
 
+def test_validate_args_accepts_dp_size_without_the_removed_dp_attention_flag():
+    # SGLang >= 1.0: dp_size counts replicas and there is no enable_dp_attention attribute.
+    args = Namespace(
+        sglang_dp_size=2,
+        sglang_attn_dp_size=8,
+        sglang_pp_size=1,
+        sglang_ep_size=8,
+        sglang_moe_dp_size=1,
+        rollout_num_gpus_per_engine=8,
+        sglang_router_ip=None,
+        prefill_num_servers=None,
+        rollout_external=False,
+        sglang_config=None,
+    )
+
+    validate_args(args)
+
+    assert args.sglang_tp_size == 8
+    assert sglang_dp_degree(args) == 16
+
+
+def test_validate_args_still_requires_dp_attention_for_legacy_dp_size():
+    args = Namespace(
+        sglang_dp_size=8,
+        sglang_pp_size=1,
+        sglang_ep_size=8,
+        sglang_moe_dp_size=1,
+        rollout_num_gpus_per_engine=8,
+        sglang_enable_dp_attention=False,
+        sglang_router_ip=None,
+        prefill_num_servers=None,
+        rollout_external=False,
+        sglang_config=None,
+    )
+
+    with pytest.raises(AssertionError):
+        validate_args(args)
+
+
+def test_sglang_dp_degree_defaults_to_one_without_either_field():
+    assert sglang_dp_degree(Namespace()) == 1
+    assert sglang_dp_degree(Namespace(sglang_dp_size=8)) == 8
+
+
 @pytest.mark.parametrize(
     "flags",
     [
@@ -54,7 +98,13 @@ def test_parallel_cli_aliases_remain_compatible(flags):
     parser = ArgumentParser()
     add_sglang_arguments(parser)
     argv = [item for flag, value in zip(flags, (8, 7, 8, 1), strict=True) for item in (flag, str(value))]
-    args = parser.parse_args([*argv, "--sglang-enable-dp-attention"])
+    # SGLang >= 1.0 removed --enable-dp-attention in favour of --attn-dp-size.
+    dp_attention_flags = (
+        ["--sglang-attn-dp-size", "8"]
+        if "--sglang-attn-dp-size" in parser._option_string_actions
+        else ["--sglang-enable-dp-attention"]
+    )
+    args = parser.parse_args([*argv, *dp_attention_flags])
     args.rollout_num_gpus_per_engine = 56
     validate_args(args)
     for current, legacy, expected in (
@@ -74,7 +124,6 @@ def test_parallel_cli_aliases_remain_compatible(flags):
         ("cuda-graph-bs", "cuda-graph-bs-decode", ["1", "2", "4"], "cuda_graph_bs_decode"),
         ("piecewise-cuda-graph-tokens", "cuda-graph-bs-prefill", ["8", "16"], "cuda_graph_bs_prefill"),
         ("piecewise-cuda-graph-max-tokens", "cuda-graph-max-bs-prefill", ["128"], "cuda_graph_max_bs_prefill"),
-        ("piecewise-cuda-graph-compiler", "cuda-graph-tc-compiler", ["eager"], "cuda_graph_tc_compiler"),
         ("nsa-prefill-backend", "dsa-prefill-backend", ["flashmla_sparse"], "dsa_prefill_backend"),
         ("nsa-decode-backend", "dsa-decode-backend", ["flashmla_kv"], "dsa_decode_backend"),
         ("mamba-scheduler-strategy", "mamba-radix-cache-strategy", ["extra_buffer"], "mamba_radix_cache_strategy"),

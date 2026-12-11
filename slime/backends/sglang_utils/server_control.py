@@ -6,6 +6,7 @@ import httpx
 import requests
 
 from slime.utils.http_utils import get, post
+from slime.utils.sglang_auth import KeySource, sglang_auth_headers
 
 logger = logging.getLogger(__name__)
 
@@ -38,8 +39,10 @@ def _holds_registration(router_url: str, payload: dict[str, Any], conflict: requ
         return False
     response = requests.get(f"{router_url}/workers", timeout=DEFAULT_CONTROL_REQUEST_TIMEOUT_SECONDS)
     response.raise_for_status()
+    # The router never echoes a worker's api_key back, so it cannot take part in the comparison.
+    expected = {key: value for key, value in payload.items() if key != "api_key"}
     return any(
-        all(worker.get(key) == value for key, value in payload.items()) for worker in response.json()["workers"]
+        all(worker.get(key) == value for key, value in expected.items()) for worker in response.json()["workers"]
     )
 
 
@@ -178,16 +181,26 @@ def non_idle_request_details(load: Any) -> list[dict[str, Any]]:
     return details
 
 
-async def _abort_server_once(url: str, request_timeout: float) -> None:
+async def _abort_server_once(url: str, request_timeout: float, keys: KeySource = None) -> None:
     await asyncio.wait_for(
-        post(f"{url}/abort_request", {"abort_all": True}, max_retries=1, timeout=request_timeout),
+        post(
+            f"{url}/abort_request",
+            {"abort_all": True},
+            max_retries=1,
+            timeout=request_timeout,
+            headers=sglang_auth_headers(keys, "/abort_request") or None,
+        ),
         timeout=request_timeout,
     )
 
 
-async def _get_server_load(url: str, request_timeout: float) -> Any:
+async def _get_server_load(url: str, request_timeout: float, keys: KeySource = None) -> Any:
     return await asyncio.wait_for(
-        get(f"{url}/v1/loads?include=core,disagg,queues", timeout=request_timeout),
+        get(
+            f"{url}/v1/loads?include=core,disagg,queues",
+            timeout=request_timeout,
+            headers=sglang_auth_headers(keys, "/v1/loads") or None,
+        ),
         timeout=request_timeout,
     )
 
@@ -198,6 +211,7 @@ async def abort_server_until_idle(
     *,
     timeout: float = DEFAULT_ABORT_TIMEOUT_SECONDS,
     request_timeout: float = DEFAULT_CONTROL_REQUEST_TIMEOUT_SECONDS,
+    keys: KeySource = None,
 ) -> None:
     if timeout <= 0 or request_timeout <= 0:
         raise ValueError("abort and control-request timeouts must be positive")
@@ -225,7 +239,7 @@ async def abort_server_until_idle(
         logger.info(f"Abort request for SGLang server {url}")
         per_request_timeout = min(request_timeout, remaining)
         try:
-            await _abort_server_once(url, per_request_timeout)
+            await _abort_server_once(url, per_request_timeout, keys)
         except Exception as e:
             # Retry within the deadline; a transient abort failure does not
             # prove that the server is either busy or already idle.
@@ -236,7 +250,7 @@ async def abort_server_until_idle(
             remaining = deadline - loop.time()
             if remaining <= 0:
                 continue
-            load = await _get_server_load(url, min(request_timeout, remaining))
+            load = await _get_server_load(url, min(request_timeout, remaining), keys)
             num_requests = num_requests_from_load(load)
         except Exception as e:
             # An unavailable load response cannot be treated as zero requests.
@@ -268,11 +282,12 @@ async def abort_servers_until_idle(
     *,
     timeout: float = DEFAULT_ABORT_TIMEOUT_SECONDS,
     request_timeout: float = DEFAULT_CONTROL_REQUEST_TIMEOUT_SECONDS,
+    keys: KeySource = None,
 ) -> None:
     # Let every server finish its own bounded drain, then report all failures.
     # Proceeding after only some servers became idle would make controls unsafe.
     results = await asyncio.gather(
-        *(abort_server_until_idle(url, timeout=timeout, request_timeout=request_timeout) for url in urls),
+        *(abort_server_until_idle(url, timeout=timeout, request_timeout=request_timeout, keys=keys) for url in urls),
         return_exceptions=True,
     )
     failures = [(url, result) for url, result in zip(urls, results, strict=True) if isinstance(result, BaseException)]

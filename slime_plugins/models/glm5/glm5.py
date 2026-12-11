@@ -240,10 +240,10 @@ class _DSAKVFP8QAT(torch.autograd.Function):
     def forward(ctx, kv: torch.Tensor):
         try:
             from sglang.kernels.ops.attention.dsa.dequant_k_cache import dequantize_k_cache
+            from sglang.kernels.ops.quantization.dsa_quant_k_cache import quantize_k_cache
+        except ImportError:  # SGLang < 1.0
+            from sglang.kernels.ops.attention.dsa.dequant_k_cache import dequantize_k_cache
             from sglang.kernels.ops.attention.dsa.quant_k_cache import quantize_k_cache
-        except ImportError:
-            from sglang.srt.layers.attention.dsa.dequant_k_cache import dequantize_k_cache
-            from sglang.srt.layers.attention.dsa.quant_k_cache import quantize_k_cache
 
         if kv.dtype != torch.bfloat16 or kv.shape[-2:] != (1, 576):
             raise ValueError(

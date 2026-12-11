@@ -1,9 +1,9 @@
 diff --git a/python/sglang/srt/arg_groups/field_order.py b/python/sglang/srt/arg_groups/field_order.py
-index 3d07bc8a..7665e2a8 100644
+index 9a734c4320..c89c91e9f1 100644
 --- a/python/sglang/srt/arg_groups/field_order.py
 +++ b/python/sglang/srt/arg_groups/field_order.py
-@@ -446,6 +446,7 @@ POSITIONAL_FIELD_ORDER = (
-     "sm_group_num",
+@@ -438,6 +438,7 @@ POSITIONAL_FIELD_ORDER = (
+     "enable_adaptive_dispatch_to_encoder",
      "startup_weight_load_mode",
      "custom_weight_loader",
 +    "custom_pull_weights_pre_read_hook",
@@ -11,10 +11,10 @@ index 3d07bc8a..7665e2a8 100644
      "weight_loader_prefetch_checkpoints",
      "weight_loader_prefetch_num_threads",
 diff --git a/python/sglang/srt/arg_groups/fields/model.py b/python/sglang/srt/arg_groups/fields/model.py
-index b6ca0746..e408d4fc 100644
+index 16156a4263..84a6fe392e 100644
 --- a/python/sglang/srt/arg_groups/fields/model.py
 +++ b/python/sglang/srt/arg_groups/fields/model.py
-@@ -277,6 +277,7 @@ class Model(msgspec.Struct):
+@@ -308,6 +308,7 @@ class Model(msgspec.Struct):
              nargs="*",
          ),
      ] = None
@@ -23,23 +23,22 @@ index b6ca0746..e408d4fc 100644
          bool,
          "Disable mmap while loading weight using safetensors.",
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
-index ad52d1dc..67106508 100644
+index 01b0c05ec3..e0d1e2445a 100644
 --- a/python/sglang/srt/entrypoints/http_server.py
 +++ b/python/sglang/srt/entrypoints/http_server.py
-@@ -143,6 +143,7 @@ from sglang.srt.managers.io_struct import (
-     PdRoleSwitchReqInput,
+@@ -163,6 +163,7 @@ from sglang.srt.managers.io_struct import (
+     PluginWeightUpdateReqInput,
      PostProcessWeightsReqInput,
      ProfileReq,
 +    PullWeightsReqInput,
      ReleaseMemoryOccupationReqInput,
      ResumeMemoryOccupationReqInput,
      SendWeightsToRemoteInstanceReqInput,
-@@ -1500,6 +1501,21 @@ async def post_process_weights(
+@@ -1574,6 +1575,20 @@ async def post_process_weights(
      )
-
-
+ 
+ 
 +@app.post("/pull_weights")
-+@auth_level(AuthLevel.ADMIN_OPTIONAL)
 +async def pull_weights(
 +    obj: Annotated[PullWeightsReqInput, Body()], request: Request
 +):
@@ -54,16 +53,16 @@ index ad52d1dc..67106508 100644
 +
 +
  @app.post("/update_weight_version")
- @auth_level(AuthLevel.ADMIN_OPTIONAL)
  async def update_weight_version(
+     obj: Annotated[UpdateWeightVersionReqInput, Body()], request: Request
 diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
-index 1fac82ef..293b0259 100644
+index fe9f699c02..a65d05510a 100644
 --- a/python/sglang/srt/managers/io_struct.py
 +++ b/python/sglang/srt/managers/io_struct.py
-@@ -2172,6 +2172,22 @@ class CheckWeightsReqOutput(BaseReq, kw_only=True):
+@@ -2516,6 +2516,22 @@ class CheckWeightsReqOutput(BaseReq, kw_only=True):
      payload: Optional[List[ChecksumInfo]] = None
-
-
+ 
+ 
 +class PullWeightsReqInput(BaseReq, kw_only=True):
 +    # Host-local checkpoint dir the pulled weights land in; seeded from the
 +    # server's model path when the published stream has no full version.
@@ -82,20 +81,20 @@ index 1fac82ef..293b0259 100644
 +
  class SlowDownReqInput(BaseReq, kw_only=True):
      forward_sleep_time: Optional[float]
-
+ 
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 90f09760..67abdfb7 100644
+index 55313005dd..de5a130b2d 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
-@@ -166,6 +166,7 @@ from sglang.srt.managers.io_struct import (
+@@ -196,6 +196,7 @@ from sglang.srt.managers.io_struct import (
      GetLoadsReqInput,
      GetLoadsReqOutput,
      ProfileReq,
 +    PullWeightsReqInput,
      ReleaseMemoryOccupationReqInput,
-     RemoveExternalCorpusReqInput,
-     RemoveExternalCorpusReqOutput,
-@@ -1800,6 +1801,10 @@ class Scheduler(
+     ReleaseMemoryOccupationReqOutput,
+     ReleaseUocrDocReqInput,
+@@ -2057,6 +2058,10 @@ class Scheduler(
                      CheckWeightsReqInput,
                      self.weight_updater.check_weights,
                  ),
@@ -107,11 +106,11 @@ index 90f09760..67abdfb7 100644
                  (PdRoleSwitchReqInput, self.handle_pd_role_switch),
                  (
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index 2f92a45c..69fc2c2c 100644
+index 265fef3b18..f1b87d8537 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
 +++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-@@ -35,6 +35,8 @@ from sglang.srt.managers.io_struct import (
-     InitWeightsUpdateGroupReqOutput,
+@@ -47,6 +47,8 @@ from sglang.srt.managers.io_struct import (
+     PluginWeightUpdateReqOutput,
      PostProcessWeightsReqInput,
      PostProcessWeightsReqOutput,
 +    PullWeightsReqInput,
@@ -119,10 +118,10 @@ index 2f92a45c..69fc2c2c 100644
      ReleaseMemoryOccupationReqInput,
      ReleaseMemoryOccupationReqOutput,
      ResumeMemoryOccupationReqInput,
-@@ -443,6 +445,39 @@ class SchedulerWeightUpdaterManager:
-
+@@ -608,6 +610,39 @@ class SchedulerWeightUpdaterManager:
+ 
          return ResumeMemoryOccupationReqOutput()
-
+ 
 +    def pull_weights(self, recv_req: PullWeightsReqInput):
 +        """Sync this host's local checkpoint up to recv_req.target_version.
 +
@@ -160,10 +159,10 @@ index 2f92a45c..69fc2c2c 100644
          try:
              role_payloads = []
 diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sglang/srt/managers/tokenizer_control_mixin.py
-index 2490ccb3..adf48712 100644
+index 1926013e90..77ecd5254f 100644
 --- a/python/sglang/srt/managers/tokenizer_control_mixin.py
 +++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
-@@ -62,6 +62,8 @@ from sglang.srt.managers.io_struct import (
+@@ -68,6 +68,8 @@ from sglang.srt.managers.io_struct import (
      ProfileReq,
      ProfileReqOutput,
      ProfileReqType,
@@ -171,8 +170,8 @@ index 2490ccb3..adf48712 100644
 +    PullWeightsReqOutput,
      ReleaseMemoryOccupationReqInput,
      ReleaseMemoryOccupationReqOutput,
-     RemoveExternalCorpusReqInput,
-@@ -124,6 +126,7 @@ _COMMUNICATOR_SPECS = [
+     ReleaseUocrDocReqInput,
+@@ -131,6 +133,7 @@ _COMMUNICATOR_SPECS = [
      ("update_weight_version", UpdateWeightVersionReqOutput),
      ("post_process_weights", PostProcessWeightsReqOutput),
      ("get_loads", GetLoadsReqOutput),
@@ -180,10 +179,10 @@ index 2490ccb3..adf48712 100644
      ("get_weights_by_name", GetWeightsByNameReqOutput),
      ("release_memory_occupation", ReleaseMemoryOccupationReqOutput),
      ("resume_memory_occupation", ResumeMemoryOccupationReqOutput),
-@@ -899,6 +902,15 @@ class TokenizerControlMixin:
+@@ -934,6 +937,15 @@ class TokenizerControlMixin:
              results = await self.post_process_weights_communicator(obj)
          return FanOutCommunicator.merge_results(results)
-
+ 
 +    async def pull_weights(
 +        self: TokenizerManager,
 +        obj: PullWeightsReqInput,
@@ -196,9 +195,21 @@ index 2490ccb3..adf48712 100644
      async def check_weights(
          self: TokenizerManager,
          obj: CheckWeightsReqInput,
+diff --git a/python/sglang/srt/utils/auth_levels.json b/python/sglang/srt/utils/auth_levels.json
+index dc20e6ee30..cf6e3a7f3f 100644
+--- a/python/sglang/srt/utils/auth_levels.json
++++ b/python/sglang/srt/utils/auth_levels.json
+@@ -51,6 +51,7 @@
+   "/ping": "normal",
+   "/plugin_weight_update": "admin_force",
+   "/post_process_weights": "admin_optional",
++  "/pull_weights": "admin_optional",
+   "/ready": "normal",
+   "/redoc": "normal",
+   "/release_memory_occupation": "admin_force",
 diff --git a/python/sglang/srt/weight_sync/local_checkpoint.py b/python/sglang/srt/weight_sync/local_checkpoint.py
 new file mode 100644
-index 00000000..822abdb5
+index 0000000000..822abdb596
 --- /dev/null
 +++ b/python/sglang/srt/weight_sync/local_checkpoint.py
 @@ -0,0 +1,358 @@
