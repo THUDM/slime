@@ -83,6 +83,8 @@ class MegatronTrainRayActor(TrainRayActor):
                 register_default_process_group(timeout=timedelta(minutes=args.distributed_timeout_minutes))
             else:
                 logger.info("Default WORLD process-group destruction is disabled")
+            if args.offload_train_retain_host_backup:
+                torch_memory_saver.retain_cpu_backup = True
 
         init(args)
 
