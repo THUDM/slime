@@ -300,15 +300,19 @@ def _init_ray_distributed_post(args):
             )
 
         async def do_post(self, url, payload, max_retries=60, headers=None, timeout=None, score_centering_top_k=None):
-            return await _post(
-                self._client,
-                url,
-                payload,
-                max_retries,
-                headers=headers,
-                timeout=timeout,
-                score_centering_top_k=score_centering_top_k,
-            )
+            try:
+                return await _post(
+                    self._client,
+                    url,
+                    payload,
+                    max_retries,
+                    headers=headers,
+                    timeout=timeout,
+                    score_centering_top_k=score_centering_top_k,
+                )
+            except httpx.HTTPStatusError as e:
+                # Ray can pickle the response, but not HTTPStatusError's keyword-only arguments.
+                return e.response
 
     # Create actors per node
     created = []
@@ -335,28 +339,27 @@ def _init_ray_distributed_post(args):
 
 async def post(url, payload, max_retries=60, headers=None, timeout=None, score_centering_top_k=None):
     # If distributed mode is enabled and actors exist, dispatch via Ray.
-    if _distributed_post_enabled and _post_actors:
+    if _distributed_post_enabled and (actor := _next_actor()) is not None:
+        from ray.exceptions import ActorDiedError, RayActorError
+
         try:
-            actor = _next_actor()
-            if actor is not None:
-                # Await the Ray ObjectRef directly. The previous
-                # `asyncio.to_thread(ray.get, obj_ref)` blocked an OS thread
-                # from the default ThreadPoolExecutor (capped at
-                # `min(32, cpu+4)`), which becomes a hard upper bound on the
-                # number of in-flight POSTs that can be waited on in parallel
-                # and produces large tail latencies under high concurrency.
-                obj_ref = actor.do_post.remote(
-                    url,
-                    payload,
-                    max_retries,
-                    headers=headers,
-                    timeout=timeout,
-                    score_centering_top_k=score_centering_top_k,
-                )
-                return await obj_ref
-        except Exception as e:
-            logger.info(f"[http_utils] Distributed POST failed, falling back to local: {e} (url={url})")
-            # fall through to local
+            # Await the ObjectRef directly to avoid tying up a thread per request.
+            result = await actor.do_post.remote(
+                url,
+                payload,
+                max_retries,
+                headers=headers,
+                timeout=timeout,
+                score_centering_top_k=score_centering_top_k,
+            )
+            if isinstance(result, httpx.Response):
+                result.raise_for_status()
+            return result
+        except RayActorError as e:
+            # Only fall back for actor failures. A failed _post already applied its retry policy.
+            if isinstance(e, ActorDiedError) and actor in _post_actors:
+                _post_actors.remove(actor)
+            logger.info(f"[http_utils] POST actor unavailable, falling back to local: {e} (url={url})")
 
     return await _post(
         _http_client,
