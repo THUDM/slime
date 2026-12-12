@@ -97,6 +97,9 @@ class RolloutScheduler:
 
     def _run(self):
         configurations = self.configurations
+        # A start can overtake the previous pool's drain reply, even for the
+        # same rollout ID. There is at most one pending next() per worker.
+        started_since_poll = set()
         try:
             while True:
                 with self.condition:
@@ -121,6 +124,7 @@ class RolloutScheduler:
                         if not self.paused and len(self.pending) + len(self.ready) >= self.demand + self.prefetch:
                             break
                         self.pending[self.workers[i].next.remote()] = i
+                        started_since_poll.discard(i)
                     refs = [*self.controls, *self.pending]
                     if not refs:
                         self.condition.notify_all()
@@ -140,8 +144,10 @@ class RolloutScheduler:
                             configurations[worker] = control[1]
                             if not control[1][0]:
                                 self.running_workers.add(worker)
-                        elif output is None:  # The paused worker has drained its pool.
-                            self.running_workers.remove(worker)
+                                started_since_poll.add(worker)
+                        elif output is None:
+                            if worker not in started_since_poll:
+                                self.running_workers.remove(worker)
                         else:
                             self.ready.append(output)
                     self.condition.notify_all()
@@ -314,12 +320,13 @@ class _GenerationActor:
         return await asyncio.wrap_future(future)
 
     async def _next(self):
+        producer = self.producer
         take = asyncio.create_task(self.outputs.get())
         try:
-            await asyncio.wait((take, self.producer), return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait((take, producer), return_when=asyncio.FIRST_COMPLETED)
             if take.done():
                 return take.result()
-            self.producer.result()  # Propagate custom generation errors.
+            producer.result()  # Propagate errors from the producer we waited on.
             if not self.outputs.empty():
                 return await take
             return None
