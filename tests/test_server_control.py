@@ -454,10 +454,10 @@ def test_num_requests_includes_disaggregated_and_inflight_queues():
 def test_abort_retries_load_failure_until_idle(monkeypatch):
     calls = 0
 
-    async def abort_once(url, request_timeout):
+    async def abort_once(url, request_timeout, keys=None):
         return None
 
-    async def get_load(url, request_timeout):
+    async def get_load(url, request_timeout, keys=None):
         nonlocal calls
         calls += 1
         if calls == 1:

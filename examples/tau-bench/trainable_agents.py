@@ -13,6 +13,7 @@ from transformers import AutoTokenizer
 
 from slime.rollout.sglang_rollout import GenerateState
 from slime.utils.http_utils import post
+from slime.utils.sglang_auth import router_auth_headers
 
 # Set up logger for this module
 logger = logging.getLogger(__name__)
@@ -88,7 +89,9 @@ class TrainableAgentMixin:
         """
         return text.replace("You may call one or more functions to assist with the user query.", TOOL_INSTRUCTION)
 
-    async def _call_llm(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _call_llm(
+        self, url: str, payload: dict[str, Any], headers: dict[str, str] | None = None
+    ) -> dict[str, Any]:
         """
         Make an LLM call tracking.
 
@@ -99,7 +102,7 @@ class TrainableAgentMixin:
         Returns:
             LLM response from sglang server
         """
-        return await post(url, payload)
+        return await post(url, payload, headers=headers)
 
     def _parse_tool(self, response: str) -> dict[str, Any]:
         """
@@ -229,7 +232,7 @@ class TrainableAgentMixin:
             payload = {"text": text_input, "sampling_params": sampling_params}
 
             # Send request to sglang server
-            output = await self._call_llm(url, payload)
+            output = await self._call_llm(url, payload, router_auth_headers(rollout_args) or None)
 
             # Check for abort
             if output["meta_info"]["finish_reason"]["type"] == "abort":
@@ -448,7 +451,7 @@ class TrainableToolCallingAgent(ToolCallingAgent, TrainableAgentMixin):
             "top_k": 50,
         }
         # Initialize OpenAI adapter
-        self.openai_adapter = create_openai_adapter(tools_info=self.tools_info, parser_type="qwen25")
+        self.openai_adapter = create_openai_adapter(tools_info=self.tools_info, parser_type="qwen")
 
 
 def agent_factory(

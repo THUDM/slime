@@ -207,6 +207,15 @@ class SglangConfig:
         return sum(m.total_num_gpus for m in self.models)
 
 
+def sglang_dp_degree(args) -> int:
+    """Number of data-parallel scheduler groups per engine.
+
+    SGLang < 1.0 expressed DP attention as ``dp_size``; SGLang >= 1.0 uses
+    ``attn_dp_size`` (inside the TP group) and ``dp_size`` (model replicas).
+    """
+    return (getattr(args, "sglang_dp_size", None) or 1) * (getattr(args, "sglang_attn_dp_size", None) or 1)
+
+
 def resolve_sglang_config(args) -> SglangConfig:
     """Resolve the configured, legacy PD, or default SGLang deployment."""
     if getattr(args, "sglang_config", None) is not None:

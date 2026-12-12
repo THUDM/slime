@@ -21,6 +21,7 @@ from slime.ray.ray_actor import RayActor
 from slime.utils import accelerator
 from slime.utils.http_utils import get_host_info
 from slime.utils.model_config import sglang_model_config_overrides
+from slime.utils.sglang_auth import SGLangKeys, is_secret_name, redact_secrets_in_mapping, sglang_auth_headers
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +147,7 @@ class SGLangEngine(RayActor):
         self.sglang_overrides = sglang_overrides or {}
         self.num_gpus_per_engine = num_gpus_per_engine
         self._weight_update_groups = set()
+        self._auth_keys = SGLangKeys()
 
     def init(
         self,
@@ -190,6 +192,8 @@ class SGLangEngine(RayActor):
             num_gpus_per_engine=self.num_gpus_per_engine,
         )
 
+        # The keys this server runs with (after per-group overrides), not the global args.
+        self._auth_keys = SGLangKeys(server_args_dict.get("api_key"), server_args_dict.get("admin_api_key"))
         self.node_rank = server_args_dict["node_rank"]
         self.server_host = server_args_dict["host"]  # with [] if ipv6
         self.server_port = server_args_dict["port"]
@@ -200,17 +204,25 @@ class SGLangEngine(RayActor):
             self._init_normal(server_args_dict)
 
     def _init_external(self, expect_server_args, external_engine_need_check_fields):
-        logger.info(f"Use external SGLang engine (rank={self.rank}, expect_server_args={expect_server_args})")
+        logger.info(
+            f"Use external SGLang engine (rank={self.rank}, "
+            f"expect_server_args={redact_secrets_in_mapping(expect_server_args)})"
+        )
 
         def _sanity_check_server_args(actual_server_args, expect_server_args):
             for name in external_engine_need_check_fields:
                 expect_value = expect_server_args.get(name)
                 actual_value = actual_server_args.get(name)
-                assert (
-                    actual_value == expect_value
-                ), f"{name=} {expect_value=} {actual_value=} {expect_server_args=} {actual_server_args=}"
+                assert actual_value == expect_value, (
+                    f"{name=} {expect_value=} {actual_value=} "
+                    f"expect_server_args={redact_secrets_in_mapping(expect_server_args)} "
+                    f"actual_server_args={redact_secrets_in_mapping(actual_server_args)}"
+                )
 
-        actual_server_args = get_server_info(f"http://{self.server_host}:{self.server_port}")
+        actual_server_args = get_server_info(
+            f"http://{self.server_host}:{self.server_port}",
+            headers=sglang_auth_headers(self._auth_keys, "/server_info"),
+        )
         _sanity_check_server_args(actual_server_args, expect_server_args)
         self._register_to_router(expect_server_args)
 
@@ -242,6 +254,10 @@ class SGLangEngine(RayActor):
                 "url": worker_url,
                 "worker_type": self.worker_type,
             }
+            if self._auth_keys.api_key:
+                # The router sends this key on its own calls to the worker. Requests it forwards,
+                # such as /generate, carry the client's Authorization header instead.
+                payload["api_key"] = self._auth_keys.api_key
             if self.worker_type == "prefill":
                 bootstrap_port = server_args_dict.get("disaggregation_bootstrap_port")
                 if bootstrap_port is None:
@@ -251,6 +267,16 @@ class SGLangEngine(RayActor):
                     )
                 payload["bootstrap_port"] = bootstrap_port
             register_worker(f"http://{self.router_ip}:{self.router_port}", payload)
+
+    def _worker_url(self, path: str) -> str:
+        return f"http://{self.server_host}:{self.server_port}/{path.lstrip('/')}"
+
+    def _request(self, method: str, path: str, *, timeout=None, **kwargs) -> requests.Response:
+        """Every slime -> worker call goes through here so the right key is always attached."""
+        headers = {**sglang_auth_headers(self._auth_keys, path), **kwargs.pop("headers", {})}
+        if headers:
+            kwargs["headers"] = headers
+        return getattr(requests, method.lower())(self._worker_url(path), timeout=timeout, **kwargs)
 
     def _make_request(self, endpoint: str, payload: dict | None = None, *, timeout=None):
         """Make a POST request to the specified endpoint with the given payload.
@@ -265,8 +291,7 @@ class SGLangEngine(RayActor):
         if self.node_rank != 0:
             return
 
-        url = f"http://{self.server_host}:{self.server_port}/{endpoint}"
-        response = requests.post(url, json=payload or {}, timeout=timeout)
+        response = self._request("POST", endpoint, json=payload or {}, timeout=timeout)
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:
@@ -289,10 +314,7 @@ class SGLangEngine(RayActor):
         if self.node_rank != 0:
             return True
 
-        response = requests.get(
-            f"http://{self.server_host}:{self.server_port}/health_generate",
-            timeout=timeout,
-        )
+        response = self._request("GET", "health_generate", timeout=timeout)
         response.raise_for_status()
         return True
 
@@ -328,7 +350,7 @@ class SGLangEngine(RayActor):
         # flush cache will not return status_code 200 when there are pending requests
         for _ in range(60):
             try:
-                response = requests.get(f"http://{self.server_host}:{self.server_port}/flush_cache")
+                response = self._request("GET", "flush_cache")
                 if response.status_code == 200:
                     break
                 logger.info(f"Error flushing cache: HTTP {response.status_code} {response.text!r}")
@@ -370,8 +392,7 @@ class SGLangEngine(RayActor):
     def get_weight_version(self):
         if self.node_rank != 0:
             return
-        url = f"http://{self.server_host}:{self.server_port}/get_weight_version"
-        response = requests.get(url, timeout=self.args.rollout_health_check_timeout)
+        response = self._request("GET", "get_weight_version", timeout=self.args.rollout_health_check_timeout)
         response.raise_for_status()
         return response.json()["weight_version"]
 
@@ -495,14 +516,14 @@ class SGLangEngine(RayActor):
     def pause_generation(self, mode: str = "abort"):
         if self.node_rank != 0:
             return
-        response = requests.post(f"http://{self.server_host}:{self.server_port}/pause_generation", json={"mode": mode})
+        response = self._request("POST", "pause_generation", json={"mode": mode})
         response.raise_for_status()
         return response
 
     def continue_generation(self):
         if self.node_rank != 0:
             return
-        response = requests.post(f"http://{self.server_host}:{self.server_port}/continue_generation", json={})
+        response = self._request("POST", "continue_generation", json={})
         response.raise_for_status()
         return response
 
@@ -541,8 +562,9 @@ class SGLangEngine(RayActor):
     ):
         if self.node_rank != 0:
             return
-        response = requests.post(
-            f"http://{self.server_host}:{self.server_port}/start_profile",
+        response = self._request(
+            "POST",
+            "start_profile",
             json={
                 "output_dir": output_dir,
                 "start_step": start_step,
@@ -559,7 +581,7 @@ class SGLangEngine(RayActor):
     def stop_profile(self):
         if self.node_rank != 0:
             return
-        response = requests.post(f"http://{self.server_host}:{self.server_port}/stop_profile", json={})
+        response = self._request("POST", "stop_profile", json={})
         response.raise_for_status()
         return response
 
@@ -665,7 +687,6 @@ def _compute_server_args(
             "cuda_graph_bs": "cuda_graph_bs_decode",
             "piecewise_cuda_graph_tokens": "cuda_graph_bs_prefill",
             "piecewise_cuda_graph_max_tokens": "cuda_graph_max_bs_prefill",
-            "piecewise_cuda_graph_compiler": "cuda_graph_tc_compiler",
             "nsa_prefill_backend": "dsa_prefill_backend",
             "nsa_decode_backend": "dsa_decode_backend",
             "mamba_scheduler_strategy": "mamba_radix_cache_strategy",
@@ -693,7 +714,13 @@ def _compute_server_args(
                         continue
                     value = prefill_backend_flags[normalized_key]
                     normalized_key = "cuda_graph_backend_prefill"
-            if normalized_key in kwargs:
+            if is_secret_name(normalized_key):
+                logger.warning(
+                    f"sglang_overrides sets {normalized_key} for this server group (rank={rank}); slime's other "
+                    "clients use the key from --sglang-api-key / --sglang-admin-api-key, so every server group "
+                    "must be given the same keys."
+                )
+            elif normalized_key in kwargs:
                 logger.info(
                     f"sglang_overrides: overriding {normalized_key}={kwargs[normalized_key]} -> {value} (rank={rank})"
                 )

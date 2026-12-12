@@ -38,6 +38,7 @@ from slime.rollout.sglang_rollout import GenerateState, _prepare_prompt_ids
 from slime.rollout.streaming_utils import SGLangStreamAccumulator
 from slime.utils import http_utils
 from slime.utils.processing_utils import encode_image_for_rollout_engine
+from slime.utils.sglang_auth import router_auth_headers
 from slime.utils.types import Sample
 
 __all__ = ["generate_streaming"]
@@ -94,9 +95,11 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
     if not sample.tokens:
         sample.tokens = prompt_ids
 
-    headers = None
+    # The router forwards the client's Authorization header to the worker.
+    headers = router_auth_headers(args)
     if sample.session_id and getattr(args, "router_policy", None) == "consistent_hashing":
-        headers = {"X-SMG-Routing-Key": sample.session_id}
+        headers = {**headers, "X-SMG-Routing-Key": sample.session_id}
+    headers = headers or None
 
     # Preserve the pre-call state so both stream formats also work when
     # resuming a partial rollout. A terminal full top-p snapshot may replay

@@ -477,6 +477,16 @@ Some parameters related to slime's resource scheduling are configured by slime i
 
 The way SGLang parameters are integrated into slime can be found in [slime/backends/sglang_utils/arguments.py](https://github.com/THUDM/slime/blob/main/slime/backends/sglang_utils/arguments.py).
 
+### API Keys
+
+SGLang 1.0 protects its HTTP routes with two keys: the normal key, `--sglang-api-key` (generation, `/get_weight_version`, ...), and the admin key, `--sglang-admin-api-key`. Memory release/resume, weight updates, pause/continue and profiling accept only the admin key and answer 403 on a server started without one; cache flush and abort accept the admin key, or the normal key when no admin key is set. slime therefore sets both keys on every server it launches:
+
+- If you do not pass them, slime generates a random key for whichever one is missing when the serving deployment is created. A restarted trainer that re-attaches to a retained deployment adopts the same keys; passing a different explicit key then fails with an error, because running servers cannot be re-keyed.
+- `SGLANG_ADMIN_API_KEY` in the environment supplies the admin key when `--sglang-admin-api-key` is not given. The two keys must differ.
+- Generated keys are held in memory by the serving actor and the rollout manager; the driver and trainer args do not carry them. Arguments whose names end in `api_key` are redacted in the router launch log, the external-engine log and the `EXEC:` command echo, and left out of the W&B config and the Megatron server's args dump. Custom rollout functions can use `slime.utils.sglang_auth.sglang_auth_headers(args, "/route")` for direct server calls and `router_auth_headers(args)` for calls through the router, which forwards the client's `Authorization` header to the workers.
+- With `--rollout-external`, slime does not start the servers and cannot choose their keys: launch them with `--api-key` and `--admin-api-key` and pass the same values to slime. A router given by `--sglang-router-ip` does not change this, because slime still starts its servers and registers them with that router.
+- `--sglang-disable-api-key-generation` turns generation off, for local debugging only.
+
 ### How to Use the Router
 
 slime uses [sglang-router](https://github.com/sgl-project/sglang/tree/main/sgl-model-gateway) to manage the SGLang servers during the training process. You can configure the address of the [sglang-router](https://github.com/sgl-project/sglang/tree/main/sgl-model-gateway) using `--sglang-router-ip` and `--sglang-router-port`. If not configured, a router will be started by default within the cluster.

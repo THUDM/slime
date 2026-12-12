@@ -4,6 +4,7 @@ import logging
 from sglang.srt.server_args import ServerArgs
 from sglang_router.launch_router import RouterArgs
 from slime.utils.http_utils import _wrap_ipv6
+from slime.utils.sglang_auth import resolve_sglang_api_keys
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +142,17 @@ def add_sglang_arguments(parser):
         help="Number of prefill servers for disaggregation.",
     )
     parser.add_argument(
+        "--sglang-disable-api-key-generation",
+        action="store_true",
+        default=False,
+        help=(
+            "Do not generate --sglang-api-key / --sglang-admin-api-key for the servers slime launches. "
+            "By default (SGLang >= 1.0) slime generates whichever key is missing, because SGLang answers 403 "
+            "on admin_force routes such as /release_memory_occupation when no admin key is set. "
+            "For local debugging only."
+        ),
+    )
+    parser.add_argument(
         "--sglang-config",
         type=str,
         default=None,
@@ -158,6 +170,7 @@ def add_sglang_arguments(parser):
 
 
 def validate_args(args):
+    resolve_sglang_api_keys(args)
     # Older SGLang versions stored these CLI aliases under their long names,
     # while newer versions use the short ServerArgs field names as argparse dests.
     # Keep both attributes available for user code, preferring the newer names
@@ -193,7 +206,8 @@ def validate_args(args):
     else:
         args.sglang_tp_size = args.rollout_num_gpus_per_engine
 
-    if args.sglang_dp_size > 1:
+    # Only SGLang < 1.0 needs --enable-dp-attention for dp_size > 1; 1.0 replaced it with --attn-dp-size.
+    if args.sglang_dp_size > 1 and hasattr(args, "sglang_enable_dp_attention"):
         assert args.sglang_enable_dp_attention
 
     if getattr(args, "sglang_router_ip", None):

@@ -9,7 +9,7 @@ import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from slime.backends.sglang_utils.server_control import unregister_worker
-from slime.backends.sglang_utils.sglang_config import ServerGroupConfig
+from slime.backends.sglang_utils.sglang_config import ServerGroupConfig, sglang_dp_degree
 from slime.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, add_default_ray_env_vars
 from slime.utils.cleanup import Cleanup
 
@@ -554,13 +554,13 @@ def _allocate_rollout_engine_addr_and_ports_normal(
         if gpus_per_engine > args.num_gpus_per_node:
             num_node_per_engine = gpus_per_engine // args.num_gpus_per_node
             if local_rank % num_node_per_engine == 0:
-                dist_init_addr = f"{get_addr()}:{get_port(30 + args.sglang_dp_size)}"
+                dist_init_addr = f"{get_addr()}:{get_port(30 + sglang_dp_degree(args))}"
                 for i in range(num_node_per_engine):
                     addr_and_ports.setdefault(rank + i, {})
                     addr_and_ports[rank + i]["dist_init_addr"] = dist_init_addr
         else:
             for i in range(num_engines_on_this_node):
-                addr_and_ports[rank + i]["dist_init_addr"] = f"{get_addr()}:{get_port(30 + args.sglang_dp_size)}"
+                addr_and_ports[rank + i]["dist_init_addr"] = f"{get_addr()}:{get_port(30 + sglang_dp_degree(args))}"
 
     for rank, _ in rollout_engines:
         for key in ["port", "nccl_port", "dist_init_addr"]:

@@ -31,10 +31,10 @@ export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-9.0 10.0 10.3}"
 #   - PATCH_VERSION (ARG)               -> PATCH_VERSION below
 #   - TMS_COMMIT (ARG)                   -> TMS_COMMIT below
 #   - DEEPGEMM_COMMIT / DEEPEP_COMMIT     -> matching source builds below
-export SGLANG_VERSION="v0.5.21"
-export SGLANG_COMMIT="e00930c5489053f26d86b179cee0d087f846acbb"
+export SGLANG_VERSION="v1.0.0"
+export SGLANG_COMMIT="168f85b3a1d85935da845cef2dd7fdd777329db1"
 export MEGATRON_COMMIT="ae76c60e6c35d913867d6dd7bad0f30b128b54e7"
-export PATCH_VERSION="v0.5.21"
+export PATCH_VERSION="v1.0.0"
 export TMS_COMMIT="bdab8c55f490a00a746ec34e301391617f5ca878"
 export DEEPGEMM_COMMIT="8965e4a5cded4041c8dbbe8d35b0be31fd8da90b"
 export DEEPEP_COMMIT="6845ffd9d59126ec0030c13e0e155935a61e5b5a"
@@ -82,14 +82,16 @@ micromamba install -n slime -c conda-forge rust elfutils rdma-core -y
 # Pin the CUDA 13 runtime before installing SGLang or Slime dependencies.
 export PIP_CONSTRAINT="$CONDA_PREFIX/slime-constraints.txt"
 cat > "$PIP_CONSTRAINT" <<'REQ'
-torch==2.13.0
-torchvision==0.28.0
+torch==2.14.1
+torchvision==0.29.2
 torchaudio==2.11.0
-cuda-python==13.4.1
-cuda-bindings==13.4.3
-sglang-kernel==0.4.7
-sgl-deep-gemm==0.2.0
-flash-attn-4==4.0.0b19
+cuda-python==13.5.0
+cuda-bindings==13.5.0
+sglang-kernel==0.4.11
+sgl-deep-gemm==0.2.9
+flashinfer-python==0.7.4
+flashinfer-cubin==0.7.4
+transformers==5.19.0
 tilelang==0.1.12
 numpy==2.3.5
 scipy==1.18.1
@@ -97,9 +99,10 @@ pyarrow==25.0.1
 kernels<0.15.0
 setuptools<82
 REQ
-pip install torch==2.13.0+cu130 torchvision==0.28.0+cu130 torchaudio==2.11.0+cu130 \
+# torchvision 0.29.2 is published on PyPI only, as in the SGLang v1.0.0 image.
+pip install torch==2.14.1+cu130 torchvision==0.29.2 torchaudio==2.11.0+cu130 \
   --index-url https://download.pytorch.org/whl/cu130 --extra-index-url https://pypi.org/simple
-pip install --no-deps sglang-kernel==0.4.7 sgl-deep-gemm==0.2.0
+pip install --no-deps sglang-kernel==0.4.11 sgl-deep-gemm==0.2.9
 pip install cmake ninja wheel scikit-build-core "setuptools>=80.0.0"
 
 TMS_CUDA_MAJOR="${TMS_CUDA_MAJOR:-$(python -c 'import torch; print(torch.version.cuda.split(".")[0])')}"
@@ -121,7 +124,7 @@ pip install -e python --extra-index-url https://download.pytorch.org/whl/cu130
 pip install flash-linear-attention==0.5.2 tilelang==0.1.12
 # 0.3.13 corrupts RDMA payloads after KV memory is remapped; match Docker.
 pip install "mooncake-transfer-engine-cuda13==${MOONCAKE_VERSION}"
-# Keep FA4 for Blackwell and add FA3 for Hopper MLA/context-parallel training.
+# Add FA3 for Hopper MLA/context-parallel training.
 pip install --no-deps flash-attn-3==3.0.0 --index-url https://download.pytorch.org/whl/cu130
 # Use the FLA GDN backend on CUDA 13.
 
@@ -232,7 +235,7 @@ if [ ! -d "$patch_dir" ]; then
 fi
 
 cd "$BASE_DIR/sglang"
-for patch_name in sglang.patch sglang-top_p.patch sglang-release_hicache.patch sglang-pull_weights.patch sglang-deterministic.patch; do
+for patch_name in sglang.patch sglang-top_p.patch sglang-release_hicache.patch sglang-pull_weights.patch sglang-deterministic.patch sglang-radio_layerscale.patch sglang-nemotron-multi-image.patch; do
   patch_path="$patch_dir/${patch_name}"
   if [ ! -f "$patch_path" ]; then
     if [ "$patch_name" = "sglang.patch" ]; then
@@ -284,6 +287,9 @@ cd DeepGEMM
 git checkout "$DEEPGEMM_COMMIT"
 git submodule update --init --recursive
 bash build_sgl_deep_gemm.sh
+# The constraints pin the stock sgl-deep-gemm that SGLang requires; the fork
+# wheel (batch-invariant API) replaces it, so drop that entry first.
+sed -i '/^sgl-deep-gemm==/d' "$PIP_CONSTRAINT"
 pip install --force-reinstall --no-deps dist/sgl_deep_gemm-*.whl
 
 # The upstream sgl-deep-ep wheel shares this Python namespace with the Slime fork.
@@ -314,25 +320,24 @@ import pyarrow
 import transformer_engine.pytorch
 from megatron.core import parallel_state
 
-assert torch.__version__.split("+")[0] == "2.13.0"
+assert torch.__version__.split("+")[0] == "2.14.1"
 assert torchaudio.__version__.split("+")[0] == "2.11.0"
-assert torchvision.__version__.split("+")[0] == "0.28.0"
+assert torchvision.__version__.split("+")[0] == "0.29.2"
 assert torch.version.cuda == "13.0"
 nccl_version = ctypes.c_int()
 assert ctypes.CDLL("libnccl.so.2").ncclGetVersion(ctypes.byref(nccl_version)) == 0
 assert nccl_version.value == 23007
 assert version("nvidia-nccl-cu13") == "2.30.7"
-assert version("sglang") == "0.5.21"
-assert version("sglang-kernel").split("+")[0] == "0.4.7"
+assert version("sglang") == "1.0.0"
+assert version("sglang-kernel").split("+")[0] == "0.4.11"
 assert version("sgl-deep-gemm").split("+")[0] == "0.2.0"
-assert version("cuda-python") == "13.4.1"
+assert version("cuda-python") == "13.5.0"
 assert version("numpy") == "2.3.5"
 assert version("scipy") == "1.18.1"
 assert pyarrow.__version__ == "25.0.1"
 assert version("tilelang") == "0.1.12"
 assert version("megatron-core").split("+")[0] == "0.20.0"
 assert version("transformer-engine") == "2.18.0"
-assert version("flash-attn-4").startswith("4.")
 assert version("flash-attn-3") == "3.0.0"
 assert version("mooncake-transfer-engine-cuda13") == "0.3.11.post1"
 import deep_gemm

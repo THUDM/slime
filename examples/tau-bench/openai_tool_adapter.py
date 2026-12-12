@@ -37,13 +37,13 @@ class OpenAICompatibleToolCallAdapter:
     and provides OpenAI format output interface.
     """
 
-    def __init__(self, tools_info: list[dict[str, Any]], parser_type: str = "qwen25"):
+    def __init__(self, tools_info: list[dict[str, Any]], parser_type: str = "qwen"):
         """
         Initialize adapter
 
         Args:
             tools_info: List of tool information
-            parser_type: Parser type, defaults to "qwen25"
+            parser_type: Parser type, defaults to "qwen"
         """
         self.tools_info = tools_info
         self.parser_type = parser_type
@@ -160,7 +160,7 @@ class OpenAICompatibleToolCallAdapter:
 
 # Usage examples and factory functions
 def create_openai_adapter(
-    tools_info: list[dict[str, Any]], parser_type: str = "qwen25"
+    tools_info: list[dict[str, Any]], parser_type: str = "qwen"
 ) -> OpenAICompatibleToolCallAdapter:
     """
     Factory function to create OpenAI compatible tool call adapter

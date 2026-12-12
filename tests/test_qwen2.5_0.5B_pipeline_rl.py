@@ -47,6 +47,8 @@ def train_args(
         "--custom-rm-path pipeline_rl_test_helpers.reward --num-rollout 3 --rollout-batch-size 4 --n-samples-per-prompt 4 "
         "--rollout-max-response-len 256 --rollout-temperature 0.8 --global-batch-size 16 --balance-data "
         "--sglang-server-concurrency 8 --sglang-mem-fraction-static 0.65 --sglang-cuda-graph-max-bs 16 "
+        # The probes call the engines directly from the trainer, whose args only carry explicit keys.
+        "--sglang-api-key pipeline-rl-test-normal --sglang-admin-api-key pipeline-rl-test-admin "
         f"--actor-num-nodes {actor_nodes} --actor-num-gpus-per-node {actor_gpus} "
         f"--rollout-num-gpus {rollout_gpus} --rollout-num-gpus-per-engine {engine_gpus} "
         "--tensor-model-parallel-size 1 --pipeline-model-parallel-size 1 --context-parallel-size 1 "

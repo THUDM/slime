@@ -9,6 +9,7 @@ except ImportError as e:
 
 from slime.rollout.sglang_rollout import GenerateState
 from slime.utils.http_utils import post
+from slime.utils.sglang_auth import router_auth_headers
 from slime.utils.types import Sample
 
 # Import reward models
@@ -296,7 +297,7 @@ async def generate(args, sample: Sample, sampling_params) -> Sample:
         except ImportError:
             pass  # wandb not available
 
-        output = await post(url, payload)
+        output = await post(url, payload, headers=router_auth_headers(args) or None)
 
         # Handle abort
         if output["meta_info"]["finish_reason"]["type"] == "abort":
