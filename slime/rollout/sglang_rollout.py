@@ -155,6 +155,28 @@ class GenerateState(metaclass=SingletonMeta):
         self.remaining_batch_size += len(samples)
 
 
+def _request_routed_experts(payload: dict[str, Any], sample: Sample) -> None:
+    payload["return_routed_experts"] = True
+    if sample.response_length:
+        captured = sample.get_rollout_routed_experts_length()
+        if captured != len(sample.tokens) - 1:
+            raise ValueError(
+                f"R3 continuation {sample.index} has {captured} routes, expected {len(sample.tokens) - 1}; "
+                "refusing to overwrite missing historical routing with a different policy"
+            )
+        payload["routed_experts_start_len"] = captured
+
+
+def _restore_routing_offset(payload: dict[str, Any], meta_info: dict[str, Any]) -> None:
+    # Community SGLang returns the requested slice without echoing its
+    # offset. Keep the request's origin; Sample still checks the row count.
+    if "routed_experts_start_len" in payload:
+        start = payload["routed_experts_start_len"]
+        returned_start = meta_info.setdefault("routed_experts_start_len", start)
+        if returned_start != start:
+            raise ValueError(f"SGLang routed_experts_start_len differs from request: {returned_start} != {start}")
+
+
 async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, Any]) -> Sample:
     """Generate using traditional SGLang router with token-based workflow"""
     if args.ci_test:
@@ -188,15 +210,7 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
 
     payload.update(score_centering_request(args, sampling_params))
     if args.use_rollout_routing_replay:
-        payload["return_routed_experts"] = True
-        if sample.response_length:
-            captured = sample.get_rollout_routed_experts_length()
-            if captured != len(sample.tokens) - 1:
-                raise ValueError(
-                    f"R3 continuation {sample.index} has {captured} routes, expected {len(sample.tokens) - 1}; "
-                    "refusing to overwrite missing historical routing with a different policy"
-                )
-            payload["routed_experts_start_len"] = captured
+        _request_routed_experts(payload, sample)
 
     images = sample.multimodal_inputs.get("images") if sample.multimodal_inputs else None
     if images:
@@ -229,13 +243,7 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
         )
         span.update(build_sglang_meta_trace_attrs(output["meta_info"]))
 
-    if "routed_experts_start_len" in payload:
-        start = payload["routed_experts_start_len"]
-        # Community SGLang returns the requested slice without echoing its
-        # offset. Keep the request's origin; Sample still checks the row count.
-        returned_start = output["meta_info"].setdefault("routed_experts_start_len", start)
-        if returned_start != start:
-            raise ValueError(f"SGLang routed_experts_start_len differs from request: {returned_start} != {start}")
+    _restore_routing_offset(payload, output["meta_info"])
 
     if "output_token_logprobs" in output["meta_info"]:
         new_response_tokens = [item[1] for item in output["meta_info"]["output_token_logprobs"]]
