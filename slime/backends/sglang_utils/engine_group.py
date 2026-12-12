@@ -8,9 +8,8 @@ from typing import Any
 import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
-from slime.backends.sglang_utils.arguments import sglang_dp_degree
 from slime.backends.sglang_utils.server_control import unregister_worker
-from slime.backends.sglang_utils.sglang_config import ServerGroupConfig
+from slime.backends.sglang_utils.sglang_config import ServerGroupConfig, sglang_dp_degree
 from slime.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, add_default_ray_env_vars
 from slime.utils.cleanup import Cleanup
 

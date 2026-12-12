@@ -2,7 +2,8 @@ from argparse import ArgumentParser, Namespace
 
 import pytest
 
-from slime.backends.sglang_utils.arguments import add_sglang_arguments, sglang_dp_degree, validate_args
+from slime.backends.sglang_utils.arguments import add_sglang_arguments, validate_args
+from slime.backends.sglang_utils.sglang_config import sglang_dp_degree
 
 NUM_GPUS = 0
 

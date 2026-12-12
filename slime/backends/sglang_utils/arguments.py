@@ -169,15 +169,6 @@ def add_sglang_arguments(parser):
     return parser
 
 
-def sglang_dp_degree(args) -> int:
-    """Number of data-parallel scheduler groups per engine.
-
-    SGLang < 1.0 expressed DP attention as ``dp_size``; SGLang >= 1.0 uses
-    ``attn_dp_size`` (inside the TP group) and ``dp_size`` (model replicas).
-    """
-    return (getattr(args, "sglang_dp_size", None) or 1) * (getattr(args, "sglang_attn_dp_size", None) or 1)
-
-
 def validate_args(args):
     resolve_sglang_api_keys(args)
     # Older SGLang versions stored these CLI aliases under their long names,
