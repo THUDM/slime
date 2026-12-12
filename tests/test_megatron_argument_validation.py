@@ -415,6 +415,7 @@ def make_slime_validate_args(**overrides):
         offload=False,
         offload_train=None,
         offload_rollout=None,
+        offload_train_retain_host_backup=False,
         debug_rollout_only=False,
         colocate=False,
         rollout_num_gpus=8,
@@ -705,6 +706,28 @@ def test_slime_validate_args_preserves_larger_rollout_gpus_under_colocate(monkey
     assert args.rollout_num_gpus == 12
     assert args.offload_train is True
     assert args.offload_rollout is True
+
+
+@pytest.mark.unit
+def test_slime_validate_args_keeps_retained_host_backup_when_train_is_offloaded(monkeypatch):
+    module = load_slime_arguments_module(monkeypatch)
+    args = make_slime_validate_args(colocate=True, offload_train_retain_host_backup=True)
+
+    args, _ = module.slime_validate_args(args)
+
+    assert args.offload_train is True
+    assert args.offload_train_retain_host_backup is True
+
+
+@pytest.mark.unit
+def test_slime_validate_args_ignores_retained_host_backup_without_train_offload(monkeypatch):
+    module = load_slime_arguments_module(monkeypatch)
+    args = make_slime_validate_args(colocate=False, offload_train_retain_host_backup=True)
+
+    args, _ = module.slime_validate_args(args)
+
+    assert args.offload_train is False
+    assert args.offload_train_retain_host_backup is False
 
 
 @pytest.mark.unit

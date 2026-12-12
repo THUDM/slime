@@ -99,6 +99,17 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                     "This will always be true when --colocate is set."
                 ),
             )
+            parser.add_argument(
+                "--offload-train-retain-host-backup",
+                action="store_true",
+                default=False,
+                help=(
+                    "Keep the pinned host buffer that holds the offloaded training state across offloads. "
+                    "Each offload then copies into it instead of allocating and pinning a new buffer. "
+                    "The buffer stays allocated for the whole run: pinned host memory equal to the "
+                    "per-GPU training state."
+                ),
+            )
 
             reset_arg(parser, "--distributed-backend", type=str, default="nccl")
             reset_arg(parser, "--distributed-timeout-minutes", type=int, default=10)
@@ -2166,6 +2177,9 @@ def slime_validate_args(args):
     if args.offload_train:
         args.disable_grad_buffers_cpu_backup = True
         args.disable_param_buffers_cpu_backup = True
+    elif args.offload_train_retain_host_backup:
+        logger.info("Ignoring --offload-train-retain-host-backup because the training actor is not offloaded.")
+        args.offload_train_retain_host_backup = False
 
     if args.flush_cache_interval == 1 and args.eval_function_path is None:
         args.eval_function_path = args.rollout_function_path
