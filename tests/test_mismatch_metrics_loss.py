@@ -129,5 +129,37 @@ def test_mismatch_metrics_leave_policy_loss_and_gradient_unchanged(path, use_rol
     assert not torch.equal(tis_loss, base_loss)
 
 
+@pytest.mark.parametrize("per_token", [False, True])
+@pytest.mark.parametrize("split_rollout", [False, True])
+def test_opsm_clipfrac_uses_valid_tokens_and_rollout_denominators(monkeypatch, per_token, split_rollout):
+    from megatron.core import mpu
+
+    from slime.backends.megatron_utils.cp_utils import get_sum_of_sample_mean
+    from slime.backends.megatron_utils.loss import policy_loss_function
+
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_group", lambda: None, raising=False)
+    monkeypatch.setattr(mpu, "get_context_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(mpu, "get_context_parallel_group", lambda: None, raising=False)
+    batch = make_batch()
+    # Uniform logits give log(1/12) < -1 for every token, so both segments pass the KL threshold.
+    batch["log_probs"] = [torch.full((r,), -1.0) for r in batch["response_lengths"]]
+    batch["advantages"] = [torch.tensor([-1.0, -1.0, -1.0]), torch.tensor([1.0, 1.0])]
+    if split_rollout:
+        batch["rollout_mask_sums"] = [torch.tensor(4), torch.tensor(4)]
+    reducer = get_sum_of_sample_mean(
+        batch["total_lengths"], batch["response_lengths"], batch["loss_masks"], batch["rollout_mask_sums"], per_token
+    )
+    args = make_args(use_opsm=True, opsm_delta=0.1, calculate_per_token_loss=per_token)
+    logits = torch.zeros(1, 16, 12, requires_grad=True)
+    loss, reported = policy_loss_function(args, batch, logits, reducer)
+    # Two rejected training tokens, one excluded tool token and two kept training tokens.
+    # The outer train step divides by 4 tokens, 1 rollout or 2 rollouts, respectively.
+    divisor = 4 if per_token else (1 if split_rollout else 2)
+    torch.testing.assert_close(reported["opsm_clipfrac"] / divisor, torch.tensor(0.5))
+    grad = torch.autograd.grad(loss, logits)[0]
+    assert not grad[:, :8].any()
+    assert grad[:, 8:].any()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
