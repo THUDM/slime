@@ -620,6 +620,7 @@ def train_one_step(
                     "rollout_topk_log_probs",
                     "rollout_top_p_log_probs",
                     "teacher_log_probs",
+                    "opd_reverse_kl",
                     "rollout_mask_sums",
                     # Only present when dumping train debug data; lets the loss
                     # snapshot each sample's log_probs keyed by rollout position.
