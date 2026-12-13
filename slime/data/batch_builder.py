@@ -324,8 +324,8 @@ class BatchBuilder:
         # populate this field for a subset of samples (e.g. SWE but not code).
         if any(sample.metadata and "raw_reward" in sample.metadata for sample in samples):
             train_data["raw_reward"] = [
-                sample.metadata["raw_reward"] if sample.metadata and "raw_reward" in sample.metadata else sample.reward
-                for sample in samples
+                sample.metadata["raw_reward"] if sample.metadata and "raw_reward" in sample.metadata else reward
+                for sample, reward in zip(samples, raw_rewards, strict=True)
             ]
 
         # For rollout buffer
