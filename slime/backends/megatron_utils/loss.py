@@ -1097,6 +1097,8 @@ def get_score_centering_terms(args, batch, logits):
         ids, sampler_head = local_heads(ids), local_heads(sampler_head)
     weighting = get_score_centering_is_config(args)
     res = {"sc_correction": [], "sc_sampler_head_mass": [], "sc_train_head_mass": []}
+    tp_group = mpu.get_tensor_model_parallel_group()
+    vocab_size = logits.size(-1) * (tp_group.size() if tp_group is not None else 1)
     for (rows, _), head_ids, q in zip(
         get_responses(
             logits,
@@ -1110,12 +1112,18 @@ def get_score_centering_terms(args, batch, logits):
         sampler_head,
         strict=True,
     ):
+        # Check CPU replay IDs before transfer. An ID absent from every TP shard
+        # would otherwise contribute a zero logit to the all-reduce.
+        if head_ids.numel():
+            min_id, max_id = torch.aminmax(head_ids)
+            if min_id < 0 or max_id >= vocab_size:
+                raise ValueError("Top-k replay token ids are outside the model vocabulary.")
         head_ids = head_ids.to(device=logits.device, dtype=torch.long, non_blocking=True)
         q = q.to(device=logits.device, non_blocking=True)
         p = calculate_topk_log_probs(
             rows,
             head_ids,
-            mpu.get_tensor_model_parallel_group(),
+            tp_group,
             chunk_size=args.log_probs_chunk_size,
             temperature=args.rollout_temperature,
         )
