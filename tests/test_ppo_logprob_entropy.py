@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import socket
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -40,13 +41,54 @@ def test_chunking_retains_inputs_without_full_vocab_softmax_buffers(with_mask, w
             with_entropy_grad=with_entropy_grad,
             log_prob_keep_mask=keep_mask,
         )
-    # Retain views of caller-owned inputs, not one FP32 softmax per chunk.
-    assert saved
-    assert all(value.untyped_storage().data_ptr() in input_storages for value in saved)
+    # The unmasked fast path retains exactly two FP32 scalars per row beyond the inputs.
+    ptrs = {value.untyped_storage().data_ptr() for value in saved}
+    assert input_storages <= ptrs
+    extra = [value for value in saved if value.untyped_storage().data_ptr() not in input_storages]
+    if not with_mask and not with_entropy_grad:
+        assert len(extra) == 2
+        assert len(ptrs - input_storages) == 2
+        for value in extra:
+            assert value.shape == (logits.size(0), 1)
+            assert value.dtype == torch.float32
+            assert value.untyped_storage().nbytes() == logits.size(0) * 4
+    else:
+        assert not extra
     assert entropy.requires_grad == with_entropy_grad
     loss = log_probs.sum() + (entropy.sum() if with_entropy_grad else 0)
     loss.backward()
     assert torch.isfinite(logits.grad).all()
+
+
+@pytest.mark.parametrize("with_entropy", [False, True])
+@pytest.mark.parametrize("rows", [3, 4, 5, 11])
+def test_chunked_logprob_backward_preserves_logits(rows, with_entropy):
+    # Exercise partial, exact and multiple chunks on a non-leaf view.
+    src = torch.randn(rows, 33, generator=torch.Generator().manual_seed(819), requires_grad=True)
+    logits = src.view_as(src)
+    reference = logits.detach().clone().requires_grad_()
+    tokens = torch.arange(rows) * 17 % 33
+    upstream = torch.linspace(-0.5, 0.75, rows).unsqueeze(1)
+
+    def calculate(z, chunk_size):
+        return calculate_log_probs_and_entropy(
+            z, tokens, None, with_entropy=with_entropy, with_entropy_grad=False, chunk_size=chunk_size
+        )
+
+    expected, expected_entropy = calculate(reference, -1)
+    (expected_grad,) = torch.autograd.grad(expected, reference, upstream)
+    log_probs, entropy = calculate(logits, 4)
+    torch.testing.assert_close(log_probs, expected, rtol=STRICT_RTOL, atol=STRICT_ATOL)
+    if with_entropy:
+        assert not entropy.requires_grad
+        torch.testing.assert_close(entropy, expected_entropy, rtol=STRICT_RTOL, atol=STRICT_ATOL)
+    else:
+        assert entropy is None
+
+    for retain_graph in (True, False):
+        (grad,) = torch.autograd.grad(log_probs, src, upstream, retain_graph=retain_graph)
+        torch.testing.assert_close(grad, expected_grad, rtol=0.0, atol=0.0)
+        assert torch.equal(src.detach(), reference.detach())
 
 
 def _free_port() -> int:
@@ -347,6 +389,7 @@ def _distributed_vocab_worker(
     world_size: int,
     with_mask: bool,
     with_entropy: bool,
+    with_entropy_grad: bool,
     chunk_size: int,
     master_port: int,
 ) -> None:
@@ -375,6 +418,7 @@ def _distributed_vocab_worker(
             tp_group=None,
             with_entropy=with_entropy,
             chunk_size=chunk_size,
+            with_entropy_grad=with_entropy_grad,
             log_prob_keep_mask=local_keep_mask,
         )
 
@@ -389,6 +433,7 @@ def _distributed_vocab_worker(
 
         torch.testing.assert_close(log_probs, expected_log_probs, rtol=STRICT_RTOL, atol=STRICT_ATOL)
         if with_entropy:
+            assert entropy.requires_grad == with_entropy_grad
             torch.testing.assert_close(entropy, expected_entropy, rtol=STRICT_RTOL, atol=STRICT_ATOL)
         else:
             assert entropy is None
@@ -402,12 +447,16 @@ def _distributed_vocab_worker(
             logprob_weights=logprob_weights,
             entropy_weights=entropy_weights,
         )
-        loss.backward()
+        with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as all_reduce:
+            loss.backward()
+        if chunk_size > 0 and not with_mask and not (with_entropy and with_entropy_grad):
+            all_reduce.assert_not_called()
+
         expected_grad = _reference_grad_with_partition_order(
             ref_logits,
             tokens,
             full_keep_mask,
-            with_entropy=with_entropy,
+            with_entropy=with_entropy and with_entropy_grad,
             logprob_weights=logprob_weights,
             entropy_weights=entropy_weights,
             num_partitions=world_size,
@@ -424,17 +473,19 @@ def _distributed_vocab_worker(
 
 
 @pytest.mark.parametrize(
-    "with_mask,with_entropy,chunk_size",
+    "with_mask,with_entropy,with_entropy_grad,chunk_size",
     [
-        pytest.param(False, True, -1, id="unmasked_entropy_no_chunks"),
-        pytest.param(True, True, 2, id="masked_entropy_chunks"),
-        pytest.param(True, False, -1, id="masked_logprob_only_no_chunks"),
-        pytest.param(False, False, 2, id="unmasked_logprob_only_chunks"),
+        pytest.param(False, True, True, -1, id="unmasked_entropy_no_chunks"),
+        pytest.param(True, True, True, 2, id="masked_entropy_chunks"),
+        pytest.param(True, False, True, -1, id="masked_logprob_only_no_chunks"),
+        pytest.param(False, False, True, 2, id="unmasked_logprob_only_chunks"),
+        pytest.param(False, True, False, 3, id="unmasked_metric_entropy_partial_chunk"),
     ],
 )
 def test_calculate_log_probs_and_entropy_matches_unfused_reference_vocab_parallel(
     with_mask: bool,
     with_entropy: bool,
+    with_entropy_grad: bool,
     chunk_size: int,
 ):
     import torch.multiprocessing as mp
@@ -442,7 +493,7 @@ def test_calculate_log_probs_and_entropy_matches_unfused_reference_vocab_paralle
     world_size = 2
     mp.spawn(
         _distributed_vocab_worker,
-        args=(world_size, with_mask, with_entropy, chunk_size, _free_port()),
+        args=(world_size, with_mask, with_entropy, with_entropy_grad, chunk_size, _free_port()),
         nprocs=world_size,
         join=True,
     )
