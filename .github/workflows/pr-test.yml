@@ -87,6 +87,10 @@ jobs:
               "test_file": "utils/test_sglang_config.py"
             },
             {
+              "num_gpus": 0,
+              "test_file": "test_sglang_weight_update_compat.py"
+            },
+            {
               "num_gpus": 8,
               "test_file": "test_qwen2.5_0.5B_sglang_config.py"
             },
@@ -126,13 +130,15 @@ jobs:
         shell: bash
         run: |
 
-          SLIME_CI_CONTAINER_DIR=$(mktemp -d)
+          # Checkpoints and Ray spill files can exceed the runner's root disk.
+          mkdir -p /mnt/nvme0n1/slime_ci
+          SLIME_CI_CONTAINER_DIR=$(mktemp -d /mnt/nvme0n1/slime_ci/run.XXXXXX)
+          mkdir -m 1777 "$SLIME_CI_CONTAINER_DIR/tmp"
           cleanup_ci_container() {
             if [ -s "$SLIME_CI_CONTAINER_DIR/container.cid" ]; then
               docker rm -f "$(cat "$SLIME_CI_CONTAINER_DIR/container.cid")" >/dev/null 2>&1 || true
             fi
-            rm -f "$SLIME_CI_CONTAINER_DIR/container.cid"
-            rmdir "$SLIME_CI_CONTAINER_DIR"
+            rm -rf -- "$SLIME_CI_CONTAINER_DIR"
           }
           trap cleanup_ci_container EXIT
           trap 'exit 130' INT
@@ -169,6 +175,7 @@ jobs:
             -e SLIME_AGENT_TEST_RUN_DIR=/workspace/.agent-e2e/run \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
             -v "$GITHUB_WORKSPACE:/workspace" \
+            -v "$SLIME_CI_CONTAINER_DIR/tmp:/tmp" \
             -v /mnt/nvme0n1/slime_ci:/data/slime_ci \
             -v /mnt/nvme0n1/slime_ci/models:/root/models \
             -v /mnt/nvme0n1/slime_ci/datasets:/root/datasets \
@@ -176,7 +183,7 @@ jobs:
             slimerl/slime:latest \
             bash -lc '
               set -euo pipefail
-              python -m pip install --upgrade --no-deps --only-binary=straw-queue --break-system-packages straw-queue
+              python -m pip install --upgrade --no-deps --only-binary=straw-queue --break-system-packages "straw-queue>=0.1.3"
               pip install -e . --no-deps --break-system-packages
               if [[ "${TEST_FILE##*/}" == "test_agent_sunabako_codex_e2e.py" ]]; then
                 source tests/ci/setup_agent_e2e.sh
@@ -197,12 +204,19 @@ jobs:
               fi
             '
 
+      - name: Package agent E2E evidence
+        if: always() && matrix.info.test_file == 'test_agent_sunabako_codex_e2e.py'
+        run: |
+          if [ -d .agent-e2e/run ]; then
+            # Node state contains sandbox rootfs trees and host mount symlinks.
+            tar -czf .agent-e2e/evidence.tar.gz --exclude='./node' -C .agent-e2e/run .
+          fi
       - name: Upload agent E2E evidence
         if: always() && matrix.info.test_file == 'test_agent_sunabako_codex_e2e.py'
         uses: actions/upload-artifact@v4
         with:
           name: agent-e2e-e2e-test-sglang-config
-          path: ${{ github.workspace }}/.agent-e2e/
+          path: ${{ github.workspace }}/.agent-e2e/evidence.tar.gz
           include-hidden-files: true
           if-no-files-found: ignore
 
@@ -245,12 +259,21 @@ jobs:
               "test_file": "test_glm4.7_30B_A3B_pd_mooncake.py"
             },
             {
+              "num_gpus": 2,
+              "test_file": "test_mooncake_memory_reregister.py"
+            },
+            {
               "num_gpus": 8,
               "test_file": "test_glm52_6layer_deterministic_e2e.py"
             },
             {
               "num_gpus": 8,
               "test_file": "test_glm52_layerwise_zero_e2e.py"
+            },
+            {
+              "num_gpus": 8,
+              "test_file": "test_nemotron35_super_vl_proxy_e2e.py",
+              "timeout_minutes": 45
             },
             {
               "enable_eval": "0",
@@ -292,6 +315,18 @@ jobs:
             {
               "num_gpus": 2,
               "test_file": "test_ppo_logprob_entropy_gpu.py"
+            },
+            {
+              "num_gpus": 1,
+              "test_file": "test_sglang_top_p_copy.py"
+            },
+            {
+              "num_gpus": 1,
+              "test_file": "test_glm5_next_gpu.py"
+            },
+            {
+              "num_gpus": 4,
+              "test_file": "test_glm5_next_cp.py"
             },
             {
               "enable_eval": "0",
@@ -406,7 +441,7 @@ jobs:
             {
               "num_gpus": 4,
               "straw": true,
-              "test_file": "test_straw_checkpoint_fork.py"
+              "test_file": "test_straw_checkpoint_rewind.py"
             },
             {
               "num_gpus": 4,
@@ -478,13 +513,15 @@ jobs:
         shell: bash
         run: |
 
-          SLIME_CI_CONTAINER_DIR=$(mktemp -d)
+          # Checkpoints and Ray spill files can exceed the runner's root disk.
+          mkdir -p /mnt/nvme0n1/slime_ci
+          SLIME_CI_CONTAINER_DIR=$(mktemp -d /mnt/nvme0n1/slime_ci/run.XXXXXX)
+          mkdir -m 1777 "$SLIME_CI_CONTAINER_DIR/tmp"
           cleanup_ci_container() {
             if [ -s "$SLIME_CI_CONTAINER_DIR/container.cid" ]; then
               docker rm -f "$(cat "$SLIME_CI_CONTAINER_DIR/container.cid")" >/dev/null 2>&1 || true
             fi
-            rm -f "$SLIME_CI_CONTAINER_DIR/container.cid"
-            rmdir "$SLIME_CI_CONTAINER_DIR"
+            rm -rf -- "$SLIME_CI_CONTAINER_DIR"
           }
           trap cleanup_ci_container EXIT
           trap 'exit 130' INT
@@ -521,6 +558,7 @@ jobs:
             -e SLIME_AGENT_TEST_RUN_DIR=/workspace/.agent-e2e/run \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
             -v "$GITHUB_WORKSPACE:/workspace" \
+            -v "$SLIME_CI_CONTAINER_DIR/tmp:/tmp" \
             -v /mnt/nvme0n1/slime_ci:/data/slime_ci \
             -v /mnt/nvme0n1/slime_ci/models:/root/models \
             -v /mnt/nvme0n1/slime_ci/datasets:/root/datasets \
@@ -528,7 +566,7 @@ jobs:
             slimerl/slime:latest \
             bash -lc '
               set -euo pipefail
-              python -m pip install --upgrade --no-deps --only-binary=straw-queue --break-system-packages straw-queue
+              python -m pip install --upgrade --no-deps --only-binary=straw-queue --break-system-packages "straw-queue>=0.1.3"
               pip install -e . --no-deps --break-system-packages
               if [[ "${TEST_FILE##*/}" == "test_agent_sunabako_codex_e2e.py" ]]; then
                 source tests/ci/setup_agent_e2e.sh
@@ -549,12 +587,19 @@ jobs:
               fi
             '
 
+      - name: Package agent E2E evidence
+        if: always() && matrix.info.test_file == 'test_agent_sunabako_codex_e2e.py'
+        run: |
+          if [ -d .agent-e2e/run ]; then
+            # Node state contains sandbox rootfs trees and host mount symlinks.
+            tar -czf .agent-e2e/evidence.tar.gz --exclude='./node' -C .agent-e2e/run .
+          fi
       - name: Upload agent E2E evidence
         if: always() && matrix.info.test_file == 'test_agent_sunabako_codex_e2e.py'
         uses: actions/upload-artifact@v4
         with:
           name: agent-e2e-e2e-test-megatron
-          path: ${{ github.workspace }}/.agent-e2e/
+          path: ${{ github.workspace }}/.agent-e2e/evidence.tar.gz
           include-hidden-files: true
           if-no-files-found: ignore
 
@@ -601,13 +646,15 @@ jobs:
         shell: bash
         run: |
 
-          SLIME_CI_CONTAINER_DIR=$(mktemp -d)
+          # Checkpoints and Ray spill files can exceed the runner's root disk.
+          mkdir -p /mnt/nvme0n1/slime_ci
+          SLIME_CI_CONTAINER_DIR=$(mktemp -d /mnt/nvme0n1/slime_ci/run.XXXXXX)
+          mkdir -m 1777 "$SLIME_CI_CONTAINER_DIR/tmp"
           cleanup_ci_container() {
             if [ -s "$SLIME_CI_CONTAINER_DIR/container.cid" ]; then
               docker rm -f "$(cat "$SLIME_CI_CONTAINER_DIR/container.cid")" >/dev/null 2>&1 || true
             fi
-            rm -f "$SLIME_CI_CONTAINER_DIR/container.cid"
-            rmdir "$SLIME_CI_CONTAINER_DIR"
+            rm -rf -- "$SLIME_CI_CONTAINER_DIR"
           }
           trap cleanup_ci_container EXIT
           trap 'exit 130' INT
@@ -644,6 +691,7 @@ jobs:
             -e SLIME_AGENT_TEST_RUN_DIR=/workspace/.agent-e2e/run \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
             -v "$GITHUB_WORKSPACE:/workspace" \
+            -v "$SLIME_CI_CONTAINER_DIR/tmp:/tmp" \
             -v /mnt/nvme0n1/slime_ci:/data/slime_ci \
             -v /mnt/nvme0n1/slime_ci/models:/root/models \
             -v /mnt/nvme0n1/slime_ci/datasets:/root/datasets \
@@ -651,7 +699,7 @@ jobs:
             slimerl/slime:latest \
             bash -lc '
               set -euo pipefail
-              python -m pip install --upgrade --no-deps --only-binary=straw-queue --break-system-packages straw-queue
+              python -m pip install --upgrade --no-deps --only-binary=straw-queue --break-system-packages "straw-queue>=0.1.3"
               pip install -e . --no-deps --break-system-packages
               if [[ "${TEST_FILE##*/}" == "test_agent_sunabako_codex_e2e.py" ]]; then
                 source tests/ci/setup_agent_e2e.sh
@@ -672,12 +720,19 @@ jobs:
               fi
             '
 
+      - name: Package agent E2E evidence
+        if: always() && matrix.info.test_file == 'test_agent_sunabako_codex_e2e.py'
+        run: |
+          if [ -d .agent-e2e/run ]; then
+            # Node state contains sandbox rootfs trees and host mount symlinks.
+            tar -czf .agent-e2e/evidence.tar.gz --exclude='./node' -C .agent-e2e/run .
+          fi
       - name: Upload agent E2E evidence
         if: always() && matrix.info.test_file == 'test_agent_sunabako_codex_e2e.py'
         uses: actions/upload-artifact@v4
         with:
           name: agent-e2e-e2e-test-precision
-          path: ${{ github.workspace }}/.agent-e2e/
+          path: ${{ github.workspace }}/.agent-e2e/evidence.tar.gz
           include-hidden-files: true
           if-no-files-found: ignore
 
@@ -746,13 +801,15 @@ jobs:
         shell: bash
         run: |
 
-          SLIME_CI_CONTAINER_DIR=$(mktemp -d)
+          # Checkpoints and Ray spill files can exceed the runner's root disk.
+          mkdir -p /mnt/nvme0n1/slime_ci
+          SLIME_CI_CONTAINER_DIR=$(mktemp -d /mnt/nvme0n1/slime_ci/run.XXXXXX)
+          mkdir -m 1777 "$SLIME_CI_CONTAINER_DIR/tmp"
           cleanup_ci_container() {
             if [ -s "$SLIME_CI_CONTAINER_DIR/container.cid" ]; then
               docker rm -f "$(cat "$SLIME_CI_CONTAINER_DIR/container.cid")" >/dev/null 2>&1 || true
             fi
-            rm -f "$SLIME_CI_CONTAINER_DIR/container.cid"
-            rmdir "$SLIME_CI_CONTAINER_DIR"
+            rm -rf -- "$SLIME_CI_CONTAINER_DIR"
           }
           trap cleanup_ci_container EXIT
           trap 'exit 130' INT
@@ -789,6 +846,7 @@ jobs:
             -e SLIME_AGENT_TEST_RUN_DIR=/workspace/.agent-e2e/run \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
             -v "$GITHUB_WORKSPACE:/workspace" \
+            -v "$SLIME_CI_CONTAINER_DIR/tmp:/tmp" \
             -v /mnt/nvme0n1/slime_ci:/data/slime_ci \
             -v /mnt/nvme0n1/slime_ci/models:/root/models \
             -v /mnt/nvme0n1/slime_ci/datasets:/root/datasets \
@@ -796,7 +854,7 @@ jobs:
             slimerl/slime:latest \
             bash -lc '
               set -euo pipefail
-              python -m pip install --upgrade --no-deps --only-binary=straw-queue --break-system-packages straw-queue
+              python -m pip install --upgrade --no-deps --only-binary=straw-queue --break-system-packages "straw-queue>=0.1.3"
               pip install -e . --no-deps --break-system-packages
               if [[ "${TEST_FILE##*/}" == "test_agent_sunabako_codex_e2e.py" ]]; then
                 source tests/ci/setup_agent_e2e.sh
@@ -817,12 +875,19 @@ jobs:
               fi
             '
 
+      - name: Package agent E2E evidence
+        if: always() && matrix.info.test_file == 'test_agent_sunabako_codex_e2e.py'
+        run: |
+          if [ -d .agent-e2e/run ]; then
+            # Node state contains sandbox rootfs trees and host mount symlinks.
+            tar -czf .agent-e2e/evidence.tar.gz --exclude='./node' -C .agent-e2e/run .
+          fi
       - name: Upload agent E2E evidence
         if: always() && matrix.info.test_file == 'test_agent_sunabako_codex_e2e.py'
         uses: actions/upload-artifact@v4
         with:
           name: agent-e2e-e2e-test-ckpt
-          path: ${{ github.workspace }}/.agent-e2e/
+          path: ${{ github.workspace }}/.agent-e2e/evidence.tar.gz
           include-hidden-files: true
           if-no-files-found: ignore
 
@@ -847,6 +912,14 @@ jobs:
             {
               "num_gpus": 0,
               "test_file": "test_megatron_tokenizer_init.py"
+            },
+            {
+              "num_gpus": 0,
+              "test_file": "test_megatron_grad_sync_memory.py"
+            },
+            {
+              "num_gpus": 0,
+              "test_file": "test_qwen3_5_native_weights.py"
             },
             {
               "num_gpus": 0,
@@ -875,6 +948,18 @@ jobs:
             {
               "num_gpus": 0,
               "test_file": "utils/test_megatron_server_arguments.py"
+            },
+            {
+              "num_gpus": 0,
+              "test_file": "utils/test_megatron_server_startup.py"
+            },
+            {
+              "num_gpus": 0,
+              "test_file": "utils/test_megatron_server_update.py"
+            },
+            {
+              "num_gpus": 0,
+              "test_file": "utils/test_megatron_server_ledger.py"
             },
             {
               "num_gpus": 0,
@@ -935,6 +1020,10 @@ jobs:
             {
               "num_gpus": 0,
               "test_file": "test_policy_loss.py"
+            },
+            {
+              "num_gpus": 0,
+              "test_file": "test_mismatch_metrics_loss.py"
             },
             {
               "num_gpus": 0,
@@ -1052,6 +1141,14 @@ jobs:
             },
             {
               "num_gpus": 0,
+              "test_file": "test_http_post_retry.py"
+            },
+            {
+              "num_gpus": 0,
+              "test_file": "test_sglang_runtime.py"
+            },
+            {
+              "num_gpus": 0,
               "test_file": "test_cuda_stack_offload.py"
             },
             {
@@ -1146,6 +1243,10 @@ jobs:
             },
             {
               "num_gpus": 0,
+              "test_file": "test_glm5_next_ops.py"
+            },
+            {
+              "num_gpus": 0,
               "test_file": "test_model_provider_freeze.py"
             },
             {
@@ -1220,7 +1321,7 @@ jobs:
       - name: Install straw for queue tests
         if: matrix.info.straw == true
         shell: bash
-        run: python -m pip install --upgrade --no-deps --only-binary=straw-queue straw-queue
+        run: python -m pip install --upgrade --no-deps --only-binary=straw-queue "straw-queue>=0.1.3"
 
 
       - name: Install
@@ -1248,12 +1349,19 @@ jobs:
             python tests/ci/gpu_lock_exec.py --count ${{ matrix.info.num_gpus }} -- python "$TEST_PATH" "${TEST_ARGS_ARRAY[@]}"
           fi
 
+      - name: Package agent E2E evidence
+        if: always() && matrix.info.test_file == 'test_agent_sunabako_codex_e2e.py'
+        run: |
+          if [ -d .agent-e2e/run ]; then
+            # Node state contains sandbox rootfs trees and host mount symlinks.
+            tar -czf .agent-e2e/evidence.tar.gz --exclude='./node' -C .agent-e2e/run .
+          fi
       - name: Upload agent E2E evidence
         if: always() && matrix.info.test_file == 'test_agent_sunabako_codex_e2e.py'
         uses: actions/upload-artifact@v4
         with:
           name: agent-e2e-cpu-unittest
-          path: ${{ github.workspace }}/.agent-e2e/
+          path: ${{ github.workspace }}/.agent-e2e/evidence.tar.gz
           include-hidden-files: true
           if-no-files-found: ignore
 
@@ -1355,7 +1463,7 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install pytest numpy packaging pyyaml omegaconf tqdm httpx requests ray pybase64 pylatexenc sympy aiohttp pillow safetensors psutil
 
-          pip install transformers tokenizers
+          pip install transformers tokenizers wandb
 
 
 
@@ -1385,12 +1493,19 @@ jobs:
             python tests/ci/gpu_lock_exec.py --count ${{ matrix.info.num_gpus }} -- python "$TEST_PATH" "${TEST_ARGS_ARRAY[@]}"
           fi
 
+      - name: Package agent E2E evidence
+        if: always() && matrix.info.test_file == 'test_agent_sunabako_codex_e2e.py'
+        run: |
+          if [ -d .agent-e2e/run ]; then
+            # Node state contains sandbox rootfs trees and host mount symlinks.
+            tar -czf .agent-e2e/evidence.tar.gz --exclude='./node' -C .agent-e2e/run .
+          fi
       - name: Upload agent E2E evidence
         if: always() && matrix.info.test_file == 'test_agent_sunabako_codex_e2e.py'
         uses: actions/upload-artifact@v4
         with:
           name: agent-e2e-agent-test
-          path: ${{ github.workspace }}/.agent-e2e/
+          path: ${{ github.workspace }}/.agent-e2e/evidence.tar.gz
           include-hidden-files: true
           if-no-files-found: ignore
 
@@ -1433,12 +1548,21 @@ jobs:
               "test_file": "test_glm4.7_30B_A3B_pd_mooncake.py"
             },
             {
+              "num_gpus": 2,
+              "test_file": "test_mooncake_memory_reregister.py"
+            },
+            {
               "num_gpus": 8,
               "test_file": "test_glm52_6layer_deterministic_e2e.py"
             },
             {
               "num_gpus": 8,
               "test_file": "test_glm52_layerwise_zero_e2e.py"
+            },
+            {
+              "num_gpus": 8,
+              "test_file": "test_nemotron35_super_vl_proxy_e2e.py",
+              "timeout_minutes": 45
             },
             {
               "enable_eval": "0",
@@ -1480,6 +1604,18 @@ jobs:
             {
               "num_gpus": 2,
               "test_file": "test_ppo_logprob_entropy_gpu.py"
+            },
+            {
+              "num_gpus": 1,
+              "test_file": "test_sglang_top_p_copy.py"
+            },
+            {
+              "num_gpus": 1,
+              "test_file": "test_glm5_next_gpu.py"
+            },
+            {
+              "num_gpus": 4,
+              "test_file": "test_glm5_next_cp.py"
             },
             {
               "enable_eval": "0",
@@ -1594,7 +1730,7 @@ jobs:
             {
               "num_gpus": 4,
               "straw": true,
-              "test_file": "test_straw_checkpoint_fork.py"
+              "test_file": "test_straw_checkpoint_rewind.py"
             },
             {
               "num_gpus": 4,
@@ -1666,13 +1802,15 @@ jobs:
         shell: bash
         run: |
 
-          SLIME_CI_CONTAINER_DIR=$(mktemp -d)
+          # Checkpoints and Ray spill files can exceed the runner's root disk.
+          mkdir -p /mnt/nvme0n1/slime_ci
+          SLIME_CI_CONTAINER_DIR=$(mktemp -d /mnt/nvme0n1/slime_ci/run.XXXXXX)
+          mkdir -m 1777 "$SLIME_CI_CONTAINER_DIR/tmp"
           cleanup_ci_container() {
             if [ -s "$SLIME_CI_CONTAINER_DIR/container.cid" ]; then
               docker rm -f "$(cat "$SLIME_CI_CONTAINER_DIR/container.cid")" >/dev/null 2>&1 || true
             fi
-            rm -f "$SLIME_CI_CONTAINER_DIR/container.cid"
-            rmdir "$SLIME_CI_CONTAINER_DIR"
+            rm -rf -- "$SLIME_CI_CONTAINER_DIR"
           }
           trap cleanup_ci_container EXIT
           trap 'exit 130' INT
@@ -1709,6 +1847,7 @@ jobs:
             -e SLIME_AGENT_TEST_RUN_DIR=/workspace/.agent-e2e/run \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
             -v "$GITHUB_WORKSPACE:/workspace" \
+            -v "$SLIME_CI_CONTAINER_DIR/tmp:/tmp" \
             -v /mnt/nvme0n1/slime_ci:/data/slime_ci \
             -v /mnt/nvme0n1/slime_ci/models:/root/models \
             -v /mnt/nvme0n1/slime_ci/datasets:/root/datasets \
@@ -1716,7 +1855,7 @@ jobs:
             slimerl/slime-test:latest \
             bash -lc '
               set -euo pipefail
-              python -m pip install --upgrade --no-deps --only-binary=straw-queue --break-system-packages straw-queue
+              python -m pip install --upgrade --no-deps --only-binary=straw-queue --break-system-packages "straw-queue>=0.1.3"
               pip install -e . --no-deps --break-system-packages
               if [[ "${TEST_FILE##*/}" == "test_agent_sunabako_codex_e2e.py" ]]; then
                 source tests/ci/setup_agent_e2e.sh
@@ -1737,12 +1876,19 @@ jobs:
               fi
             '
 
+      - name: Package agent E2E evidence
+        if: always() && matrix.info.test_file == 'test_agent_sunabako_codex_e2e.py'
+        run: |
+          if [ -d .agent-e2e/run ]; then
+            # Node state contains sandbox rootfs trees and host mount symlinks.
+            tar -czf .agent-e2e/evidence.tar.gz --exclude='./node' -C .agent-e2e/run .
+          fi
       - name: Upload agent E2E evidence
         if: always() && matrix.info.test_file == 'test_agent_sunabako_codex_e2e.py'
         uses: actions/upload-artifact@v4
         with:
           name: agent-e2e-e2e-test-image
-          path: ${{ github.workspace }}/.agent-e2e/
+          path: ${{ github.workspace }}/.agent-e2e/evidence.tar.gz
           include-hidden-files: true
           if-no-files-found: ignore
 
@@ -1811,13 +1957,15 @@ jobs:
       - name: Execute
         shell: bash
         run: |
-          SLIME_CI_CONTAINER_DIR=$(mktemp -d)
+          # Checkpoints and Ray spill files can exceed the runner's root disk.
+          mkdir -p /mnt/nvme0n1/slime_ci
+          SLIME_CI_CONTAINER_DIR=$(mktemp -d /mnt/nvme0n1/slime_ci/run.XXXXXX)
+          mkdir -m 1777 "$SLIME_CI_CONTAINER_DIR/tmp"
           cleanup_ci_container() {
             if [ -s "$SLIME_CI_CONTAINER_DIR/container.cid" ]; then
               docker rm -f "$(cat "$SLIME_CI_CONTAINER_DIR/container.cid")" >/dev/null 2>&1 || true
             fi
-            rm -f "$SLIME_CI_CONTAINER_DIR/container.cid"
-            rmdir "$SLIME_CI_CONTAINER_DIR"
+            rm -rf -- "$SLIME_CI_CONTAINER_DIR"
           }
           trap cleanup_ci_container EXIT
           trap 'exit 130' INT
@@ -1854,6 +2002,7 @@ jobs:
             -e SLIME_AGENT_TEST_RUN_DIR=/workspace/.agent-e2e/run \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
             -v "$GITHUB_WORKSPACE:/workspace" \
+            -v "$SLIME_CI_CONTAINER_DIR/tmp:/tmp" \
             -v /mnt/nvme0n1/slime_ci:/data/slime_ci \
             -v /mnt/nvme0n1/slime_ci/models:/root/models \
             -v /mnt/nvme0n1/slime_ci/datasets:/root/datasets \
@@ -1861,7 +2010,7 @@ jobs:
             slimerl/slime:latest \
             bash -lc '
               set -euo pipefail
-              python -m pip install --upgrade --no-deps --only-binary=straw-queue --break-system-packages straw-queue
+              python -m pip install --upgrade --no-deps --only-binary=straw-queue --break-system-packages "straw-queue>=0.1.3"
               pip install -e . --no-deps --break-system-packages
               if [[ "${TEST_FILE##*/}" == "test_agent_sunabako_codex_e2e.py" ]]; then
                 source tests/ci/setup_agent_e2e.sh
@@ -1881,11 +2030,18 @@ jobs:
                 python tests/ci/gpu_lock_exec.py --count "$NUM_GPUS" -- python "$TEST_PATH" "${TEST_ARGS_ARRAY[@]}"
               fi
             '
+      - name: Package agent E2E evidence
+        if: always() && endsWith(matrix.info.test_file, 'test_agent_sunabako_codex_e2e.py')
+        run: |
+          if [ -d .agent-e2e/run ]; then
+            # Node state contains sandbox rootfs trees and host mount symlinks.
+            tar -czf .agent-e2e/evidence.tar.gz --exclude='./node' -C .agent-e2e/run .
+          fi
       - name: Upload agent E2E evidence
         if: always() && endsWith(matrix.info.test_file, 'test_agent_sunabako_codex_e2e.py')
         uses: actions/upload-artifact@v4
         with:
           name: agent-e2e-changed
-          path: ${{ github.workspace }}/.agent-e2e/
+          path: ${{ github.workspace }}/.agent-e2e/evidence.tar.gz
           include-hidden-files: true
           if-no-files-found: ignore

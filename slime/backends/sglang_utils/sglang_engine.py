@@ -3,18 +3,24 @@ import ipaddress
 import logging
 import multiprocessing
 import os
+import sys
 import time
 
 import requests
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import kill_process_tree
 from urllib3.exceptions import NewConnectionError
 
 from slime.backends.sglang_utils.external import get_server_info
-from slime.backends.sglang_utils.server_control import unregister_worker
+from slime.backends.sglang_utils.runtime import (
+    launch_server_subprocess,
+    prepare_server_environment,
+    terminate_server_process,
+)
+from slime.backends.sglang_utils.server_control import register_worker, unregister_worker
 from slime.ray.ray_actor import RayActor
 from slime.utils import accelerator
 from slime.utils.http_utils import get_host_info
+from slime.utils.model_config import sglang_model_config_overrides
 
 logger = logging.getLogger(__name__)
 
@@ -33,18 +39,22 @@ def launch_server_process(server_args: ServerArgs) -> multiprocessing.Process:
     # Expandable segments help the colocated training actor tolerate repeated
     # cache releases, but SGLang's allocator/sleep path does not support them.
     # The rollout Ray actor inherits the job environment, so remove the option
-    # before spawning every SGLang server and its children.
-    os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
-    os.environ.pop("PYTORCH_ALLOC_CONF", None)
+    # before spawning every SGLang server and its children. Preserve pinned-host
+    # allocation settings and the existing Mooncake port-range defaults.
+    prepare_server_environment(os.environ)
 
     if getattr(server_args, "encoder_only", False):
-        from sglang.srt.disaggregation.encode_server import launch_server_process as sglang_launch_server_process
-
-        return sglang_launch_server_process(
-            server_args,
-            start_method="spawn",
-            wait_for_server=True,
-        )
+        try:
+            from sglang.srt.disaggregation.encode_server import launch_server_process as sglang_launch_server_process
+        except ModuleNotFoundError as exc:
+            if exc.name != "sglang.srt.disaggregation.encode_server":
+                raise
+        else:
+            return sglang_launch_server_process(
+                server_args,
+                start_method="spawn",
+                wait_for_server=True,
+            )
 
     multiprocessing.set_start_method("spawn", force=True)
     server_args.host = server_args.host.strip("[]")
@@ -64,7 +74,11 @@ def launch_server_process(server_args: ServerArgs) -> multiprocessing.Process:
 
 
 def _launch_server(server_args, parent_pid):
-    from sglang.srt.entrypoints.http_server import launch_server
+    _prepare_server_stdin()
+    if getattr(server_args, "encoder_only", False):
+        from sglang.srt.disaggregation.encoder.http_server import launch_server
+    else:
+        from sglang.srt.entrypoints.http_server import launch_server
     from sglang.srt.utils import kill_itself_when_parent_died
 
     # A wedged actor cannot run shutdown(). Its server must still release GPUs
@@ -72,6 +86,26 @@ def _launch_server(server_args, parent_pid):
     kill_itself_when_parent_died()
     if os.getppid() == parent_pid:
         launch_server(server_args)
+
+
+def _prepare_server_stdin():
+    # Uvicorn passes stdin's fd to spawn workers. Ray's nested spawn can leave
+    # sys.stdin on a nonstandard fd that is absent in those workers.
+    try:
+        if sys.stdin.fileno() == 0:
+            os.fstat(0)
+            return
+    except (AttributeError, OSError, ValueError):
+        pass
+    try:
+        sys.stdin.close()
+    except (AttributeError, OSError):
+        pass
+    descriptor = os.open(os.devnull, os.O_RDONLY)
+    if descriptor != 0:
+        os.dup2(descriptor, 0)
+        os.close(descriptor)
+    sys.stdin = os.fdopen(0, "r", closefd=False)
 
 
 def _wait_server_healthy(base_url, api_key, is_process_alive):
@@ -181,8 +215,21 @@ class SGLangEngine(RayActor):
         self._register_to_router(expect_server_args)
 
     def _init_normal(self, server_args_dict):
+        server_args_dict["json_model_override_args"] = sglang_model_config_overrides(
+            server_args_dict["model_path"], server_args_dict.get("json_model_override_args", "{}")
+        )
         logger.info(f"Launch HttpServerEngineAdapter at: {self.server_host}:{self.server_port}")
-        self.process = launch_server_process(ServerArgs(**server_args_dict))
+        executable = getattr(self.args, "sglang_python_executable", None)
+        if executable:
+            self.process = launch_server_subprocess(executable, server_args_dict)
+            if self.node_rank == 0:
+                _wait_server_healthy(
+                    base_url=f"http://{self.server_host}:{self.server_port}",
+                    api_key=server_args_dict.get("api_key"),
+                    is_process_alive=lambda: self.process.poll() is None,
+                )
+        else:
+            self.process = launch_server_process(ServerArgs(**server_args_dict))
         self._register_to_router(server_args_dict)
 
     def _register_to_router(self, server_args_dict):
@@ -203,11 +250,7 @@ class SGLangEngine(RayActor):
                         "cannot register it to the PD router."
                     )
                 payload["bootstrap_port"] = bootstrap_port
-            response = requests.post(
-                f"http://{self.router_ip}:{self.router_port}/workers",
-                json=payload,
-            )
-            response.raise_for_status()
+            register_worker(f"http://{self.router_ip}:{self.router_port}", payload)
 
     def _make_request(self, endpoint: str, payload: dict | None = None, *, timeout=None):
         """Make a POST request to the specified endpoint with the given payload.
@@ -322,7 +365,7 @@ class SGLangEngine(RayActor):
                 # Even if router cleanup fails, terminate the local process.
                 # Owner-side cleanup keeps the URL outside this actor for retry.
                 logger.warning(f"Failed to fetch workers list or remove worker: {e}")
-        kill_process_tree(self.process.pid)
+        terminate_server_process(self.process)
 
     def get_weight_version(self):
         if self.node_rank != 0:
@@ -398,7 +441,10 @@ class SGLangEngine(RayActor):
         """Remove dead trainer peers while retaining the serving process."""
         # Old NCCL groups refer to the previous trainer's ranks and cannot be
         # reused, even when the new trainer has the same parallel layout.
-        for group_name in list(self._weight_update_groups):
+        # Process-group shutdown can synchronize peers. A set's iteration order
+        # differs across workers, so every engine must destroy groups in the
+        # same order or wait forever for a peer destroying another group.
+        for group_name in sorted(self._weight_update_groups):
             self._make_request(
                 "destroy_weights_update_group",
                 {"group_name": group_name},
@@ -598,19 +644,37 @@ def _compute_server_args(
         kwargs["dtype"] = "float16"
     external_engine_need_check_fields = [k for k in kwargs.keys() if k not in _EXTERNAL_ENGINE_SKIP_CHECK_FIELDS]
 
-    server_arg_fields = dataclasses.fields(ServerArgs)
-    server_arg_field_names = {attr.name for attr in server_arg_fields}
+    if dataclasses.is_dataclass(ServerArgs):
+        server_arg_field_names = {field.name for field in dataclasses.fields(ServerArgs)}
+    else:
+        # SGLang 0.5.21 represents ServerArgs as a msgspec Struct.
+        server_arg_field_names = set(ServerArgs.__struct_fields__)
     unused_keys = set(kwargs.keys())
-    for attr in server_arg_fields:
-        if worker_type == "decode" and attr.name == "enable_hierarchical_cache":
+    for name in server_arg_field_names:
+        if worker_type == "decode" and name == "enable_hierarchical_cache":
             continue
-        if hasattr(args, f"sglang_{attr.name}") and attr.name not in kwargs:
-            kwargs[attr.name] = getattr(args, f"sglang_{attr.name}")
-        unused_keys.discard(attr.name)
+        if hasattr(args, f"sglang_{name}") and name not in kwargs:
+            kwargs[name] = getattr(args, f"sglang_{name}")
+        unused_keys.discard(name)
 
     # Per-server-group overrides from --sglang-config YAML.
     # Applied after base args so they take highest priority.
     if sglang_overrides:
+        renamed_fields = {
+            "cuda_graph_max_bs": "cuda_graph_max_bs_decode",
+            "cuda_graph_bs": "cuda_graph_bs_decode",
+            "piecewise_cuda_graph_tokens": "cuda_graph_bs_prefill",
+            "piecewise_cuda_graph_max_tokens": "cuda_graph_max_bs_prefill",
+            "piecewise_cuda_graph_compiler": "cuda_graph_tc_compiler",
+            "nsa_prefill_backend": "dsa_prefill_backend",
+            "nsa_decode_backend": "dsa_decode_backend",
+            "mamba_scheduler_strategy": "mamba_radix_cache_strategy",
+        }
+        prefill_backend_flags = {
+            "enable_breakable_cuda_graph": "breakable",
+            "disable_piecewise_cuda_graph": "disabled",
+            "enforce_piecewise_cuda_graph": "tc_piecewise",
+        }
         for key, value in sglang_overrides.items():
             normalized_key = key.replace("-", "_")
             if normalized_key != key:
@@ -618,6 +682,17 @@ def _compute_server_args(
                     f"sglang_overrides key '{key}' normalized to '{normalized_key}' (rank={rank}). "
                     "Please use underscore style in YAML overrides."
                 )
+            if normalized_key not in server_arg_field_names:
+                renamed_key = renamed_fields.get(normalized_key)
+                if renamed_key in server_arg_field_names:
+                    normalized_key = renamed_key
+                elif (
+                    normalized_key in prefill_backend_flags and "cuda_graph_backend_prefill" in server_arg_field_names
+                ):
+                    if not value:
+                        continue
+                    value = prefill_backend_flags[normalized_key]
+                    normalized_key = "cuda_graph_backend_prefill"
             if normalized_key in kwargs:
                 logger.info(
                     f"sglang_overrides: overriding {normalized_key}={kwargs[normalized_key]} -> {value} (rank={rank})"
