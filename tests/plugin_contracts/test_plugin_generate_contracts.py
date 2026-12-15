@@ -112,6 +112,31 @@ def patch_generate_state(monkeypatch):
     return sglang_rollout
 
 
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_generate_and_rm_group_isolates_sampling_params(patch_generate_state, monkeypatch, deterministic):
+    async def add_stops(args, sample, sampling_params):
+        sampling_params["stop"].append(f"stop-{sample.index}")
+        sampling_params["stop_token_ids"].append(10 + sample.index)
+        sampling_params["custom_params"]["index"] = sample.index
+        sample.metadata["params"] = sampling_params
+        return await custom_generate(args, sample, sampling_params)
+
+    monkeypatch.setattr(patch_generate_state, "load_function", lambda path: add_stops)
+    args = make_args(custom_generate_function_path="add_stops", sglang_enable_deterministic_inference=deterministic)
+    group = [Sample(index=i, prompt="prompt") for i in range(args.n_samples_per_prompt)]
+    params = {"stop": ["end"], "stop_token_ids": [1], "custom_params": {"return_top_p_token_ids": True}}
+
+    results = asyncio.run(patch_generate_state.generate_and_rm_group(args, group, params))
+
+    assert params == {"stop": ["end"], "stop_token_ids": [1], "custom_params": {"return_top_p_token_ids": True}}
+    for i, sample in enumerate(results):
+        actual = sample.metadata["params"]
+        assert actual["stop"] == ["end", f"stop-{i}"]
+        assert actual["stop_token_ids"] == [1, 10 + i]
+        assert actual["custom_params"] == {"return_top_p_token_ids": True, "index": i}
+        assert actual.get("sampling_seed") == (args.rollout_seed + i if deterministic else None)
+
+
 def test_generate_and_rm_default_generate_branch_is_stable(patch_generate_state, monkeypatch):
     sglang_rollout = patch_generate_state
 

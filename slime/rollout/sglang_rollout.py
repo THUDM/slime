@@ -418,7 +418,8 @@ async def generate_and_rm_group(
     for idx, sample in enumerate(group):
         if isinstance(sample, list):
             continue
-        current_sampling_params = sampling_params.copy()
+        # Custom generators may append per-trajectory stops or edit nested custom_params in place.
+        current_sampling_params = copy.deepcopy(sampling_params)
         if getattr(args, "sglang_enable_deterministic_inference", False):
             seed = state.group_sampling_seeds[idx]
             current_sampling_params["sampling_seed"] = seed
