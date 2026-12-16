@@ -239,7 +239,9 @@ class BatchBuilder:
                     # Preserve the positional convention for older flat generators.
                     group = position // self.args.n_samples_per_prompt if legacy_complete_batch else 0
                 groups.setdefault(group, []).append(position)
-            rewards = torch.tensor([value[1] for value in rollouts.values()], dtype=torch.float)
+            # Match the dynamic sampling filter: rounding before centering can
+            # erase a small reward gap or move the mean onto one of the rewards.
+            rewards = torch.tensor([value[1] for value in rollouts.values()], dtype=torch.float64)
             for positions in groups.values():
                 centered = rewards[positions] - rewards[positions].mean()
                 if (
@@ -249,7 +251,7 @@ class BatchBuilder:
                 ):
                     centered = centered / (centered.std() + 1e-6)
                 rewards[positions] = centered
-            return raw_rewards, rewards[sample_rollouts].tolist()
+            return raw_rewards, rewards[sample_rollouts].float().tolist()
 
         return raw_rewards, raw_rewards
 
