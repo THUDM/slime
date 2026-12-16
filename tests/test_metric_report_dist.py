@@ -293,6 +293,62 @@ def test_rollout_log_real_distributed_multi_key(dp_size, cp_size, tmp_path):
     assert reduced["rank_local_mean"] == pytest.approx(12.0)
 
 
+def _masked_rollout_log_worker(rank, port):
+    from argparse import Namespace
+    from unittest.mock import patch
+
+    from megatron.core import mpu
+
+    from slime.observability import train_metric_utils
+
+    group = init_worker_process_group(rank, 2, port)
+    try:
+        mpu.get_tensor_model_parallel_rank = lambda: 0
+        mpu.is_pipeline_last_stage = lambda: True
+        mpu.get_data_parallel_world_size = lambda **kwargs: 2
+        mpu.get_data_parallel_src_rank = lambda **kwargs: 0
+        mpu.get_data_parallel_group_gloo = lambda **kwargs: group
+        args = Namespace(
+            ci_test=False,
+            log_multi_turn=False,
+            log_passrate=False,
+            log_correct_samples=False,
+            wandb_always_use_train_step=False,
+        )
+        # Rollout A spans both ranks (one token of value 2, two of value 5).
+        # B lives on rank 0 and C on rank 1.
+        segment_masks = [[1, 0], [1, 1]] if rank == 0 else [[1, 1], [1, 1]]
+        values = [2.0, 8.0] if rank == 0 else [5.0, 12.0]
+        for keep_c, all_masked, expected in [(True, False, 8.0), (False, False, 6.0), (False, True, 0.0)]:
+            masks = [torch.tensor(mask) for mask in segment_masks]
+            if rank == 1 and not keep_c:
+                masks[1].zero_()
+            if all_masked:
+                for mask in masks:
+                    mask.zero_()
+            data = {
+                "response_lengths": [2, 2],
+                "total_lengths": [3, 3],
+                "global_batch_sizes": [3],
+                "loss_masks": masks,
+                "rollout_mask_sums": torch.tensor([0 if all_masked else 3, masks[1].sum()]),
+                "returns": [torch.full((2,), v) for v in values],
+            }
+            with patch.object(train_metric_utils.logging_utils, "log") as tracker:
+                train_metric_utils.log_rollout_data(0, args, data)
+                if rank == 0:
+                    metrics = tracker.call_args.args[1]
+                    assert metrics["rollout/returns"] == pytest.approx(expected), metrics
+                    assert metrics["rollout/response_lengths"] == 2
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.unit
+def test_log_rollout_data_excludes_fully_masked_rollouts():
+    torch.multiprocessing.spawn(_masked_rollout_log_worker, args=(free_port(),), nprocs=2)
+
+
 # Keep an explicit reference to silence "unused import" complaints while
 # documenting that importing the helpers module is load-bearing (it
 # installs the megatron stub before slime is touched).
