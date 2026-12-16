@@ -12,7 +12,7 @@ Mapping to the production train_one_step / log_rollout_data flows:
         (which calls ``dist.all_reduce`` over the dp-with-cp group and
         applies the cp_size cancellation for the per-token-loss path).
   - ``_rollout_log_distributed_worker`` mirrors ``log_rollout_data``:
-        per-rank reducer → ``rollout_log_metric_contribution`` →
+        ``get_rollout_log_metric_reducer`` →
         ``gather_and_reduce_log_dict`` (which calls ``dist.gather_object``
         and applies per-key reductions).
 
@@ -197,14 +197,12 @@ def _rollout_log_distributed_worker(
 
     dp_group = init_worker_process_group(rank, world_size, master_port)
     try:
-        from slime.backends.megatron_utils.cp_utils import get_sum_of_sample_mean
-        from slime.observability.train_metric_utils import gather_and_reduce_log_dict, rollout_log_metric_contribution
+        from slime.observability.train_metric_utils import gather_and_reduce_log_dict, get_rollout_log_metric_reducer
 
         all_total_lengths = FOUR_ROLLOUT_TOTAL_LENGTHS
         all_response_lengths = FOUR_ROLLOUT_RESPONSE_LENGTHS
         all_loss_masks = [torch.ones(r, dtype=torch.float32) for r in all_response_lengths]
         all_x = [torch.tensor(v) for v in FOUR_ROLLOUT_X_VALUES]
-        num_rollouts_in_rollout = 4
 
         my_indices = [i for i in range(4) if i % dp_size == dp_rank]
         my_tl = [all_total_lengths[i] for i in my_indices]
@@ -220,19 +218,13 @@ def _rollout_log_distributed_worker(
                 [cp_chunk_response_tensor(x, tl, rl) for tl, rl, x in zip(my_tl, my_rl, my_x, strict=True)]
             )
 
-        reducer = get_sum_of_sample_mean(my_tl, my_rl, my_masks, my_denoms)
-        per_rank_reducer_sum = reducer(x_for_rank).item()
+        reducer = get_rollout_log_metric_reducer(my_tl, my_rl, my_masks, my_denoms, cp_size=cp_size)
 
         # Exercise every reduction mode the production log_rollout_data emits.
         log_dict = {
-            # per-rollout-mean: (sum, count) via rollout_log_metric_contribution.
+            # per-rollout-mean: (sum, count) from the masked reducer.
             # gather: Σsum / Σcount = sum_DP_full / num_rollouts.
-            "logp_per_rollout": rollout_log_metric_contribution(
-                per_rank_reducer_sum,
-                cp_size=cp_size,
-                num_rollouts_in_rollout=num_rollouts_in_rollout,
-                dp_size=dp_size,
-            ),
+            "logp_per_rollout": reducer(x_for_rank),
             # per-sample-mean: (Σval, num_samples) — matches the
             # ``total_lengths`` style in log_rollout_data. gather: Σsum/Σcount
             # = total / total_samples = per-sample mean of total_lengths.
@@ -260,7 +252,7 @@ def test_rollout_log_real_distributed_multi_key(dp_size, cp_size, tmp_path):
     """End-to-end multi-process for ``gather_and_reduce_log_dict``.
 
     Covers the three key shapes ``log_rollout_data`` produces:
-      - per-rollout-mean ((sum, count) via ``rollout_log_metric_contribution``)
+      - per-rollout-mean ((sum, count) via ``get_rollout_log_metric_reducer``)
       - per-sample-mean ((Σval, num_samples) tuple — e.g. ``total_lengths``)
       - mean-across-ranks (plain float — e.g. multi_turn stats)
 

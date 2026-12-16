@@ -10,7 +10,7 @@ The CP / metric-report / backward-grad-norm tests all want to:
 2. Spawn ``dp_size * cp_size`` workers with real ``torch.distributed`` and
    exercise the actual production helpers (``get_sum_of_sample_mean``,
    ``reduce_train_step_metrics``, ``gather_and_reduce_log_dict``,
-   ``rollout_log_metric_contribution``).
+   ``get_rollout_log_metric_reducer``).
 3. Chunk each sample's response tensor across CP ranks the same way the
    real forward pass does — using
    ``get_logits_and_tokens_offset_with_cp`` so the slicing stays in lock-
