@@ -35,7 +35,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     separate in_proj_qkv (for Q,K,V) and in_proj_z (for Z).
     """
 
-    def __init__(self, config, layer_idx: int, args=None):
+    def __init__(self, config, layer_idx: int, args=None, out_gate_activation: str | None = None):
         super().__init__()
         self.gdn_backend = getattr(args, "qwen_gdn_backend", "fla")
         self.chunk_gated_delta_rule = get_chunk_gated_delta_rule(self.gdn_backend)
@@ -78,7 +78,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.norm = FusedRMSNormGated(
             self.head_v_dim,
             eps=self.layer_norm_epsilon,
-            activation=self.activation,
+            activation=out_gate_activation or self.activation,
             device=accelerator.current_device(),
             dtype=config.dtype if config.dtype is not None else torch.get_default_dtype(),
         )
@@ -164,6 +164,8 @@ class Attention(HuggingfaceAttention):
         pp_layer_offset: int | None = None,
         is_mtp_layer: bool = False,
         name: str | None = None,
+        use_input_layernorm: bool = True,
+        out_gate_activation: str | None = None,
     ):
         super().__init__(
             args,
@@ -176,17 +178,26 @@ class Attention(HuggingfaceAttention):
         self.hf_config = _get_text_config(self.hf_config)
         self.hf_config._attn_implementation = "flash_attention_2"
 
-        self.linear_attn = Qwen3_5GatedDeltaNet(self.hf_config, self.hf_layer_idx, args=args)
+        self.linear_attn = Qwen3_5GatedDeltaNet(
+            self.hf_config,
+            self.hf_layer_idx,
+            args=args,
+            out_gate_activation=out_gate_activation,
+        )
 
         # Use a simple RMSNorm
-        try:
-            from transformers.models.qwen3_next.modeling_qwen3_next import Qwen3NextRMSNorm
+        if use_input_layernorm:
+            try:
+                from transformers.models.qwen3_next.modeling_qwen3_next import Qwen3NextRMSNorm
 
-            self.input_layernorm = Qwen3NextRMSNorm(self.hf_config.hidden_size, eps=self.hf_config.rms_norm_eps)
-        except ImportError:
-            from torch.nn import RMSNorm
+                self.input_layernorm = Qwen3NextRMSNorm(self.hf_config.hidden_size, eps=self.hf_config.rms_norm_eps)
+            except ImportError:
+                from torch.nn import RMSNorm
 
-            self.input_layernorm = RMSNorm(self.hf_config.hidden_size, eps=self.hf_config.rms_norm_eps)
+                self.input_layernorm = RMSNorm(self.hf_config.hidden_size, eps=self.hf_config.rms_norm_eps)
+        else:
+            # Qwen4 normalizes the layer input in its hyper-connection module.
+            self.input_layernorm = nn.Identity()
 
     def hf_forward(self, hidden_states, packed_seq_params):
         hidden_states = self.input_layernorm(hidden_states)

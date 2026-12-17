@@ -108,6 +108,18 @@ def _prepare_server_stdin():
     sys.stdin = os.fdopen(0, "r", closefd=False)
 
 
+def _admin_headers():
+    key = os.environ.get("SGLANG_ADMIN_API_KEY")
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
+def _with_admin_headers(kwargs):
+    headers = _admin_headers()
+    if headers:
+        kwargs["headers"] = headers
+    return kwargs
+
+
 def _wait_server_healthy(base_url, api_key, is_process_alive):
     headers = {
         "Content-Type": "application/json; charset=utf-8",
@@ -266,7 +278,7 @@ class SGLangEngine(RayActor):
             return
 
         url = f"http://{self.server_host}:{self.server_port}/{endpoint}"
-        response = requests.post(url, json=payload or {}, timeout=timeout)
+        response = requests.post(url, **_with_admin_headers({"json": payload or {}, "timeout": timeout}))
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:
@@ -295,6 +307,12 @@ class SGLangEngine(RayActor):
         )
         response.raise_for_status()
         return True
+
+    def begin_weight_update(self, selector: str = "all"):
+        return self._make_request("begin_weight_update", {"selector": selector})
+
+    def end_weight_update(self):
+        return self._make_request("end_weight_update", {})
 
     def update_weights_from_tensor(
         self,
@@ -328,7 +346,10 @@ class SGLangEngine(RayActor):
         # flush cache will not return status_code 200 when there are pending requests
         for _ in range(60):
             try:
-                response = requests.get(f"http://{self.server_host}:{self.server_port}/flush_cache")
+                response = requests.get(
+                    f"http://{self.server_host}:{self.server_port}/flush_cache",
+                    **_with_admin_headers({}),
+                )
                 if response.status_code == 200:
                     break
                 logger.info(f"Error flushing cache: HTTP {response.status_code} {response.text!r}")
@@ -370,8 +391,17 @@ class SGLangEngine(RayActor):
     def get_weight_version(self):
         if self.node_rank != 0:
             return
-        url = f"http://{self.server_host}:{self.server_port}/get_weight_version"
-        response = requests.get(url, timeout=self.args.rollout_health_check_timeout)
+        timeout = self.args.rollout_health_check_timeout
+        # Older SGLang builds expose weight_version through /model_info only.
+        response = requests.get(
+            f"http://{self.server_host}:{self.server_port}/get_weight_version",
+            timeout=timeout,
+        )
+        if response.status_code == 404:
+            response = requests.get(
+                f"http://{self.server_host}:{self.server_port}/model_info",
+                timeout=timeout,
+            )
         response.raise_for_status()
         return response.json()["weight_version"]
 
@@ -495,14 +525,20 @@ class SGLangEngine(RayActor):
     def pause_generation(self, mode: str = "abort"):
         if self.node_rank != 0:
             return
-        response = requests.post(f"http://{self.server_host}:{self.server_port}/pause_generation", json={"mode": mode})
+        response = requests.post(
+            f"http://{self.server_host}:{self.server_port}/pause_generation",
+            **_with_admin_headers({"json": {"mode": mode}}),
+        )
         response.raise_for_status()
         return response
 
     def continue_generation(self):
         if self.node_rank != 0:
             return
-        response = requests.post(f"http://{self.server_host}:{self.server_port}/continue_generation", json={})
+        response = requests.post(
+            f"http://{self.server_host}:{self.server_port}/continue_generation",
+            **_with_admin_headers({"json": {}}),
+        )
         response.raise_for_status()
         return response
 
@@ -543,15 +579,19 @@ class SGLangEngine(RayActor):
             return
         response = requests.post(
             f"http://{self.server_host}:{self.server_port}/start_profile",
-            json={
-                "output_dir": output_dir,
-                "start_step": start_step,
-                "num_steps": num_steps,
-                "activities": activities,
-                "profile_by_stage": profile_by_stage,
-                "with_stack": with_stack,
-                "record_shapes": record_shapes,
-            },
+            **_with_admin_headers(
+                {
+                    "json": {
+                        "output_dir": output_dir,
+                        "start_step": start_step,
+                        "num_steps": num_steps,
+                        "activities": activities,
+                        "profile_by_stage": profile_by_stage,
+                        "with_stack": with_stack,
+                        "record_shapes": record_shapes,
+                    }
+                }
+            ),
         )
         response.raise_for_status()
         return response
@@ -559,7 +599,10 @@ class SGLangEngine(RayActor):
     def stop_profile(self):
         if self.node_rank != 0:
             return
-        response = requests.post(f"http://{self.server_host}:{self.server_port}/stop_profile", json={})
+        response = requests.post(
+            f"http://{self.server_host}:{self.server_port}/stop_profile",
+            **_with_admin_headers({"json": {}}),
+        )
         response.raise_for_status()
         return response
 

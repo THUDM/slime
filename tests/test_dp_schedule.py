@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from slime.utils.dp_schedule import build_dp_schedule
+from slime.utils.dp_schedule import build_dp_schedule, compute_padding_plan
 
 
 NUM_GPUS = 0
@@ -320,6 +320,50 @@ def test_rejects_when_fewer_rollouts_than_gbs():
     tp = make_tp(dp_size=1)
     with pytest.raises(AssertionError, match="num_rollouts"):
         build_dp_schedule(args, tp, [3] * 6, global_batch_size=4, rollout_indices=[0, 0, 1, 1, 2, 2])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("dynamic", [True, False])
+def test_fanout_dp_alignment_pads_zero_loss_samples(dynamic):
+    """Fan-out segments can make sample count impossible to split to a DP multiple.
+
+    14 singleton-binned samples with dp_size=4 cannot grow to 16 mbs by splitting.
+    The planner must request padding samples that each occupy their own mb.
+    """
+    total_lengths = [20] * 14
+    rollout_indices = [0] * 5 + [1] * 3 + list(range(2, 8))
+    if dynamic:
+        args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=12)
+    else:
+        args = make_args(micro_batch_size=1, use_dynamic_batch_size=False)
+    tp = make_tp(dp_size=4)
+    specs = compute_padding_plan(args, tp, total_lengths, global_batch_size=8, rollout_indices=rollout_indices)
+    assert len(specs) == 1
+    step_i, pad, attach_rid = specs[0]
+    assert (step_i, pad, attach_rid) == (0, 2, 7)
+
+    padded_lengths = total_lengths + [2] * pad
+    padded_rollouts = rollout_indices + [attach_rid] * pad
+    padding_positions = set(range(len(total_lengths), len(padded_lengths)))
+    partitions, mbi, nmb, _ = build_dp_schedule(
+        args,
+        tp,
+        padded_lengths,
+        global_batch_size=8,
+        rollout_indices=padded_rollouts,
+        padding_sample_positions=padding_positions,
+    )
+    # 16 aligned mbs across 4 ranks -> 4 mbs per rank, all ranks equal.
+    assert nmb == [4]
+    assert all(len(rank_mbi) == 4 for rank_mbi in mbi)
+    covered = set()
+    for r in range(4):
+        flat = [i for mbs in mbi[r] for i in mbs]
+        assert flat == list(range(len(partitions[r])))
+        covered.update(partitions[r])
+    assert covered == set(range(16))
+    # Padding samples are not packed with real samples.
+    assert sum(1 for p in partitions[0] + partitions[1] + partitions[2] + partitions[3] if p in padding_positions) == 2
 
 
 if __name__ == "__main__":
