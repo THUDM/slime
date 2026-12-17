@@ -20,6 +20,7 @@ import torch
 
 from .base import Accelerator
 from .cuda import CUDAAccelerator
+from .gcu import GCUAccelerator, bootstrap_torch_gcu, is_gcu_available
 from .musa import MUSAAccelerator
 from .musa import is_musa_available as _is_musa_available
 from .npu import NPUAccelerator
@@ -243,6 +244,11 @@ def _bootstrap_torch_supa_if_needed() -> bool:
     return _try_import_torch_supa()
 
 
+def _bootstrap_torch_gcu_if_needed() -> bool:
+    """Bootstrap the runtime for an already chosen GCU backend."""
+    return bootstrap_torch_gcu()
+
+
 def _cuda_available() -> bool:
     try:
         return bool(torch.cuda.is_available() and torch.cuda.device_count() > 0)
@@ -257,6 +263,8 @@ def _register_builtin_backends() -> None:
         register_accelerator(
             "musa", MUSAAccelerator, is_musa_available, priority=200, communication_backends=("mccl",)
         )
+    if "gcu" not in _REGISTRY:
+        register_accelerator("gcu", GCUAccelerator, is_gcu_available, priority=240, communication_backends=("eccl",))
     if "npu" not in _REGISTRY:
         register_accelerator("npu", NPUAccelerator, is_npu_available, priority=250, communication_backends=("hccl",))
     if "supa" not in _REGISTRY:
@@ -295,6 +303,10 @@ def _make_selected(name: str, explicit: bool) -> Accelerator:
         # torch_supa attaches torch.supa and registers the "supa" device type,
         # so bootstrap after SUPA has been chosen but before validating it.
         _bootstrap_torch_supa_if_needed()
+    if name == "gcu":
+        # torch_gcu attaches the GCU device backend to torch.cuda on import,
+        # so bootstrap after GCU has been chosen but before validating it.
+        _bootstrap_torch_gcu_if_needed()
     if explicit and not entry.is_available():
         if name == "musa":
             detail = "torch.musa is unavailable; install a MUSA-enabled PyTorch runtime and set MUSA_TITAN_PATH to the musa_titan checkout if required"
@@ -302,6 +314,8 @@ def _make_selected(name: str, explicit: bool) -> Accelerator:
             detail = "torch.npu is unavailable; install torch_npu and ensure an Ascend device is visible"
         elif name == "supa":
             detail = "torch.supa is unavailable; install a SUPA-enabled PyTorch runtime that provides torch_supa"
+        elif name == "gcu":
+            detail = "the GCU backend is unavailable; install torch_gcu and make sure GCU devices are visible"
         elif name == "cuda":
             detail = "torch.cuda.is_available() is false or no CUDA device is visible"
         else:

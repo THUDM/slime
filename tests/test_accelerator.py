@@ -207,6 +207,7 @@ def test_cpu_only_initialization_does_not_require_an_accelerator(monkeypatch):
     monkeypatch.setattr(accelerator, "is_musa_available", lambda: False)
     monkeypatch.setattr(accelerator, "is_npu_available", lambda: False)
     monkeypatch.setattr(accelerator, "is_supa_available", lambda: False)
+    monkeypatch.setattr(accelerator, "is_gcu_available", lambda: False)
     monkeypatch.setattr(accelerator, "_cuda_available", lambda: False)
 
     assert accelerator.initialize_accelerator() is None
@@ -413,3 +414,71 @@ def test_supa_availability_handles_missing_torch_namespace(monkeypatch):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+@pytest.mark.unit
+def test_gcu_backend_maps_devices_and_process_groups(monkeypatch):
+    from slime.utils.accelerator import gcu as gcu_backend
+
+    monkeypatch.setattr(gcu_backend, "is_gcu_available", lambda: True)
+    accelerator.set_accelerator(accelerator.GCUAccelerator())
+
+    assert accelerator.device_type() == "cuda"
+    assert accelerator.process_group_backend() == "eccl"
+    assert accelerator.weight_update_backend() == "eccl"
+    assert accelerator.process_group_backend("gloo") == "gloo"
+    assert accelerator.weight_update_backend("gloo") == "gloo"
+
+
+@pytest.mark.unit
+def test_gcu_backend_capabilities_skip_cuda_only_kernels():
+    backend = accelerator.GCUAccelerator()
+
+    assert backend.supports("nvml_affinity") is False
+    assert backend.supports("requires_cpu_initialization") is False
+    for capability in ("triton_kernels", "sglang_fp8_utils", "cuda_int4_extension", "strict_fp32_logits"):
+        assert backend.supports(capability) is False
+
+
+@pytest.mark.unit
+def test_gcu_backend_is_selected_when_available(monkeypatch):
+    from slime.utils.accelerator import gcu as gcu_backend
+
+    monkeypatch.setenv("SLIME_ACCELERATOR", "gcu")
+    monkeypatch.setattr(accelerator, "is_gcu_available", lambda: True)
+    monkeypatch.setattr(gcu_backend, "is_gcu_available", lambda: True)
+    monkeypatch.setattr(accelerator, "_cuda_available", lambda: False)
+
+    assert accelerator.get_accelerator().name == "gcu"
+
+
+@pytest.mark.unit
+def test_gcu_availability_handles_missing_runtime(monkeypatch):
+    from slime.utils.accelerator import gcu as gcu_backend
+
+    monkeypatch.setenv("SLIME_ACCELERATOR", "gcu")
+    monkeypatch.setattr(gcu_backend, "_RUNTIME_IMPORTED", False)
+    monkeypatch.setattr(gcu_backend, "_RUNTIME_CHECKED", False)
+    monkeypatch.setattr(gcu_backend, "_import_torch_gcu", lambda: False)
+
+    assert gcu_backend.is_gcu_available() is False
+
+
+@pytest.mark.unit
+def test_gcu_bootstrap_imports_runtime_once(monkeypatch):
+    from slime.utils.accelerator import gcu as gcu_backend
+
+    imports = []
+    monkeypatch.setattr(gcu_backend, "_RUNTIME_IMPORTED", False)
+    monkeypatch.setattr(gcu_backend, "_RUNTIME_CHECKED", False)
+
+    def fake_import():
+        imports.append("torch_gcu")
+        gcu_backend._RUNTIME_IMPORTED = True
+        return True
+
+    monkeypatch.setattr(gcu_backend, "_import_torch_gcu", fake_import)
+
+    assert gcu_backend.bootstrap_torch_gcu() is True
+    assert gcu_backend.bootstrap_torch_gcu() is True
+    assert imports == ["torch_gcu"]

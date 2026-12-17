@@ -19,6 +19,8 @@ GPU CI 主要覆盖 H100/H200。使用其他平台时，请先核对具体训练
 
 不方便使用 Docker 时，可使用{ref}`下方的 conda 方案 <conda>`。AMD 支持见 [AMD 使用教程](../platform_support/amd_tutorial.md)。
 
+燧原 GCU 支持见 [GCU 使用教程](../platform_support/gcu_tutorial.md)。
+
 ### 拉取并启动 Docker 容器
 
 在 Linux x86_64 GPU 主机上准备 Git、Docker、兼容的 NVIDIA 驱动，并配置好 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)。在**宿主机上**执行以下命令，拉取镜像、克隆 slime 并启动容器：
