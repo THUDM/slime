@@ -1,3 +1,4 @@
+import copy
 import logging
 from typing import Any
 
@@ -243,12 +244,17 @@ def log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any] 
         if custom_log_func(rollout_id, args, data, extra_metrics):
             return
 
+    # Match eval_rollout_single_dataset without changing the training reward key.
+    eval_args = copy.copy(args)
+    if getattr(args, "eval_reward_key", None):
+        eval_args.reward_key = args.eval_reward_key
+
     log_dict = extra_metrics or {}
     for key in data.keys():
         rewards = data[key]["rewards"]
         log_dict[f"eval/{key}"] = sum(rewards) / len(rewards)
         if (samples := data[key].get("samples")) is not None:
-            log_dict |= dict_add_prefix(compute_metrics_from_samples(args, samples), f"eval/{key}/")
+            log_dict |= dict_add_prefix(compute_metrics_from_samples(eval_args, samples), f"eval/{key}/")
         if "truncated" in data[key]:
             truncated = data[key]["truncated"]
             log_dict[f"eval/{key}-truncated_ratio"] = sum(truncated) / len(truncated)
