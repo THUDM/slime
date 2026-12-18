@@ -36,14 +36,11 @@ from slime.observability.train_metric_utils import (  # noqa: E402
 NUM_GPUS = 0
 
 
-def test_truncation_fraction_is_reported_once_for_all_rollout_sources(monkeypatch):
-    from types import SimpleNamespace
-
+@pytest.fixture
+def captured_rollout_metrics(monkeypatch):
     from megatron.core import mpu
 
     from slime.observability import train_metric_utils
-    from slime.observability.rollout_metrics import compute_metrics_from_samples
-    from slime.utils.types import Sample
 
     monkeypatch.setattr(mpu, "get_tensor_model_parallel_rank", lambda: 0, raising=False)
     monkeypatch.setattr(mpu, "is_pipeline_last_stage", lambda: True, raising=False)
@@ -53,6 +50,17 @@ def test_truncation_fraction_is_reported_once_for_all_rollout_sources(monkeypatc
     monkeypatch.setattr(
         train_metric_utils, "gather_log_data", lambda name, args, step, metrics: captured.update(metrics)
     )
+    return captured
+
+
+def test_truncation_fraction_is_reported_once_for_all_rollout_sources(captured_rollout_metrics):
+    from types import SimpleNamespace
+
+    from slime.observability import train_metric_utils
+    from slime.observability.rollout_metrics import compute_metrics_from_samples
+    from slime.utils.types import Sample
+
+    captured = captured_rollout_metrics
     args = SimpleNamespace(
         ci_test=False,
         log_multi_turn=False,
@@ -80,6 +88,46 @@ def test_truncation_fraction_is_reported_once_for_all_rollout_sources(monkeypatc
     assert "truncated_ratio" not in captured
     assert captured["response_lengths"] == (2, 2)
     assert data["truncated"] == [0, 1]  # Training still receives the internal flags.
+
+
+@pytest.mark.parametrize(
+    "actor_probs,rollout_probs,expected",
+    [
+        (False, True, 0.25),  # Single-step reuse or --use-rollout-logprobs.
+        (True, True, 0.75),
+        (True, False, 0.75),
+        (False, False, None),
+    ],
+)
+def test_correct_samples_use_available_log_probs(captured_rollout_metrics, actor_probs, rollout_probs, expected):
+    from types import SimpleNamespace
+
+    from slime.observability import train_metric_utils
+
+    args = SimpleNamespace(
+        ci_test=False, log_multi_turn=False, log_passrate=False, log_correct_samples=True, rollout_max_response_len=8
+    )
+    data = {
+        "response_lengths": [1, 2],
+        "total_lengths": [3, 4],
+        "loss_masks": [torch.ones(1), torch.tensor([1, 0])],
+        "global_batch_sizes": [2],
+        "local_raw_reward": [0, 1],
+    }
+    if actor_probs:
+        data["log_probs"] = [torch.tensor([-1.0]), torch.tensor([-0.75, -2.0])]
+    if rollout_probs:
+        data["rollout_log_probs"] = [torch.tensor([-1.0]), torch.tensor([-0.25, -2.0])]
+
+    train_metric_utils.log_rollout_data(0, args, data)
+
+    assert data["correct_response_lengths"] == [2]
+    assert data["correct_length/p25"] == pytest.approx([1.0])
+    assert ("log_probs" in data) == actor_probs
+    if expected is None:
+        assert "correct_entropy" not in data
+    else:
+        assert data["correct_entropy"] == pytest.approx([expected])
 
 
 @pytest.fixture
