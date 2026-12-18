@@ -73,7 +73,12 @@ def _launch_teacher_server(teacher_gpu: str):
         else:
             if req.status == 200:
                 print(f"Teacher sglang server is ready on GPU {teacher_gpu}")
-                _verify_teacher_input_logprob_temperature()
+                try:
+                    _verify_teacher_input_logprob_temperature()
+                except Exception:
+                    process.kill()
+                    process.wait()
+                    raise
                 return process
         time.sleep(5)
 
@@ -106,19 +111,23 @@ def _verify_teacher_input_logprob_temperature():
     output_token = generated["output_ids"][0]
     output_logprob = generated["meta_info"]["output_token_logprobs"][0][0]
 
-    scored = _post_teacher(
-        {
-            "input_ids": [*prefix, output_token],
-            "sampling_params": {
-                "temperature": 1.0,
-                "max_new_tokens": 0,
-            },
-            "input_logprob_temperature": temperature,
-            "return_logprob": True,
-            "logprob_start_len": 0,
-        }
-    )
+    scoring_request = {
+        "input_ids": [*prefix, output_token],
+        "sampling_params": {"temperature": 1.0, "max_new_tokens": 0},
+        "return_logprob": True,
+        "logprob_start_len": 0,
+        "top_logprobs_num": 2,
+    }
+    unit_scored = _post_teacher(scoring_request)
+    scored = _post_teacher({**scoring_request, "input_logprob_temperature": temperature})
     input_logprob = scored["meta_info"]["input_token_logprobs"][-1][0]
+    unit_top = unit_scored["meta_info"]["input_top_logprobs"][-1]
+    tempered_top = scored["meta_info"]["input_top_logprobs"][-1]
+    unit_gap = unit_top[0][0] - unit_top[1][0]
+    tempered_gap = tempered_top[0][0] - tempered_top[1][0]
+    # A logprob gap cancels the softmax normalization and scales by 1/T.
+    assert unit_gap > 2e-2, unit_top
+    assert math.isclose(tempered_gap, unit_gap / temperature, rel_tol=2e-3, abs_tol=2e-3)
 
     assert scored["meta_info"]["input_logprob_temperature"] == temperature
     assert math.isclose(input_logprob, output_logprob, rel_tol=2e-3, abs_tol=2e-3), (
