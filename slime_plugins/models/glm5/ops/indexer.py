@@ -33,11 +33,11 @@ def _sglang_fp8_indexer_logits(
     import deep_gemm
 
     try:
+        from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import fused_store_index_k_cache
+        from sglang.kernels.ops.quantization.act_quant_triton import act_quant
+    except ImportError:  # SGLang < 1.0
         from sglang.kernels.ops.attention.dsa.triton_kernel import act_quant
         from sglang.kernels.ops.attention.fused_store_index_cache import fused_store_index_k_cache
-    except ImportError:
-        from sglang.jit_kernel.fused_store_index_cache import fused_store_index_k_cache
-        from sglang.srt.layers.attention.dsa.triton_kernel import act_quant
     from sglang.srt.layers.attention.dsa.dsa_indexer import rotate_activation
 
     q_rotated = rotate_activation(index_q.contiguous())

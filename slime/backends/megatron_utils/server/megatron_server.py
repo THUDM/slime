@@ -31,6 +31,7 @@ from slime.backends.megatron_utils.server.arguments import (  # noqa: E402
     validate_megatron_server_args,
 )
 from slime.utils.misc import Box  # noqa: E402
+from slime.utils.sglang_auth import is_secret_name  # noqa: E402
 
 
 def _parse_sample_n(sample_n: Any) -> int:
@@ -442,7 +443,7 @@ def _jsonable(value: Any) -> Any:
 
 
 def _args_to_dict(args) -> dict[str, Any]:
-    return {key: _jsonable(val) for key, val in sorted(vars(args).items())}
+    return {key: _jsonable(val) for key, val in sorted(vars(args).items()) if not is_secret_name(key)}
 
 
 def _build_http_app(sample_manager, args, update_from_disk_fn=None):

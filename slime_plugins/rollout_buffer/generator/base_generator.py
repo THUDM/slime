@@ -152,6 +152,7 @@ class BaseGenerator:
         max_tokens=4096,
         num_repeats=10,
         skip_instance_ids: list[str] | None = None,
+        remote_engine_api_key: str | None = None,
     ):
         self.queue_size = queue_size
         self.num_process = num_process
@@ -169,10 +170,10 @@ class BaseGenerator:
             self.skip_instance_ids = self.skip_instance_ids * self.num_repeat_per_sample
 
         if "/v1" in remote_engine_url:
-            self.client = OpenAI(api_key="test", base_url=remote_engine_url)
+            self.client = OpenAI(api_key=remote_engine_api_key or "test", base_url=remote_engine_url)
         else:
             remote_engine_url = remote_engine_url.strip("/") + "/v1"
-            self.client = OpenAI(api_key="test", base_url=remote_engine_url)
+            self.client = OpenAI(api_key=remote_engine_api_key or "test", base_url=remote_engine_url)
 
     def send_data_to_buffer(self, data):
         remote_buffer_url = self.remote_buffer_url.rstrip("/") + "/buffer/write"
@@ -292,6 +293,7 @@ def run_rollout(data: dict):
         num_process=int(data.get("num_process", 100)),
         task_type=data["task_type"],
         skip_instance_ids=data.get("skip_instance_ids", None),
+        remote_engine_api_key=data.get("remote_engine_api_key"),
     )
 
     generator.entry(data["input_file"], rollout_func, reward_func, int(data.get("num_epoch", 1)))

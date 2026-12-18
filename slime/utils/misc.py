@@ -9,6 +9,7 @@ from typing import Any
 import torch
 
 from slime.utils.http_utils import is_port_available
+from slime.utils.sglang_auth import redact_command
 
 
 def decode_meta_array(
@@ -77,7 +78,7 @@ class SingletonMeta(type):
 
 
 def exec_command(cmd: str, capture_output: bool = False) -> str | None:
-    print(f"EXEC: {cmd}", flush=True)
+    print(f"EXEC: {redact_command(cmd)}", flush=True)
 
     try:
         result = subprocess.run(

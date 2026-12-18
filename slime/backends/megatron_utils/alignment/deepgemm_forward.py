@@ -727,7 +727,16 @@ def _sglang_rmsnorm_from_fp32_sum(
     eps: float,
     output_dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Match SGLang's native RMSNorm on an unrounded FP32 residual sum."""
+    """Match SGLang's RMSNorm on an unrounded FP32 residual sum.
+
+    SGLang >= 1.0 runs the residual RMSNorm of deterministic mode through a Triton fused
+    add+RMSNorm kernel (sgl-project/sglang#46159) whose arithmetic is that of the standalone
+    batch-invariant RMSNorm applied to the FP32 sum; older SGLang runs ``forward_native``.
+    """
+    from sglang.srt import batch_invariant_ops
+
+    if hasattr(batch_invariant_ops, "fused_add_rms_norm_batch_invariant"):
+        return batch_invariant_ops.rms_norm_batch_invariant(value_fp32, weight, eps).to(output_dtype)
     variance = value_fp32.pow(2).mean(dim=-1, keepdim=True)
     normalized = value_fp32 * torch.rsqrt(variance + eps)
     return (normalized * weight).to(output_dtype)

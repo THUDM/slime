@@ -12,6 +12,8 @@ import requests
 import torch
 import torch.distributed as dist
 
+from slime.utils.sglang_auth import sglang_auth_headers
+
 _probes = []
 _records = {}
 _worker_urls_written = False
@@ -39,8 +41,10 @@ async def reward(args, sample, **kwargs):
 
 
 class GenerationProbe:
-    def __init__(self, url):
+    def __init__(self, url, keys=None):
         self.url = url
+        # The trainer's args carry the keys only when the test passes them explicitly.
+        self.keys = keys
         self.rid = f"pipeline-rl-probe-{uuid.uuid4().hex}"
         self.events = []
         self.condition = threading.Condition()
@@ -52,6 +56,7 @@ class GenerationProbe:
         try:
             with requests.post(
                 f"{self.url}/generate",
+                headers=sglang_auth_headers(self.keys, "/generate"),
                 json={
                     "rid": self.rid,
                     "text": "Count the integers from 1 to 10000, one at a time: 1, 2, 3,",
@@ -101,11 +106,18 @@ class GenerationProbe:
         # request. An abort/restart or a disk reload's implicit flush must fail.
         assert all(e["finish_reason"] is None for e in self.events), self.events[-3:]
         latest = self.events[-1].copy()
-        response = requests.get(f"{self.url}/get_weight_version", timeout=10)
+        response = requests.get(
+            f"{self.url}/get_weight_version", headers=sglang_auth_headers(self.keys, "/get_weight_version"), timeout=10
+        )
         response.raise_for_status()
         assert str(response.json()["weight_version"]) == latest["version"]
         # End only our synthetic probe after it has proved continuity.
-        response = requests.post(f"{self.url}/abort_request", json={"rid": self.rid}, timeout=10)
+        response = requests.post(
+            f"{self.url}/abort_request",
+            json={"rid": self.rid},
+            headers=sglang_auth_headers(self.keys, "/abort_request"),
+            timeout=10,
+        )
         response.raise_for_status()
         self.thread.join(timeout=30)
         assert not self.thread.is_alive()
@@ -117,7 +129,9 @@ class GenerationProbe:
         assert not self.thread.is_alive()
         latest = self.events[-1].copy()
         assert latest["finish_reason"]["type"] == "abort", self.events[-3:]
-        response = requests.get(f"{self.url}/get_weight_version", timeout=10)
+        response = requests.get(
+            f"{self.url}/get_weight_version", headers=sglang_auth_headers(self.keys, "/get_weight_version"), timeout=10
+        )
         response.raise_for_status()
         return {
             "url": self.url,
@@ -128,10 +142,10 @@ class GenerationProbe:
         }
 
 
-def start_probes(urls, *, pause=False):
+def start_probes(urls, *, pause=False, keys=None):
     _probes.clear()
     for url in urls:
-        probe = GenerationProbe(url)
+        probe = GenerationProbe(url, keys)
         _probes.append(probe)
         probe.thread.start()
     for probe in _probes:
@@ -139,7 +153,12 @@ def start_probes(urls, *, pause=False):
         if pause:
             # Keep the live request across slow first-step compilation. The
             # first weight update resumes it without flushing the cache.
-            response = requests.post(f"{probe.url}/pause_generation", json={"mode": "in_place"}, timeout=10)
+            response = requests.post(
+                f"{probe.url}/pause_generation",
+                json={"mode": "in_place"},
+                headers=sglang_auth_headers(keys, "/pause_generation"),
+                timeout=10,
+            )
             response.raise_for_status()
 
 
@@ -154,7 +173,7 @@ def before_train_step(args, rollout_id, step_id, model, optimizer, opt_param_sch
         path = Path(os.environ["SLIME_PIPELINE_RL_PROBE_FILE"]).with_suffix(".workers.json")
         urls = json.loads(path.read_text())
         assert urls
-        start_probes(urls, pause=True)
+        start_probes(urls, pause=True, keys=args)
     elif rollout_id == 1 and step_id == 0:
         assert _probes
         name, initial = _initial_weights
@@ -163,7 +182,7 @@ def before_train_step(args, rollout_id, step_id, model, optimizer, opt_param_sch
         _records["weights_changed"] = True
         with ThreadPoolExecutor(max_workers=len(_probes)) as pool:
             _records["continuous"] = list(pool.map(lambda probe: probe.verify(), _probes))
-        start_probes([probe.url for probe in _probes])
+        start_probes([probe.url for probe in _probes], keys=args)
     elif rollout_id == 2 and step_id == 0:
         assert _probes
         with ThreadPoolExecutor(max_workers=len(_probes)) as pool:

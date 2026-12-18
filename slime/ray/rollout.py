@@ -22,6 +22,7 @@ from slime.rollout.sample_hooks import set_current_rollout_id
 from slime.utils.cleanup import Cleanup
 from slime.utils.http_utils import init_http_client
 from slime.utils.misc import load_function
+from slime.utils.sglang_auth import with_serving_credentials
 from slime.utils.staleness import fully_async_metrics_enabled
 
 from .utils import Lock, add_default_ray_env_vars
@@ -62,7 +63,7 @@ class RolloutManager:
             restore_plan = self.recovery.restore_plan
         self._recovery_admission_was_paused = None
         self.pg = pg
-        self.args = args
+        self.args = with_serving_credentials(args, deployment)
         self.controller = deployment.controller if deployment else None
         self._owns_controller = False
         self.weight_version = None
@@ -208,7 +209,7 @@ class RolloutManager:
             deployment.reused,
         )
         previous_args = self.args
-        self.args = resume.apply(args)
+        self.args = with_serving_credentials(resume.apply(args), deployment)
         if any(
             getattr(previous_args, name, None) != getattr(self.args, name, None)
             for name in ("use_wandb", "wandb_run_id", "wandb_project", "wandb_team", "wandb_host", "wandb_mode")

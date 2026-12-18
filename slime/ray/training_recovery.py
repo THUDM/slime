@@ -128,6 +128,10 @@ def retained_rollout_configuration(args):
         "sglang_router_ip",
         "sglang_router_port",
         "sglang_model_routers",
+        # SGLang API keys are secrets and may be generated per run; keep them out of the session name hash.
+        "sglang_api_key",
+        "sglang_admin_api_key",
+        "sglang_api_keys_generated",
         "distributed_init_method",
         "master_addr",
         "master_port",

@@ -111,8 +111,7 @@ def execute():
     sglang_args = (
         "--rollout-num-gpus 8 "
         "--rollout-num-gpus-per-engine 4 "
-        "--sglang-enable-dp-attention "
-        "--sglang-dp-size 4 "
+        "--sglang-attn-dp-size 4 "
         "--sglang-enable-dp-lm-head "
         "--sglang-ep-size 4 "
         "--sglang-moe-dense-tp-size 1 "

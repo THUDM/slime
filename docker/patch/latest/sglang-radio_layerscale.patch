@@ -1,8 +1,8 @@
 diff --git a/python/sglang/srt/models/internvl.py b/python/sglang/srt/models/internvl.py
-index ad2d033425..c13a3df696 100644
+index 467b688bb6..a0d939716f 100644
 --- a/python/sglang/srt/models/internvl.py
 +++ b/python/sglang/srt/models/internvl.py
-@@ -257,8 +257,19 @@ class InternVisionEncoderLayer(nn.Module):
+@@ -253,8 +253,19 @@ class InternVisionEncoderLayer(nn.Module):
          self.norm1 = NORM2FN[self.norm_type](self.embed_dim, eps=config.layer_norm_eps)
          self.norm2 = NORM2FN[self.norm_type](self.embed_dim, eps=config.layer_norm_eps)
  

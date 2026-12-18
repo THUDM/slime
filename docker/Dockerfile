@@ -1,10 +1,10 @@
-ARG SGLANG_IMAGE_TAG=v0.5.21
+ARG SGLANG_IMAGE_TAG=v1.0.0
 ARG SGLANG_IMAGE=lmsysorg/sglang
 FROM ${SGLANG_IMAGE}:${SGLANG_IMAGE_TAG} AS sglang
 
 # ======================================== Arguments =============================================
 
-ARG PATCH_VERSION=v0.5.21
+ARG PATCH_VERSION=v1.0.0
 ARG MEGATRON_COMMIT=ae76c60e6c35d913867d6dd7bad0f30b128b54e7
 ARG DEEPGEMM_COMMIT=8965e4a5cded4041c8dbbe8d35b0be31fd8da90b
 ARG DEEPEP_COMMIT=6845ffd9d59126ec0030c13e0e155935a61e5b5a
@@ -77,14 +77,6 @@ RUN TMS_CUDA_MAJOR="${TMS_CUDA_MAJOR:-$(python -c 'import torch; print(torch.ver
     export TMS_CUDA_MAJOR && \
     pip install git+https://github.com/zhuzilin/torch_memory_saver.git@${TMS_COMMIT} --no-cache-dir --force-reinstall --no-build-isolation
 
-# DeepGEMM's batch-invariant kernel selection; build the SGLang-compatible wheel.
-RUN git clone https://github.com/zhuzilin/DeepGEMM.git --recursive && \
-    cd DeepGEMM && git checkout ${DEEPGEMM_COMMIT} && \
-    git submodule update --init --recursive && \
-    bash build_sgl_deep_gemm.sh && \
-    pip install --force-reinstall --no-deps dist/sgl_deep_gemm-*.whl && \
-    cd /root/ && rm -rf DeepGEMM
-
 RUN pip install "nvidia-modelopt[torch]>=0.37.0" --no-build-isolation
 
 COPY requirements.txt /tmp/requirements.txt
@@ -128,11 +120,29 @@ RUN pip uninstall -y sgl-deep-ep deep-ep && \
 # --no-build-isolation reuses the installed torch, and --no-deps keeps pip from
 # pulling a second torch/triton over the tested stack. mamba-ssm's setup.py adds its
 # own -gencode list, so this is a long build. Keep it before patches and Slime sources.
+# The torch headers in this base need C++20 but mamba-ssm's setup.py hardcodes
+# -std=c++17, so build it from the source tarball with C++20.
 RUN export MAMBA_FORCE_BUILD=TRUE CAUSAL_CONV1D_FORCE_BUILD=TRUE NVCC_APPEND_FLAGS="--threads 4" && \
     pip install --no-build-isolation --no-deps "causal-conv1d==${CAUSAL_CONV1D_VERSION}" && \
-    pip install --no-build-isolation --no-deps "https://github.com/state-spaces/mamba/archive/${MAMBA_COMMIT}.tar.gz" && \
-    rm -rf /root/.cache/pip
+    mkdir -p /tmp/mamba && \
+    curl -fsSL "https://github.com/state-spaces/mamba/archive/${MAMBA_COMMIT}.tar.gz" | tar xz -C /tmp/mamba --strip-components=1 && \
+    sed -i 's/-std=c++17/-std=c++20/g' /tmp/mamba/setup.py && \
+    grep -q 'std=c++20' /tmp/mamba/setup.py && \
+    pip install --no-build-isolation --no-deps /tmp/mamba && \
+    rm -rf /tmp/mamba /root/.cache/pip
 RUN python -c "import mamba_ssm, causal_conv1d; print('mamba_ssm', mamba_ssm.__version__, 'causal_conv1d', causal_conv1d.__version__)"
+
+# DeepGEMM's batch-invariant kernel selection; build the SGLang-compatible wheel.
+# This must come after the `pip install ... sglang==` step above, which would reinstall
+# the stock sgl-deep-gemm that SGLang 1.0 pins (no batch-invariant API). The constraints
+# file pins the base image's sgl-deep-gemm, so remove that entry for the fork wheel.
+RUN sed -i '/^sgl-deep-gemm==/d' /opt/slime/constraints.txt && \
+    git clone https://github.com/zhuzilin/DeepGEMM.git --recursive && \
+    cd DeepGEMM && git checkout ${DEEPGEMM_COMMIT} && \
+    git submodule update --init --recursive && \
+    bash build_sgl_deep_gemm.sh && \
+    pip install --force-reinstall --no-deps dist/sgl_deep_gemm-*.whl && \
+    cd /root/ && rm -rf DeepGEMM
 
 # PyTorch's dependency metadata pins older NCCL. Restore the tested runtime
 # after resolving dependencies, before the frequently changed patches/sources.

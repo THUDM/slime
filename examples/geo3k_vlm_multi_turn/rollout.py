@@ -13,6 +13,7 @@ from examples.geo3k_vlm_multi_turn.base_env import BaseInteractionEnv
 from slime.rollout.sglang_rollout import GenerateState
 from slime.utils.http_utils import post
 from slime.utils.processing_utils import build_processor_kwargs, encode_image_for_rollout_engine
+from slime.utils.sglang_auth import router_auth_headers
 from slime.utils.types import Sample
 
 DEFAULT_ENV_MODULE = "examples.vlm_multi_turn.env_geo3k"
@@ -189,7 +190,7 @@ def _prepare_start_state(sample: Sample, state, args: Any, sampling_params: dict
     return current_image_data, response_tokens, budget, multimodal_train_inputs_buffer
 
 
-async def _run_inference_step(url: str, tokens: list[int], sampling_params: dict, image_data, tokenizer):
+async def _run_inference_step(url: str, tokens: list[int], sampling_params: dict, image_data, tokenizer, args):
     payload = {
         "input_ids": tokens,
         "sampling_params": sampling_params,
@@ -198,7 +199,7 @@ async def _run_inference_step(url: str, tokens: list[int], sampling_params: dict
     if image_data:
         payload["image_data"] = image_data
 
-    output = await post(url, payload)
+    output = await post(url, payload, headers=router_auth_headers(args) or None)
     response_text = output["text"]
     if "output_token_logprobs" in output["meta_info"]:
         new_tokens = [item[1] for item in output["meta_info"]["output_token_logprobs"]]
@@ -333,7 +334,9 @@ async def generate(args: Any, sample: Sample, sampling_params) -> Sample:
                 cur_sampling_params["max_new_tokens"] = budget
 
             response_text, new_response_tokens, new_response_log_probs, finish_type, meta_info = (
-                await _run_inference_step(url, sample.tokens, cur_sampling_params, current_image_data, state.tokenizer)
+                await _run_inference_step(
+                    url, sample.tokens, cur_sampling_params, current_image_data, state.tokenizer, args
+                )
             )
             _append_to_sample(
                 sample,

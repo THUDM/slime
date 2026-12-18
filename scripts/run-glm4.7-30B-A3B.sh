@@ -124,8 +124,7 @@ WANDB_ARGS=(
 SGLANG_ARGS=(
    --rollout-num-gpus-per-engine 8
    --sglang-mem-fraction-static 0.8
-   --sglang-enable-dp-attention
-   --sglang-dp-size 8
+   --sglang-attn-dp-size 8
    --sglang-enable-dp-lm-head
    --sglang-moe-dense-tp-size 1
 

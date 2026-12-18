@@ -30,6 +30,7 @@ from slime.agent.parsing import parse_model_output
 from slime.agent.trajectory import REPLAY_FIELDS, TrajectoryManager, TurnRecord
 from slime.observability.trace_utils import TraceHandle, bind_trace_carrier, build_sglang_meta_trace_attrs, trace_span
 from slime.utils.score_centering import score_centering_request
+from slime.utils.sglang_auth import KeySource, router_auth_headers, sglang_auth_headers
 from slime.utils.types import Sample
 
 __all__ = ["TurnRecord"]
@@ -569,7 +570,11 @@ async def call_sglang_generate(
 
     sglang_url = adapter.sglang_url
     rid = None
-    headers = {"X-SMG-Routing-Key": session_id} if session_id and session_id != "default" else None
+    # sglang_url is the router (which forwards the client's Authorization to the worker) or a worker.
+    headers = router_auth_headers(adapter.rollout_args)
+    if session_id and session_id != "default":
+        headers = {**headers, "X-SMG-Routing-Key": session_id}
+    headers = headers or None
     timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
     captured = Sample(tokens=list(prompt_ids))
     max_new_tokens = int(sp["max_new_tokens"])
@@ -682,7 +687,7 @@ async def call_sglang_generate(
         # orphaned generation keeps occupying KV until its own length cap
         logger.debug("[%s] sid=%s rid=%s turn aborted: %s", adapter.log_prefix, session_id, rid, type(e).__name__)
         if rid is not None:
-            await _abort_sglang_request(sglang_url, rid, logger)
+            await _abort_sglang_request(sglang_url, rid, logger, keys=adapter.rollout_args)
         raise
 
     if captured.rollout_routed_experts is not None:
@@ -700,7 +705,7 @@ async def call_sglang_generate(
     )
 
 
-async def _abort_sglang_request(sglang_url: str, rid: str, logger: logging.Logger) -> None:
+async def _abort_sglang_request(sglang_url: str, rid: str, logger: logging.Logger, keys: KeySource = None) -> None:
     """Abort one request on a worker or every worker behind the router."""
     try:
         timeout = aiohttp.ClientTimeout(total=5)
@@ -708,7 +713,9 @@ async def _abort_sglang_request(sglang_url: str, rid: str, logger: logging.Logge
 
             async def abort_worker(url: str) -> None:
                 try:
-                    async with session.post(f"{url}/abort_request", json={"rid": rid}):
+                    async with session.post(
+                        f"{url}/abort_request", json={"rid": rid}, headers=sglang_auth_headers(keys, "/abort_request")
+                    ):
                         pass
                 except Exception:
                     pass

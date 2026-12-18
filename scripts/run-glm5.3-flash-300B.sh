@@ -94,7 +94,7 @@ ray job submit --address="${RAY_DASHBOARD:-http://127.0.0.1:8265}" \
     --no-load-optim --no-load-rng --no-save-optim \
     --freeze-params-name-list 'model.visual.*' \
     --rollout-num-gpus-per-engine 16 \
-    --sglang-dp-size 16 --sglang-ep-size 16 --sglang-enable-dp-attention \
+    --sglang-attn-dp-size 16 --sglang-ep-size 16 \
     --sglang-enable-dp-lm-head --sglang-moe-dense-tp-size 1 \
     --sglang-mm-enable-dp-encoder --sglang-disable-shared-experts-fusion \
     --sglang-dsa-prefill-backend fa3 --sglang-dsa-decode-backend fa3 \

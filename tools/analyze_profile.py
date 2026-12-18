@@ -587,7 +587,7 @@ def print_analysis(r: TraceAnalysis):
                     "portion that runs OUTSIDE the CUDA graph (DeepEP dispatch/combine + NCCL allgather).",
                     "The 3-launch pattern per step = (1) pre-MoE graph, (2) post-MoE graph, (3) MoE-expert graph.",
                     "Optimization: try increasing decode batch size to amortize graph launch overhead per token.",
-                    "Check if `--sglang-disable-cuda-graph` helps isolate whether the overhead is in graph "
+                    "Check if `--sglang-disable-decode-cuda-graph` helps isolate whether the overhead is in graph "
                     "management vs. actual compute.",
                     "Consider padding batch sizes to avoid frequent graph re-capture for different sizes.",
                 ],

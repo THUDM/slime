@@ -8,6 +8,7 @@ from qa_em_format import compute_score_em
 
 from slime.rollout.sglang_rollout import GenerateState
 from slime.utils.http_utils import post
+from slime.utils.sglang_auth import router_auth_headers
 from slime.utils.types import Sample
 
 # Configuration for Search-R1
@@ -185,7 +186,7 @@ async def generate(args, sample: Sample, sampling_params) -> Sample:
         if SEARCH_R1_CONFIGS["return_logprob"]:
             payload["return_logprob"] = True
 
-        output = await post(url, payload)
+        output = await post(url, payload, headers=router_auth_headers(args) or None)
 
         # abort
         if output["meta_info"]["finish_reason"]["type"] == "abort":

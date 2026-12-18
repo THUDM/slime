@@ -4,6 +4,8 @@ from copy import deepcopy
 
 import wandb
 
+from slime.utils.sglang_auth import is_secret_name
+
 logger = logging.getLogger(__name__)
 
 
@@ -96,7 +98,8 @@ def _compute_config_for_logging(args):
 
 
 def _args_to_config_dict(args):
-    return deepcopy(args.__dict__)
+    # API keys must not end up in a tracking service's run config.
+    return deepcopy({name: value for name, value in args.__dict__.items() if not is_secret_name(name)})
 
 
 def _prefix_config_keys(config, prefix):

@@ -11,12 +11,13 @@ SGLang, Megatron and dependency revisions below.
 
 Current build configuration:
 
-- sglang v0.5.21 (e00930c5489053f26d86b179cee0d087f846acbb), Megatron Core v0.20.0 (ae76c60e6c35d913867d6dd7bad0f30b128b54e7)
-- Base: `lmsysorg/sglang:v0.5.21`, CUDA 13.0.3, PyTorch 2.13.0.
-- Build version: `nightly-dev-20261016b` in `docker/version.txt` (Slime `0.4.0`).
+- sglang v1.0.0 (168f85b3a1d85935da845cef2dd7fdd777329db1), Megatron Core v0.20.0 (ae76c60e6c35d913867d6dd7bad0f30b128b54e7)
+- Base: `lmsysorg/sglang:v1.0.0` (Python 3.12, CUDA 13, PyTorch 2.14.1), patches from `docker/patch/v1.0.0`.
+- Build version: see `docker/version.txt`. See [Upgrading to SGLang v1.0.0](#upgrading-to-sglang-v100).
 
 Previous build configurations:
 
+- sglang v0.5.21 (e00930c5489053f26d86b179cee0d087f846acbb), Megatron Core v0.20.0 (ae76c60e6c35d913867d6dd7bad0f30b128b54e7), base `lmsysorg/sglang:v0.5.21` (CUDA 13.0.3, PyTorch 2.13.0), patches in `docker/patch/v0.5.21`.
 - sglang v0.5.15.post1 (0b3bb0cbe31873994c9f989fddfe2f87ca839fdd), megatron dev 1dcf0dafa884ad52ffb243625717a3471643e087
 - sglang v0.5.13 (28b095c01005d4a3a2a5b637b7d028b07fba31b2), megatron dev 1dcf0dafa884ad52ffb243625717a3471643e087
 - sglang v0.5.12.post1 (5a15cde858ea09b77116212a39356f2fc51b8584), megatron dev 1dcf0dafa884ad52ffb243625717a3471643e087
@@ -54,6 +55,70 @@ Publishing is a separate action: `cd docker && just release` builds and pushes
 `<version>-cu130`, `latest-cu130`, and `latest`. `just release-cu13` remains an
 alias. The version comes from `docker/version.txt`.
 
+## Upgrading to SGLang v1.0.0
+
+The Dockerfile now defaults to `SGLANG_IMAGE_TAG=v1.0.0` and
+`PATCH_VERSION=v1.0.0`. To keep building the previous stack, pass
+`--build-arg SGLANG_IMAGE_TAG=v0.5.21 --build-arg PATCH_VERSION=v0.5.21`.
+
+What `docker/patch/v1.0.0` contains:
+
+- The SGLang patches (`sglang*.patch`), ported to SGLang v1.0.0 and applied in
+  the order listed in the Dockerfile.
+- `megatron.patch`, identical to the `v0.5.21` one, and
+  `megatron-sglang-aligned.patch`. When the installed SGLang has the fused
+  batch-invariant add+RMSNorm kernel, the latter makes the trainer compute the
+  residual-add RMSNorm with that kernel's arithmetic, so training matches the
+  rollout in batch-invariant mode; otherwise it keeps the previous arithmetic.
+
+`docker/patch/latest/` holds the same patch stack.
+
+### Migrating from the SGLang 0.5 image
+
+1. **Data-parallel attention.** SGLang 1.0 removes `--enable-dp-attention`; `dp_size`
+   now counts model replicas.
+
+   | Before | After |
+   |---|---|
+   | `--sglang-enable-dp-attention --sglang-dp-size N` | `--sglang-attn-dp-size N` |
+
+   In `--sglang-config` YAML and `sglang_overrides`, replace
+   `enable_dp_attention: true` and `dp_size: N` with `attn_dp_size: N`.
+2. **CUDA graph switch.** `--sglang-disable-cuda-graph` is removed. Use
+   `--sglang-disable-decode-cuda-graph --sglang-disable-prefill-cuda-graph`.
+3. **Tool-call parser name.** The `qwen25` and `glm45` parser names are
+   removed; use `qwen` and `glm`, which SGLang 0.5.21 also accepts.
+4. **Other removed options.** SGLang 1.0 stops at startup on options that were
+   deprecated in 0.5 and names the replacement. See the
+   [SGLang v1.0.0 release notes](https://github.com/sgl-project/sglang/releases/tag/v1.0.0).
+   The Slime CLI still accepts these older names and maps them to their
+   SGLang 1.0 equivalents: `--sglang-cuda-graph-max-bs`, `--sglang-cuda-graph-bs`,
+   `--sglang-piecewise-cuda-graph-tokens`, `--sglang-piecewise-cuda-graph-max-tokens`,
+   `--sglang-nsa-prefill-backend`, `--sglang-nsa-decode-backend`,
+   `--sglang-mamba-scheduler-strategy`, `--sglang-fp8-gemm-runner-backend`,
+   `--sglang-fp4-gemm-runner-backend`, `--sglang-enable-breakable-cuda-graph` and
+   `--sglang-disable-piecewise-cuda-graph`.
+5. **API keys.** SGLang 1.0 serves weight updates, memory release/resume,
+   pause/continue and profiling only with a separate admin key, and answers 403
+   when the server has none.
+   - For servers Slime launches, nothing is required: Slime generates
+     `--sglang-api-key` and `--sglang-admin-api-key` for the run. To choose your
+     own, pass the flags or set `SGLANG_ADMIN_API_KEY`. The two keys must differ.
+     This includes servers registered with a router given by `--sglang-router-ip`.
+   - With `--rollout-external`, start the servers with `--api-key` and
+     `--admin-api-key` and pass the same values to Slime. Slime cannot set keys
+     on servers it did not start.
+   - Custom rollout or reward code that calls the router or a worker directly
+     must send an `Authorization` header: use `router_auth_headers(args)` for
+     requests through the router and `sglang_auth_headers(args, "/route")` for
+     direct worker calls, both from `slime.utils.sglang_auth`. Admin routes
+     need the admin key.
+   - A restarted trainer re-attaches to running servers with their existing
+     keys; a different key is rejected.
+   - `--sglang-disable-api-key-generation` is for local debugging only.
+6. **Custom patches.** Patches maintained on top of `docker/patch/<version>`
+   must be rebased onto `docker/patch/v1.0.0`.
+
 ## CUDA 13 on older drivers
 
 The image includes `cuda-compat-13-0` (580.178.04). At container startup, Slime
@@ -89,7 +154,7 @@ The following components are pinned in the image:
 - Megatron-LM / NVIDIA Megatron Core `0.20.0` (`dev`)
   (`ae76c60e6c35d913867d6dd7bad0f30b128b54e7`), plus
   `docker/patch/<version>/megatron.patch` and `megatron-sglang-aligned.patch`.
-  The `latest` and `v0.5.21` patches refresh all HybridDeviceOptimizer copies
+  The `latest`, `v0.5.21` and `v1.0.0` patches refresh all HybridDeviceOptimizer copies
   after model checkpoint loading, including parameters that are already FP32
   and offloaded to CPU. This prevents the first optimizer step from replacing
   loaded GLM5-next mHC/KDA parameters with their initial values. Optimizer-state
@@ -100,10 +165,11 @@ The following components are pinned in the image:
   disabled; Slime uses DeepEP.
 - NCCL runtime `2.30.7`, installed after dependency resolution.
 - NumPy `2.3.5` and SciPy `1.18.1`, matching the base image and CuPy's CUDA 13 wheel.
-- Mooncake transfer engine for CUDA 13 `0.3.11.post1`. This replaces the base's
-  `0.3.13`, which returned success with corrupt RDMA payloads after KV memory
-  was unloaded and remapped in local testing. The memory re-registration
-  regression and GLM colocated PD tests cover this dependency pin.
+- Mooncake transfer engine for CUDA 13 `0.3.11.post1`, replacing the base
+  image's `0.3.14`. `0.3.13` reports success while delivering corrupt RDMA
+  payloads after KV memory is unloaded and remapped; `0.3.11.post1` is the
+  version the memory re-registration regression and GLM colocated PD tests
+  validate.
 - Flash Linear Attention `0.5.2`.
 - FlashAttention 4 from the SGLang base, FlashAttention 3 `3.0.0` from the
   PyTorch CUDA 13 index for Hopper MLA/context-parallel training, and TileLang `0.1.12`.
@@ -117,12 +183,12 @@ The following components are pinned in the image:
   `v0.3.2-9daabcd`.
 - SGLang DeepGEMM `0.2.0` (`8965e4a5cded4041c8dbbe8d35b0be31fd8da90b`) from
   `zhuzilin/DeepGEMM`, retaining the batch-invariant APIs from the Slime fork.
-- SGLang kernel `0.4.7`, rebuilt after applying the native-kernel patches.
+- SGLang kernel from the base image (`0.4.11` in `lmsysorg/sglang:v1.0.0`).
 - DeepEP `6845ffd9d59126ec0030c13e0e155935a61e5b5a` from the
   `zhuzilin/DeepEP` `align_fp8_quantization` branch (GLM-5 low-latency alignment).
   This v1 fork replaces the upstream `sgl-deep-ep` wheel; DeepEP v2 is not included.
-  SGLang 0.5.21 defaults to `--moe-a2a-backend none`; `deepep` selects v1,
-  while v2 requires the separate `deepep_v2` backend. Slime's GLM alignment uses
+  `--moe-a2a-backend deepep` selects v1, while v2 requires the separate
+  `deepep_v2` backend. Slime's GLM alignment uses
   v1 on both the SGLang and Megatron sides.
 
 Native extensions default to Hopper/Blackwell (`9.0 10.0 10.3`).

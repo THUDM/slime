@@ -191,7 +191,13 @@ def start_rollout(api_base_url: str, args, metadata):
         "tokenizer_path": args.hf_checkpoint,
         "skip_instance_ids": finished_groups_instance_id_list,
     }
-    print("start rollout with payload: ", payload)
+    if api_key := getattr(args, "sglang_api_key", None):
+        # The buffer's generator calls the router from its own process, which gets no slime args.
+        # The router forwards this key to the workers. Keep it out of the log line below.
+        payload["remote_engine_api_key"] = api_key
+    print(
+        "start rollout with payload: ", {k: ("<redacted>" if k.endswith("api_key") else v) for k, v in payload.items()}
+    )
 
     while True:
         try:

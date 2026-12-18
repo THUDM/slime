@@ -1,7 +1,12 @@
 import argparse
+import os
 import sys
 
 import requests
+
+
+def admin_headers(args):
+    return {"Authorization": f"Bearer {args.admin_api_key}"} if args.admin_api_key else {}
 
 
 def get_workers(router_url):
@@ -25,17 +30,17 @@ def start_profile(worker_url, args):
     }
     try:
         print(f"Starting profile on {worker_url} for {args.num_steps} steps...")
-        response = requests.post(f"{worker_url}/start_profile", json=payload)
+        response = requests.post(f"{worker_url}/start_profile", json=payload, headers=admin_headers(args))
         response.raise_for_status()
         print(f"Successfully started profile on {worker_url}")
     except Exception as e:
         print(f"Failed to start profile on {worker_url}: {e}")
 
 
-def stop_profile(worker_url):
+def stop_profile(worker_url, args):
     try:
         print(f"Stopping profile on {worker_url}...")
-        response = requests.post(f"{worker_url}/stop_profile", json={})
+        response = requests.post(f"{worker_url}/stop_profile", json={}, headers=admin_headers(args))
         response.raise_for_status()
         print(f"Successfully stopped profile on {worker_url}")
     except Exception as e:
@@ -52,6 +57,16 @@ def main():
     parser.add_argument("--profile-by-stage", action="store_true", help="Profile by stage (prefill/decode)")
     parser.add_argument("--with-stack", action="store_true", help="Record call stack")
     parser.add_argument("--record-shapes", action="store_true", help="Record tensor shapes")
+    parser.add_argument(
+        "--admin-api-key",
+        type=str,
+        default=os.environ.get("SGLANG_ADMIN_API_KEY"),
+        help=(
+            "Admin key of the SGLang workers (default: $SGLANG_ADMIN_API_KEY). SGLang 1.0 serves "
+            "/start_profile and /stop_profile only with it, so start slime with an explicit "
+            "--sglang-admin-api-key to profile its workers."
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -70,7 +85,7 @@ def main():
         if args.action == "start":
             start_profile(worker_url, args)
         else:
-            stop_profile(worker_url)
+            stop_profile(worker_url, args)
 
 
 if __name__ == "__main__":
