@@ -257,6 +257,7 @@ def _make_routed_experts_pad(
     topk: int,
     *,
     num_experts: int,
+    ep_size: int = 1,
     device: torch.device,
     dtype: torch.dtype,
     row_offset: int = 0,
@@ -264,16 +265,18 @@ def _make_routed_experts_pad(
     if rows == 0:
         return torch.empty((0, num_layers, topk), device=device, dtype=dtype)
 
-    numel_per_row = num_layers * topk
-    pad_experts = (
-        torch.arange(
-            rows * numel_per_row,
-            device=device,
-            dtype=torch.int64,
-        ).add_(row_offset * numel_per_row)
-        % num_experts
-    )
-    return pad_experts.to(dtype=dtype).reshape((rows, num_layers, topk))
+    assert num_experts % ep_size == 0, f"{num_experts=}, {ep_size=}"
+    assert topk <= num_experts, f"{topk=}, {num_experts=}"
+    experts_per_rank = num_experts // ep_size
+
+    pad_ordinal = torch.arange(row_offset, row_offset + rows, device=device, dtype=torch.int64).reshape((-1, 1, 1))
+    layer = torch.arange(num_layers, device=device, dtype=torch.int64).reshape((1, num_layers, 1))
+    column = torch.arange(topk, device=device, dtype=torch.int64).reshape((1, 1, topk))
+    assignment = (pad_ordinal + layer * ep_size) * topk + column
+    expert_rank = assignment.remainder(ep_size)
+    local_expert = assignment.div(ep_size, rounding_mode="floor").remainder(experts_per_rank)
+    pad_experts = expert_rank * experts_per_rank + local_expert
+    return pad_experts.to(dtype=dtype)
 
 
 def _new_routed_experts_buffer(
@@ -297,6 +300,7 @@ def _fill_routed_experts_pad(
     rows: int,
     *,
     num_experts: int,
+    ep_size: int = 1,
     row_offset: int = 0,
 ) -> None:
     if rows == 0:
@@ -308,6 +312,7 @@ def _fill_routed_experts_pad(
             num_layers,
             topk,
             num_experts=num_experts,
+            ep_size=ep_size,
             device=dst.device,
             dtype=dst.dtype,
             row_offset=row_offset,
@@ -323,13 +328,14 @@ def _fill_padded_sample_range(
     sample_end: int,
     *,
     num_experts: int,
-) -> None:
-    """Copy a range from ``experts + sample-tail-pad + cp-pad`` into ``dst``."""
+    ep_size: int,
+    pad_ordinal: int,
+) -> int:
+    """Copy a range from ``experts + pad`` into ``dst``, returning the next pad ordinal."""
     if sample_start >= sample_end:
-        return
+        return pad_ordinal
 
     actual_len = experts.shape[0]
-    token_len = actual_len + 1
 
     # Real routed-expert rows.
     real_start = max(sample_start, 0)
@@ -338,60 +344,68 @@ def _fill_padded_sample_range(
         out_start = dst_start + real_start - sample_start
         dst[out_start : out_start + real_end - real_start].copy_(experts[real_start:real_end])
 
-    # The per-sample row added before CP slicing.
-    tail_start = max(sample_start, actual_len)
-    tail_end = min(sample_end, token_len)
-    if tail_start < tail_end:
-        out_start = dst_start + tail_start - sample_start
+    # Per-sample tail row and any CP padding rows advance the surviving pad ordinal continuously.
+    pad_start = max(sample_start, actual_len)
+    pad_end = sample_end
+    if pad_start < pad_end:
+        pad_count = pad_end - pad_start
+        out_start = dst_start + pad_start - sample_start
         _fill_routed_experts_pad(
             dst,
             out_start,
-            tail_end - tail_start,
+            pad_count,
             num_experts=num_experts,
-            row_offset=tail_start - actual_len,
+            ep_size=ep_size,
+            row_offset=pad_ordinal,
         )
+        pad_ordinal += pad_count
 
-    # Extra rows added by CP padding. This is a separate pad call in the old
-    # implementation, so its deterministic expert pattern starts again at 0.
-    cp_pad_start = max(sample_start, token_len)
-    cp_pad_end = sample_end
-    if cp_pad_start < cp_pad_end:
-        out_start = dst_start + cp_pad_start - sample_start
-        _fill_routed_experts_pad(
-            dst,
-            out_start,
-            cp_pad_end - cp_pad_start,
-            num_experts=num_experts,
-            row_offset=cp_pad_start - token_len,
-        )
+    return pad_ordinal
 
 
 def _fill_routed_experts_allgather_range(
     dst: torch.Tensor,
+    cp_range_start: int,
     range_start: int,
     range_end: int,
     rollout_routed_experts: Sequence[_RoutedExpertsInput],
     *,
     total_rows: int,
     num_experts: int,
+    ep_size: int,
 ) -> None:
     pos = 0
+    pad_ordinal = 0
     for experts in rollout_routed_experts:
-        sample_len = experts.shape[0] + 1
+        actual_len = experts.shape[0]
+        sample_len = actual_len + 1
+        # Count surviving pad rows in this CP rank's layout before this SP slice
+        # without reading any non-local TensorRef rows.
+        skip_start = max(cp_range_start, pos)
+        skip_end = min(range_start, pos + sample_len)
+        if skip_start < skip_end:
+            pad_ordinal += max(0, (skip_end - pos) - max(skip_start - pos, actual_len))
+
         overlap_start = max(range_start, pos)
         overlap_end = min(range_end, pos + sample_len)
         if overlap_start < overlap_end:
-            _fill_padded_sample_range(
+            pad_ordinal = _fill_padded_sample_range(
                 dst,
                 overlap_start - range_start,
                 experts,
                 overlap_start - pos,
                 overlap_end - pos,
                 num_experts=num_experts,
+                ep_size=ep_size,
+                pad_ordinal=pad_ordinal,
             )
         pos += sample_len
         if pos >= range_end:
             return
+
+    skip_start = max(cp_range_start, total_rows)
+    if skip_start < range_start:
+        pad_ordinal += range_start - skip_start
 
     overlap_start = max(range_start, total_rows)
     overlap_end = range_end
@@ -401,7 +415,8 @@ def _fill_routed_experts_allgather_range(
             overlap_start - range_start,
             overlap_end - overlap_start,
             num_experts=num_experts,
-            row_offset=overlap_start - total_rows,
+            ep_size=ep_size,
+            row_offset=pad_ordinal,
         )
 
 
@@ -413,35 +428,46 @@ def _fill_routed_experts_cp_range(
     *,
     total_rows: int,
     num_experts: int,
+    ep_size: int,
 ) -> None:
     pos = 0
+    pad_ordinal = 0
     for experts, sample_out_len, chunks in sample_specs:
-        overlap_start = max(range_start, pos)
-        overlap_end = min(range_end, pos + sample_out_len)
-        if overlap_start < overlap_end:
-            rel_start = overlap_start - pos
-            rel_end = overlap_end - pos
-            chunk_out_start = 0
-            for chunk_src_start, chunk_src_end in chunks:
-                chunk_len = chunk_src_end - chunk_src_start
-                chunk_overlap_start = max(rel_start, chunk_out_start)
-                chunk_overlap_end = min(rel_end, chunk_out_start + chunk_len)
-                if chunk_overlap_start < chunk_overlap_end:
-                    dst_offset = overlap_start - range_start + chunk_overlap_start - rel_start
-                    src_start = chunk_src_start + chunk_overlap_start - chunk_out_start
-                    src_end = chunk_src_start + chunk_overlap_end - chunk_out_start
-                    _fill_padded_sample_range(
-                        dst,
-                        dst_offset,
-                        experts,
-                        src_start,
-                        src_end,
-                        num_experts=num_experts,
-                    )
-                chunk_out_start += chunk_len
+        actual_len = experts.shape[0]
+        chunk_out_start = 0
+        for chunk_src_start, chunk_src_end in chunks:
+            chunk_len = chunk_src_end - chunk_src_start
+            chunk_global_start = pos + chunk_out_start
+            chunk_global_end = chunk_global_start + chunk_len
+
+            skip_end = min(range_start, chunk_global_end)
+            if chunk_global_start < skip_end:
+                src_skip_end = chunk_src_start + (skip_end - chunk_global_start)
+                pad_ordinal += max(0, src_skip_end - max(chunk_src_start, actual_len))
+
+            overlap_start = max(range_start, chunk_global_start)
+            overlap_end = min(range_end, chunk_global_end)
+            if overlap_start < overlap_end:
+                dst_offset = overlap_start - range_start
+                src_start = chunk_src_start + (overlap_start - chunk_global_start)
+                src_end = chunk_src_start + (overlap_end - chunk_global_start)
+                pad_ordinal = _fill_padded_sample_range(
+                    dst,
+                    dst_offset,
+                    experts,
+                    src_start,
+                    src_end,
+                    num_experts=num_experts,
+                    ep_size=ep_size,
+                    pad_ordinal=pad_ordinal,
+                )
+            chunk_out_start += chunk_len
         pos += sample_out_len
         if pos >= range_end:
             return
+
+    if total_rows < range_start:
+        pad_ordinal += range_start - total_rows
 
     overlap_start = max(range_start, total_rows)
     overlap_end = range_end
@@ -451,7 +477,8 @@ def _fill_routed_experts_cp_range(
             overlap_start - range_start,
             overlap_end - overlap_start,
             num_experts=num_experts,
-            row_offset=overlap_start - total_rows,
+            ep_size=ep_size,
+            row_offset=pad_ordinal,
         )
 
 
@@ -478,7 +505,8 @@ def prepare_routed_experts_for_routing_replay(
     pad_size = mpu.get_tensor_model_parallel_world_size() * data_pad_size_multiplier
     cp_size = mpu.get_context_parallel_world_size()
     cp_rank = mpu.get_context_parallel_rank()
-    range_start = 0
+    ep_size = getattr(mpu, "get_expert_model_parallel_world_size", lambda: 1)()
+    cp_range_start = 0
 
     if allgather_cp:
         total_rows = sum(experts.shape[0] + 1 for experts in rollout_routed_experts)
@@ -486,8 +514,9 @@ def prepare_routed_experts_for_routing_replay(
         pad = (global_pad_size - total_rows % global_pad_size) % global_pad_size
         final_rows = total_rows + pad
         cp_chunk_size = final_rows // cp_size
-        range_start = cp_rank * cp_chunk_size
-        range_end = range_start + cp_chunk_size
+        cp_range_start = cp_rank * cp_chunk_size
+        range_start = cp_range_start
+        range_end = cp_range_start + cp_chunk_size
     else:
         sample_specs: list[tuple[_RoutedExpertsInput, int, list[tuple[int, int]]]] = []
         total_rows = 0
@@ -509,6 +538,7 @@ def prepare_routed_experts_for_routing_replay(
             total_rows += sample_out_len
         pad = (pad_size - total_rows % pad_size) % pad_size
         final_rows = total_rows + pad
+        range_start = 0
         range_end = final_rows
 
     if sequence_parallel:
@@ -529,11 +559,13 @@ def prepare_routed_experts_for_routing_replay(
     if allgather_cp:
         _fill_routed_experts_allgather_range(
             routed_experts,
+            cp_range_start,
             range_start,
             range_end,
             rollout_routed_experts,
             total_rows=total_rows,
             num_experts=num_experts,
+            ep_size=ep_size,
         )
     else:
         _fill_routed_experts_cp_range(
@@ -543,5 +575,6 @@ def prepare_routed_experts_for_routing_replay(
             sample_specs,
             total_rows=total_rows,
             num_experts=num_experts,
+            ep_size=ep_size,
         )
     return routed_experts
