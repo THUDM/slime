@@ -1,6 +1,151 @@
 import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 
 import torch
+
+_DECODER_ROUTED_EXPERT_RE = re.compile(
+    r"^model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$"
+)
+_EXPERT_PROJECTION_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "gate_proj": ("gate_up_proj", ("gate_proj", "up_proj")),
+    "up_proj": ("gate_up_proj", ("gate_proj", "up_proj")),
+    "down_proj": ("down_proj", ("down_proj",)),
+}
+
+
+def _is_qwen3_5_model_name(model_name: str) -> bool:
+    normalized = model_name.lower().replace("_", "").replace("-", "").replace(".", "")
+    return "qwen35" in normalized and "qwen3next" not in normalized
+
+
+def should_pack_qwen3_5_routed_experts(args, model_name: str, quantization_config) -> bool:
+    num_experts = getattr(args, "num_experts", None) or 0
+    if num_experts <= 0 or not _is_qwen3_5_model_name(model_name):
+        return False
+    if quantization_config is None:
+        return True
+    quant_method = (
+        quantization_config.get("quant_method")
+        if isinstance(quantization_config, dict)
+        else getattr(quantization_config, "quant_method", None)
+    )
+    return quant_method not in {"fp8", "compressed-tensors"}
+
+
+@dataclass
+class _PendingExpertTensor:
+    buf: torch.Tensor | None
+    slice_shape: tuple[int, int]
+    dtype: torch.dtype
+    seen: dict[str, set[int]] = field(default_factory=dict)
+
+
+class Qwen3_5RoutedExpertPacker:
+    """Stateful packer from 2D decoder routed-expert weights to 3D HF expert tensors.
+
+    Decoder routed experts match `model.language_model.layers.{L}.mlp.experts.{e}.*`
+    and are fused into 3D `gate_up_proj` (`[E, 2 * I, H]`) and `down_proj`
+    (`[E, H, I]`) tensors once all `E` experts arrive across chunks. Non-matching
+    keys (including `mtp.layers.*` routed experts, which stay 2D in HuggingFace
+    checkpoints) pass through unchanged. When `owns_tensor` returns False for a
+    `(layer_idx, fused_name)` pair, the packer validates shapes, dtypes, duplicates,
+    and completeness without allocating the CPU buffer.
+    """
+
+    def __init__(
+        self,
+        num_experts: int,
+        *,
+        owns_tensor: Callable[[int, str], bool] | None = None,
+    ) -> None:
+        if num_experts <= 0:
+            raise ValueError(f"num_experts must be positive, got {num_experts}")
+        self.num_experts = int(num_experts)
+        self._owns_tensor = owns_tensor
+        self._pending: dict[tuple[str, str], _PendingExpertTensor] = {}
+        self._completed: set[tuple[str, str]] = set()
+
+    def pack(self, named_tensors: Iterable[tuple[str, torch.Tensor]]) -> list[tuple[str, torch.Tensor]]:
+        packed: list[tuple[str, torch.Tensor]] = []
+
+        for name, tensor in named_tensors:
+            match = _DECODER_ROUTED_EXPERT_RE.match(name)
+            if match is None:
+                packed.append((name, tensor))
+                continue
+
+            layer_str, expert_str, proj = match.groups()
+            expert_idx = int(expert_str)
+            if not 0 <= expert_idx < self.num_experts:
+                raise ValueError(f"Expert index {expert_idx} out of range [0, {self.num_experts}) for {name}")
+            if tensor.ndim != 2:
+                raise ValueError(f"Expected 2D expert weight for {name}, got shape {tuple(tensor.shape)}")
+
+            fused_name, required_parts = _EXPERT_PROJECTION_SPECS[proj]
+            key = (layer_str, fused_name)
+            if key in self._completed:
+                raise ValueError(f"Duplicate Qwen3.5 routed expert weight while saving: {name}")
+
+            rows, cols = int(tensor.shape[0]), int(tensor.shape[1])
+            slice_shape = (rows, cols)
+            entry = self._pending.get(key)
+            if entry is None:
+                owns = True if self._owns_tensor is None else self._owns_tensor(int(layer_str), fused_name)
+                fused_rows = 2 * rows if fused_name == "gate_up_proj" else rows
+                buf = (
+                    torch.empty((self.num_experts, fused_rows, cols), dtype=tensor.dtype, device="cpu")
+                    if owns
+                    else None
+                )
+                entry = _PendingExpertTensor(
+                    buf=buf,
+                    slice_shape=slice_shape,
+                    dtype=tensor.dtype,
+                    seen={part: set() for part in required_parts},
+                )
+                self._pending[key] = entry
+
+            if entry.slice_shape != slice_shape:
+                raise ValueError(
+                    f"Inconsistent {fused_name} expert shape for layer {layer_str}: "
+                    f"expected {entry.slice_shape}, got {slice_shape}"
+                )
+            if entry.dtype != tensor.dtype:
+                raise ValueError(
+                    f"Inconsistent {fused_name} expert dtype for layer {layer_str}: "
+                    f"expected {entry.dtype}, got {tensor.dtype}"
+                )
+            seen_part = entry.seen[proj]
+            if expert_idx in seen_part:
+                raise ValueError(f"Duplicate Qwen3.5 routed expert weight while saving: {name}")
+            seen_part.add(expert_idx)
+
+            if entry.buf is not None:
+                row_slice = slice(rows, 2 * rows) if proj == "up_proj" else slice(0, rows)
+                entry.buf[expert_idx, row_slice].copy_(tensor.detach())
+
+            if all(len(part_seen) == self.num_experts for part_seen in entry.seen.values()):
+                del self._pending[key]
+                self._completed.add(key)
+                if entry.buf is not None:
+                    packed.append((f"model.language_model.layers.{layer_str}.mlp.experts.{fused_name}", entry.buf))
+
+        return packed
+
+    def verify_complete(self) -> None:
+        if not self._pending:
+            return
+        (layer_str, fused_name), entry = next(iter(self._pending.items()))
+        if fused_name == "gate_up_proj":
+            raise ValueError(
+                f"Incomplete Qwen3.5 gate_up_proj experts for layer {layer_str}: "
+                f"got {len(entry.seen['gate_proj'])} gate and {len(entry.seen['up_proj'])} up out of {self.num_experts}"
+            )
+        raise ValueError(
+            f"Incomplete Qwen3.5 down_proj experts for layer {layer_str}: "
+            f"got {len(entry.seen['down_proj'])} out of {self.num_experts}"
+        )
 
 
 def _convert_mtp_layer(args, name, param, layer_idx):
