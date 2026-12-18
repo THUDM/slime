@@ -145,6 +145,7 @@ def retained_rollout_configuration(args):
         "distrib_optim_fully_reshardable_mem_efficient",
         "enable_gloo_process_groups",
         "use_gloo_process_groups",
+        "logit_dtype",
         "exit_interval",
         "exit_duration_in_mins",
     }

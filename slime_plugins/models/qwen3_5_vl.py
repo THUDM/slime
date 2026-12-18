@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import inspect
+
 import torch
 from megatron.core import mpu, tensor_parallel
 from megatron.core.models.common.embeddings.rotary_pos_embedding import MultimodalRotaryEmbedding
@@ -127,6 +129,12 @@ class Qwen3_5VLModel(MegatronModule):
                 **({"vp_stage": vp_stage} if vp_stage is not None else {}),
             )
 
+        logit_dtype = getattr(args, "logit_dtype", None)
+        logit_dtype_kwargs = (
+            {"logit_dtype": logit_dtype}
+            if logit_dtype is not None and "logit_dtype" in inspect.signature(GPTModel).parameters
+            else {}
+        )
         self.language_model = GPTModel(
             config=config,
             transformer_layer_spec=language_layer_spec,
@@ -144,6 +152,7 @@ class Qwen3_5VLModel(MegatronModule):
             scatter_embedding_sequence_parallel=False,
             mtp_block_spec=mtp_block_spec,
             **({"vp_stage": vp_stage} if vp_stage is not None else {}),
+            **logit_dtype_kwargs,
         )
         self.language_model.rotary_pos_emb = Qwen3_5MultimodalRotaryEmbedding(
             kv_channels=config.kv_channels,

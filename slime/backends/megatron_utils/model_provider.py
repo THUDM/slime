@@ -257,6 +257,8 @@ def _get_model_provider_func(
 
         if vp_stage is not None:
             kwargs["vp_stage"] = vp_stage
+        if getattr(args, "logit_dtype", None) is not None and "logit_dtype" in inspect.signature(GPTModel).parameters:
+            kwargs["logit_dtype"] = args.logit_dtype
 
         if args.mtp_num_layers:
             from megatron.core.models.gpt.gpt_layer_specs import get_gpt_mtp_block_spec
