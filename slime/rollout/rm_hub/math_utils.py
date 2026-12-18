@@ -77,6 +77,11 @@ def _strip_string(string):
         if "\\text{ " in string:
             splits = string.split("\\text{ ")
             assert len(splits) == 2
+            # A unit carries no numbers apart from an exponent (cm^2). Keep text
+            # followed by another number, e.g. "5 \\text{ or } 6", so a hedged
+            # answer is not graded as its first candidate.
+            if re.search(r"\d", re.sub(r"\^\{?\d+\}?", "", splits[1])):
+                return string
             return splits[0]
         else:
             return string
