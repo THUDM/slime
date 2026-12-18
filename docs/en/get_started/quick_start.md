@@ -19,6 +19,8 @@ GPU CI primarily covers H100/H200. Check each recipe's hardware and parallelism 
 
 For installation without Docker, use the {ref}`conda path below <conda>`. For AMD, see the [AMD tutorial](../platform_support/amd_tutorial.md).
 
+For Enflame GCU, see the [GCU tutorial](../platform_support/gcu_tutorial.md).
+
 ### Pull and Start Docker Container
 
 On a Linux x86_64 GPU host, prepare Git, Docker, a compatible NVIDIA driver and [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Run these commands on the **host** to pull the image, clone slime and start a container:
