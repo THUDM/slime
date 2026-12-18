@@ -47,23 +47,6 @@ hf download --repo-type dataset zhuzilin/aime-2024 \
 
 ## 权重转换
 
-在执行权重转换或训练之前，先运行以下命令：
-
-```bash
-cat > /root/Megatron-LM/megatron/core/dist_checkpointing/strategies/filesystem_async.py <<'EOF'
-import importlib
-import sys
-
-sys.modules[__name__] = importlib.import_module("nvidia_resiliency_ext.checkpointing.async_ckpt.filesystem_async")
-EOF
-```
-
-否则权重转换和训练都会报错：
-
-```text
-ModuleNotFoundError: No module named 'megatron.core.dist_checkpointing.strategies.filesystem_async'
-```
-
 在 ROCm 环境下，通用的权重转换脚本需要添加 `--use-cpu-initialization` 参数，以便在 CPU 上初始化并保存模型权重。
 
 ```bash
