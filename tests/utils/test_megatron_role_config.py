@@ -131,6 +131,30 @@ class TestMegatronRoleConfig:
         with pytest.raises(AssertionError, match="top-level 'megatron' list"):
             parse_megatron_role_args(args, path, role="critic")
 
+    def test_create_training_models_applies_critic_defaults_without_yaml(self, monkeypatch):
+        from slime.observability.wandb_utils import _compute_config_for_logging
+        from slime.ray import placement_group
+
+        args = _base_args(use_critic=True, num_rollout=1, start_rollout_id=0, disable_param_buffers_cpu_backup=True)
+        original = vars(args).copy()
+        logged = _compute_config_for_logging(args)
+
+        def fake_allocate_train_group(args, **kwargs):
+            return types.SimpleNamespace(args=args, create=lambda rollout_manager: [0])
+
+        monkeypatch.setattr(placement_group, "allocate_train_group", fake_allocate_train_group)
+        monkeypatch.setattr(placement_group.ray, "get", lambda value: value)
+        manager = types.SimpleNamespace(load=types.SimpleNamespace(remote=lambda rollout_id: None))
+        actor, critic = placement_group.create_training_models(args, {"actor": None, "critic": None}, manager)
+
+        assert critic.args.kl_coef == 0
+        assert critic.args.use_opd is False
+        assert critic.args.custom_advantage_function_path is None
+        assert critic.args.untie_embeddings_and_output_weights is True
+        assert critic.args.disable_param_buffers_cpu_backup is False
+        assert vars(actor.args) == original
+        assert logged["critic/kl_coef"] == critic.args.kl_coef
+
     def test_create_training_models_applies_actor_override_without_critic(self, monkeypatch):
         from slime.ray import placement_group as placement_group_module
 

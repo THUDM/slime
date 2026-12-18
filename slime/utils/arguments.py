@@ -1828,12 +1828,15 @@ def _apply_megatron_role_overrides(base_args, overrides, role):
 
 
 def parse_megatron_role_args(base_args, megatron_config_path, role):
-    """Parse role-specific arguments from a unified Megatron YAML config.
+    """Apply role defaults and optional overrides from a Megatron YAML config.
 
-    The config must contain a top-level ``megatron`` list with per-role entries.
-    Missing roles inherit the base args unchanged.
+    An omitted config or missing role uses the shared CLI arguments with
+    the same role defaults as an empty override.
     """
     assert role in {"actor", "critic"}, f"Unsupported Megatron config role: {role}"
+
+    if megatron_config_path is None:
+        return _apply_megatron_role_overrides(base_args, {}, role)
 
     with open(megatron_config_path) as f:
         raw_config = yaml.safe_load(f) or {}
