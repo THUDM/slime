@@ -1,5 +1,26 @@
+diff --git a/slime/backends/fsdp_utils/update_weight_utils.py b/slime/backends/fsdp_utils/update_weight_utils.py
+index 4c0ce54..9ef66a0 100644
+--- a/slime/backends/fsdp_utils/update_weight_utils.py
++++ b/slime/backends/fsdp_utils/update_weight_utils.py
+@@ -18,6 +18,7 @@ except ImportError:
+ from sglang.srt.utils import MultiprocessingSerializer
+
+ from slime.utils.distributed_utils import init_process_group
++from slime.utils.http_utils import _wrap_ipv6
+
+
+ try:
+@@ -212,7 +213,7 @@ class UpdateWeightFromDistributed(UpdateWeight):
+             ]
+             self._model_update_groups = init_process_group(
+                 backend="nccl",
+-                init_method=f"tcp://{master_address}:{master_port}",
++                init_method=f"tcp://{_wrap_ipv6(master_address)}:{master_port}",
+                 world_size=world_size,
+                 rank=0,
+                 group_name=self._group_name,
 diff --git a/slime/backends/megatron_utils/__init__.py b/slime/backends/megatron_utils/__init__.py
-index a4666fbe..2a07086a 100644
+index a4666fb..2a07086 100644
 --- a/slime/backends/megatron_utils/__init__.py
 +++ b/slime/backends/megatron_utils/__init__.py
 @@ -21,21 +21,35 @@ except ImportError:
@@ -51,25 +72,8 @@ index a4666fbe..2a07086a 100644
  except ImportError:
      pass
  
-diff --git a/slime/backends/fsdp_utils/update_weight_utils.py b/slime/backends/fsdp_utils/update_weight_utils.py
-index 4c0ce5478..9ef66a02c 100644
---- a/slime/backends/fsdp_utils/update_weight_utils.py
-+++ b/slime/backends/fsdp_utils/update_weight_utils.py
-@@ -18,6 +18,7 @@ except ImportError:
- from sglang.srt.utils import MultiprocessingSerializer
-
- from slime.utils.distributed_utils import init_process_group
-+from slime.utils.http_utils import _wrap_ipv6
-
-
- try:
-@@ -214,3 +215,3 @@ class UpdateWeightFromDistributed(UpdateWeight):
-                 backend="nccl",
--                init_method=f"tcp://{master_address}:{master_port}",
-+                init_method=f"tcp://{_wrap_ipv6(master_address)}:{master_port}",
-                 world_size=world_size,
 diff --git a/slime/backends/megatron_utils/actor.py b/slime/backends/megatron_utils/actor.py
-index 7bc4f910..a00c83c51 100644
+index 7bc4f91..a00c83c 100644
 --- a/slime/backends/megatron_utils/actor.py
 +++ b/slime/backends/megatron_utils/actor.py
 @@ -8,6 +8,10 @@ from contextlib import nullcontext
@@ -84,11 +88,11 @@ index 7bc4f910..a00c83c51 100644
  from ray.actor import ActorHandle
  from torch_memory_saver import torch_memory_saver
 @@ -17,6 +21,7 @@ from slime.ray.train_actor import TrainRayActor
- from slime.observability import train_data_utils, train_metric_utils
+ from slime.utils import train_dump_utils
  from slime.utils.data import process_rollout_data
  from slime.utils.distributed_utils import get_gloo_group, init_process_group
 +from slime.utils.http_utils import _wrap_ipv6
- from slime.observability.logging_utils import init_tracking
+ from slime.utils.logging_utils import init_tracking
  from slime.utils.memory_utils import clear_memory, print_memory
  from slime.utils.misc import Box
 @@ -55,6 +60,8 @@ class MegatronTrainRayActor(TrainRayActor):
@@ -100,7 +104,7 @@ index 7bc4f910..a00c83c51 100644
  
          if is_megatron_main_rank():
              init_tracking(args, primary=False)
-@@ -596,8 +603,12 @@ class MegatronTrainRayActor(TrainRayActor):
+@@ -596,9 +603,13 @@ class MegatronTrainRayActor(TrainRayActor):
  
          group_name = "actor_critic"
          world_size = 2
@@ -110,13 +114,14 @@ index 7bc4f910..a00c83c51 100644
 +            backend = "nccl"
          self._actor_critic_groups = init_process_group(
 -            backend="nccl",
-+            backend=backend,
 -            init_method=f"tcp://{master_address}:{master_port}",
++            backend=backend,
 +            init_method=f"tcp://{_wrap_ipv6(master_address)}:{master_port}",
              world_size=world_size,
              rank=0 if self.role == "actor" else 1,
+             group_name=group_name,
 diff --git a/slime/backends/megatron_utils/megatron_to_hf/__init__.py b/slime/backends/megatron_utils/megatron_to_hf/__init__.py
-index 84ff899a..a0e2e43c 100644
+index 84ff899..a0e2e43 100644
 --- a/slime/backends/megatron_utils/megatron_to_hf/__init__.py
 +++ b/slime/backends/megatron_utils/megatron_to_hf/__init__.py
 @@ -7,7 +7,7 @@ from .processors import quantize_params, remove_padding
@@ -142,7 +147,7 @@ index 84ff899a..a0e2e43c 100644
  
 diff --git a/slime/backends/megatron_utils/megatron_to_hf/qwen3_vl.py b/slime/backends/megatron_utils/megatron_to_hf/qwen3_vl.py
 new file mode 100644
-index 00000000..5a3aa56d
+index 0000000..5a3aa56
 --- /dev/null
 +++ b/slime/backends/megatron_utils/megatron_to_hf/qwen3_vl.py
 @@ -0,0 +1,133 @@
@@ -280,7 +285,7 @@ index 00000000..5a3aa56d
 +    else:
 +        return hf_name_param
 diff --git a/slime/backends/megatron_utils/model_provider.py b/slime/backends/megatron_utils/model_provider.py
-index 8174c7ac..1f1c0e09 100644
+index 8174c7a..1f1c0e0 100644
 --- a/slime/backends/megatron_utils/model_provider.py
 +++ b/slime/backends/megatron_utils/model_provider.py
 @@ -17,7 +17,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
@@ -390,7 +395,7 @@ index 8174c7ac..1f1c0e09 100644
          return provider.provide
  
 diff --git a/slime/backends/megatron_utils/update_weight/common.py b/slime/backends/megatron_utils/update_weight/common.py
-index a2e4e129..ce40b446 100644
+index a2e4e12..ce40b44 100644
 --- a/slime/backends/megatron_utils/update_weight/common.py
 +++ b/slime/backends/megatron_utils/update_weight/common.py
 @@ -10,7 +10,7 @@ from megatron.core.transformer.transformer_layer import get_transformer_layer_of
@@ -421,7 +426,7 @@ index a2e4e129..ce40b446 100644
              if "linear_fc2.weight" in info.name:
                  if partition_dim == 0:
 diff --git a/slime/backends/megatron_utils/update_weight/update_weight_from_distributed.py b/slime/backends/megatron_utils/update_weight/update_weight_from_distributed.py
-index a8e50e0e..4ae469727 100644
+index a8e50e0..4ae4697 100644
 --- a/slime/backends/megatron_utils/update_weight/update_weight_from_distributed.py
 +++ b/slime/backends/megatron_utils/update_weight/update_weight_from_distributed.py
 @@ -12,6 +12,8 @@ from ray.actor import ActorHandle
@@ -441,7 +446,7 @@ index a8e50e0e..4ae469727 100644
      refs = [
          engine.init_weights_update_group.remote(
              master_address,
-@@ -260,12 +263,12 @@ def connect_rollout_engines_from_distributed(
+@@ -260,13 +263,13 @@ def connect_rollout_engines_from_distributed(
              i * args.rollout_num_gpus_per_engine + 1,
              world_size,
              group_name,
@@ -452,13 +457,14 @@ index a8e50e0e..4ae469727 100644
      ]
      model_update_groups = init_process_group(
 -        backend="nccl",
-+        backend=backend,
 -        init_method=f"tcp://{master_address}:{master_port}",
++        backend=backend,
 +        init_method=f"tcp://{_wrap_ipv6(master_address)}:{master_port}",
          world_size=world_size,
          rank=0,
+         group_name=group_name,
 diff --git a/slime/backends/sglang_utils/sglang_engine.py b/slime/backends/sglang_utils/sglang_engine.py
-index af0f5620..03ded2c8 100644
+index af0f562..03ded2c 100644
 --- a/slime/backends/sglang_utils/sglang_engine.py
 +++ b/slime/backends/sglang_utils/sglang_engine.py
 @@ -15,6 +15,7 @@ from urllib3.exceptions import NewConnectionError
@@ -482,7 +488,7 @@ index af0f5620..03ded2c8 100644
          return physical_gpu_id  # no remapping
      # CUDA_VISIBLE_DEVICES can be like "4,5,6,7"
 diff --git a/slime/ray/actor_group.py b/slime/ray/actor_group.py
-index 4cac07a2..098bdf92 100644
+index 4cac07a..098bdf9 100644
 --- a/slime/ray/actor_group.py
 +++ b/slime/ray/actor_group.py
 @@ -5,6 +5,7 @@ from ray.util.placement_group import PlacementGroup
@@ -517,7 +523,7 @@ index 4cac07a2..098bdf92 100644
              if rank == 0:
                  master_addr, master_port = ray.get(actor.get_master_addr_and_port.remote())
 diff --git a/slime/ray/placement_group.py b/slime/ray/placement_group.py
-index eb232b16..963b4071 100644
+index eb232b1..963b407 100644
 --- a/slime/ray/placement_group.py
 +++ b/slime/ray/placement_group.py
 @@ -4,6 +4,7 @@ import socket
@@ -583,17 +589,17 @@ index eb232b16..963b4071 100644
  
      # calculate num_rollout from num_epoch
 diff --git a/slime/ray/rollout.py b/slime/ray/rollout.py
-index 75cb053c..c54a3854 100644
+index 75cb053..e16d835 100644
 --- a/slime/ray/rollout.py
 +++ b/slime/ray/rollout.py
-@@ -28,6 +28,7 @@ from slime.observability.metric_utils import (
- from slime.utils.misc import Box, group_by, load_function
- from slime.utils.seqlen_balancing import get_seqlen_balanced_partitions
- from slime.utils.types import Sample
+@@ -15,6 +15,7 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_
+ from slime.backends.sglang_utils.sglang_engine import SGLangEngine
+ from slime.rollout.base_types import call_rollout_fn
+ from slime.utils import logging_utils
 +from slime.utils.common import is_npu
- 
- from slime.observability.metric_utils import has_repetition
- from .utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, Lock
+ from slime.utils.health_monitor import RolloutHealthMonitor
+ from slime.utils.http_utils import _wrap_ipv6, find_available_port, get_host_info, init_http_client
+ from slime.utils.logging_utils import configure_logger, init_tracking
 @@ -76,7 +77,8 @@ class RolloutManager:
              self.all_rollout_engines = [None] * num_engines
          self.num_new_engines = init_rollout_engines(args, pg, self.all_rollout_engines)
@@ -626,39 +632,41 @@ index 75cb053c..c54a3854 100644
  
          rollout_engines.append((i, rollout_engine))
 diff --git a/slime/ray/train_actor.py b/slime/ray/train_actor.py
-index 2e900ca5..d0a25583 100644
+index 2e900ca..34f8d6e 100644
 --- a/slime/ray/train_actor.py
 +++ b/slime/ray/train_actor.py
-@@ -13,16 +13,23 @@ from slime.ray.ray_actor import RayActor
- from slime.utils.distributed_utils import init_gloo_group
- from slime.observability.logging_utils import configure_logger
- from slime.utils.memory_utils import clear_memory, print_memory
-+from slime.utils.common import is_npu
+@@ -9,6 +9,7 @@ import torch
+ import torch.distributed as dist
  
- logger = logging.getLogger(__name__)
+ import slime.utils.eval_config
++from slime.utils.common import is_npu
+ from slime.ray.ray_actor import RayActor
+ from slime.utils.distributed_utils import init_gloo_group
+ from slime.utils.logging_utils import configure_logger
+@@ -18,11 +19,16 @@ logger = logging.getLogger(__name__)
  
  
  def get_local_gpu_id():
 -    cvd = os.environ.get("CUDA_VISIBLE_DEVICES", None)
+-    if cvd is None:
+-        return ray.get_gpu_ids()[0]
 +    if is_npu():
 +        env_var = "ASCEND_RT_VISIBLE_DEVICES"
 +        device_ids = ray.get_runtime_context().get_accelerator_ids()["NPU"]
-+    else:
-+        env_var = "CUDA_VISIBLE_DEVICES"
-+        device_ids = ray.get_gpu_ids()
-+    cvd = os.environ.get(env_var, None)
-     if cvd is None:
--        return ray.get_gpu_ids()[0]
-+        return device_ids[0]
      else:
 -        return cvd.split(",").index(str(ray.get_gpu_ids()[0]))
-+        return cvd.split(",").index(str(device_ids[0]))
++        env_var = "CUDA_VISIBLE_DEVICES"
++        device_ids = ray.get_gpu_ids()
++    visible_devices = os.environ.get(env_var)
++    if visible_devices is None:
++        return device_ids[0]
++    return visible_devices.split(",").index(str(device_ids[0]))
  
  
  class TrainRayActor(RayActor):
 diff --git a/slime/utils/common.py b/slime/utils/common.py
 new file mode 100644
-index 00000000..60ee5b5c
+index 0000000..60ee5b5
 --- /dev/null
 +++ b/slime/utils/common.py
 @@ -0,0 +1,12 @@
@@ -675,7 +683,7 @@ index 00000000..60ee5b5c
 +
 +    return True
 diff --git a/slime/utils/external_utils/command_utils.py b/slime/utils/external_utils/command_utils.py
-index 9f51ecdf..d4b47eca 100644
+index 9f51ecd..bfe45a1 100644
 --- a/slime/utils/external_utils/command_utils.py
 +++ b/slime/utils/external_utils/command_utils.py
 @@ -184,6 +184,107 @@ def execute_train(
@@ -787,7 +795,7 @@ index 9f51ecdf..d4b47eca 100644
  def _parse_extra_env_vars(text: str):
      try:
 diff --git a/slime/utils/memory_utils.py b/slime/utils/memory_utils.py
-index c12f3cd0..89078266 100644
+index c12f3cd..8907826 100644
 --- a/slime/utils/memory_utils.py
 +++ b/slime/utils/memory_utils.py
 @@ -3,6 +3,7 @@ import logging
@@ -823,7 +831,7 @@ index c12f3cd0..89078266 100644
          "total_GB": _byte_to_gb(total),
 diff --git a/slime_plugins/patch/critic_patch.py b/slime_plugins/patch/critic_patch.py
 new file mode 100644
-index 00000000..1f4e1bc6
+index 0000000..1f4e1bc
 --- /dev/null
 +++ b/slime_plugins/patch/critic_patch.py
 @@ -0,0 +1,94 @@
@@ -924,7 +932,7 @@ index 00000000..1f4e1bc6
 \ No newline at end of file
 diff --git a/slime_plugins/patch/mbridge_patch.py b/slime_plugins/patch/mbridge_patch.py
 new file mode 100644
-index 00000000..606fff9b
+index 0000000..606fff9
 --- /dev/null
 +++ b/slime_plugins/patch/mbridge_patch.py
 @@ -0,0 +1,25 @@
@@ -954,15 +962,17 @@ index 00000000..606fff9b
 +except ImportError:
 +    pass
 diff --git a/train.py b/train.py
-index 01883c47..18faa6d2 100644
+index 01883c4..60f9e6b 100644
 --- a/train.py
 +++ b/train.py
-@@ -1,5 +1,7 @@
+@@ -1,5 +1,10 @@
  import ray
--
+
 +from slime.utils.common import is_npu
++
 +if is_npu():
 +    import mindspeed.megatron_adaptor
++
  from slime.ray.placement_group import create_placement_groups, create_rollout_manager, create_training_models
  from slime.utils.arguments import parse_args
- from slime.observability.logging_utils import configure_logger, init_tracking
+ from slime.utils.logging_utils import configure_logger, init_tracking
