@@ -150,7 +150,7 @@ index 77b47df9..165480fa 100644
      ## Part 3: Prefill-only. This part will be assigned in python/sglang/srt/layers/logits_processor.py::LogitsProcessor
      # The logprobs of input tokens.        shape: [#token]
 diff --git a/python/sglang/srt/layers/logprob_processor.py b/python/sglang/srt/layers/logprob_processor.py
-index 9d5690a7..831e3fd9 100644
+index 9d5690a7..101e70c6 100644
 --- a/python/sglang/srt/layers/logprob_processor.py
 +++ b/python/sglang/srt/layers/logprob_processor.py
 @@ -1,5 +1,7 @@
@@ -177,7 +177,7 @@ index 9d5690a7..831e3fd9 100644
      if batch.sampling_info.is_all_greedy or envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get():
          gathered_logprobs = torch.nn.functional.log_softmax(gathered_logits, dim=-1)
      else:
-@@ -431,6 +435,92 @@ def compute_spec_logprobs(
+@@ -431,6 +435,93 @@ def compute_spec_logprobs(
          1, accepted_token_ids.long().view(-1, 1)
      ).view(bs, max_accept)
 
@@ -247,6 +247,7 @@ index 9d5690a7..831e3fd9 100644
 +                # matching the trainer which also force-keeps the target token,
 +                # so these tokens stay finite and on-policy.
 +                force_keep_token_ids=accepted_token_ids.long(),
++                base_logprobs=gathered_logprobs,
 +            )
 +            if renorm_logprobs is not None:
 +                idx = torch.arange(bs * max_accept, device=device)
@@ -271,7 +272,7 @@ index 9d5690a7..831e3fd9 100644
          top_logprobs_nums_expanded = [
              num for num in batch.top_logprobs_nums for _ in range(max_accept)
 diff --git a/python/sglang/srt/layers/sampler.py b/python/sglang/srt/layers/sampler.py
-index c1dae6ef..753f608c 100644
+index c1dae6ef..623fde6f 100644
 --- a/python/sglang/srt/layers/sampler.py
 +++ b/python/sglang/srt/layers/sampler.py
 @@ -20,6 +20,7 @@ from sglang.srt.layers.logprob_processor import (
@@ -313,7 +314,7 @@ index c1dae6ef..753f608c 100644
                  batch_next_token_ids, sampling_mask_capture = self._sample_from_probs(
                      probs,
                      sampling_info,
-@@ -273,16 +284,44 @@ class Sampler(nn.Module):
+@@ -273,16 +284,45 @@ class Sampler(nn.Module):
                      simple_sampling_case,
                  )
                  if return_logprob and not SGLANG_RETURN_ORIGINAL_LOGPROB:
@@ -342,6 +343,7 @@ index c1dae6ef..753f608c 100644
 +                            need_min_p_sampling=sampling_info.need_min_p_sampling,
 +                            request_mask=sampling_info.return_top_p_token_ids,
 +                            force_keep_token_ids=batch_next_token_ids,
++                            base_logprobs=logprobs_via_logsoftmax_kernel,
 +                        )
 +                    if top_p_logprobs is not None:
 +                        logprobs = top_p_logprobs
@@ -363,7 +365,7 @@ index c1dae6ef..753f608c 100644
              logprob_result = self.output_logprob_processor.compute_logprobs(
                  logprobs,
                  top_logprobs_nums,
-@@ -649,6 +688,7 @@ class Sampler(nn.Module):
+@@ -649,6 +689,7 @@ class Sampler(nn.Module):
 
      def _forward_ascend_backend(
          self,
@@ -371,7 +373,7 @@ index c1dae6ef..753f608c 100644
          logits: torch.Tensor,
          sampling_info: SamplingBatchInfo,
          simple_sampling_case: bool,
-@@ -665,6 +705,15 @@ class Sampler(nn.Module):
+@@ -665,6 +706,15 @@ class Sampler(nn.Module):
              when return_logprob is False or SGLANG_RETURN_ORIGINAL_LOGPROB is set.
          """
          logits.div_(sampling_info.temperatures)
@@ -387,7 +389,7 @@ index c1dae6ef..753f608c 100644
          batch_next_token_ids = self._sample_from_logits(
              logits, sampling_info, simple_sampling_case, positions
          )
-@@ -673,6 +722,51 @@ class Sampler(nn.Module):
+@@ -673,6 +723,51 @@ class Sampler(nn.Module):
              logprobs = torch.log_softmax(logits, dim=-1)
          return batch_next_token_ids, logprobs
 
@@ -441,10 +443,10 @@ index c1dae6ef..753f608c 100644
      ):
 diff --git a/python/sglang/srt/layers/utils/top_p.py b/python/sglang/srt/layers/utils/top_p.py
 new file mode 100644
-index 00000000..9665cef9
+index 00000000..a693d92b
 --- /dev/null
 +++ b/python/sglang/srt/layers/utils/top_p.py
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,137 @@
 +from typing import List, Optional
 +
 +import torch
@@ -501,6 +503,7 @@ index 00000000..9665cef9
 +    need_min_p_sampling: bool,
 +    request_mask: torch.Tensor,
 +    force_keep_token_ids: Optional[torch.Tensor] = None,
++    base_logprobs: Optional[torch.Tensor] = None,
 +) -> Optional[torch.Tensor]:
 +    rows = _top_p_filter_rows(
 +        top_ks, top_ps, min_ps, need_top_p_sampling, need_min_p_sampling, request_mask
@@ -529,7 +532,11 @@ index 00000000..9665cef9
 +
 +    kept_probs = probs * keep_vocab
 +    kept_probs = kept_probs / kept_probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-+    return torch.where(rows.view(-1, 1), torch.log(kept_probs), torch.log(probs))
++    # A peer requesting replay must not change the logprob kernel or
++    # temperature semantics of rows outside the replay mask.
++    if base_logprobs is None:
++        base_logprobs = torch.log(probs)
++    return torch.where(rows.view(-1, 1), torch.log(kept_probs), base_logprobs)
 +
 +
 +def get_top_p_token_ids_from_probs(
