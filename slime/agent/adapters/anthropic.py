@@ -193,10 +193,10 @@ def _build_reply_parts(
     if not blocks:
         blocks.append({"type": "text", "text": ""})
 
-    if parsed.tool_uses:
-        stop_reason = "tool_use"
-    elif finish == "length":
+    if finish == "length":
         stop_reason = "max_tokens"
+    elif parsed.tool_uses:
+        stop_reason = "tool_use"
     else:
         stop_reason = "end_turn"
 

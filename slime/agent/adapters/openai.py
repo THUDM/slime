@@ -272,10 +272,10 @@ def _build_reply_parts(parsed: ParsedModelOutput, finish: str) -> tuple[dict[str
         wire_message["tool_calls"] = wire_tool_calls[:1]
         manager_message["tool_calls"] = manager_tool_calls[:1]
 
-    if parsed.tool_uses:
-        wire_finish = "tool_calls"
-    elif finish == "length":
+    if finish == "length":
         wire_finish = "length"
+    elif parsed.tool_uses:
+        wire_finish = "tool_calls"
     else:
         wire_finish = "stop"
 
