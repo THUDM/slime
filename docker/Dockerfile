@@ -168,7 +168,7 @@ ARG ENABLE_SGLANG_PATCH=1
 COPY docker/patch/${PATCH_VERSION}/sglang*.patch /sgl-workspace/sglang/
 RUN if [ "$ENABLE_SGLANG_PATCH" = "1" ]; then \
   cd /sgl-workspace/sglang && \
-  for patch in sglang.patch sglang-top_p.patch sglang-release_hicache.patch sglang-pull_weights.patch sglang-deterministic.patch sglang-radio_layerscale.patch sglang-nemotron-multi-image.patch; do \
+  for patch in sglang.patch sglang-top_p.patch sglang-release_hicache.patch sglang-pull_weights.patch sglang-deterministic.patch sglang-radio_layerscale.patch sglang-nemotron-multi-image.patch sglang-qwen-image-placeholder.patch; do \
     if [ ! -f "$patch" ]; then \
       if [ "$patch" = "sglang.patch" ]; then \
         echo "Required patch is missing: $patch" >&2; \
