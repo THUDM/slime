@@ -18,7 +18,9 @@ HTTP request instead of using server-wide abort.
 
 Request cancellation only preserves metadata received before disconnect.
 SGLang emits top-p and routed-expert replay data on its terminal chunk, so use
-server abort when those features must survive a partial rollout.
+server abort when those features must survive a partial rollout. When
+resuming a sample with top-p replay, keep the saved prefix until the new
+tokens have replay data too.
 
 The outer rollout loop (semaphore, dp_rank balancing, abort orchestration,
 partial-rollout buffer hand-off) is still owned by ``sglang_rollout``; this
@@ -139,6 +141,19 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
                     update = stream.add(chunk)
                     last_meta_info = update.meta_info
 
+                    # SGLang may send all top-p rows in the final chunk. Until then
+                    # only the accumulator can hold the suffix without invalidating
+                    # the saved prefix's offsets. Per-chunk replay can append as usual.
+                    if base_top_p_token_offsets is not None and sample.response_length == base_response_length:
+                        if stream.output_length and not update.has_top_p_metadata:
+                            if last_meta_info.get("finish_reason"):
+                                raise ValueError("Resumed stream ended without a top-p snapshot.")
+                            if state.aborted:
+                                break
+                            continue
+                        if len(update.tokens) != stream.output_length:
+                            raise ValueError("Resumed stream needs a top-p snapshot covering all pending tokens.")
+
                     if update.replace_call_state:
                         sample.tokens = list(base_tokens)
                         sample.response = base_response
@@ -165,12 +180,14 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
             if last_meta_info.get("finish_reason"):
                 span.update(build_sglang_meta_trace_attrs(last_meta_info))
     finally:
-        sample.response = base_response + stream.response_text(
-            lambda token_ids: state.tokenizer.decode(
-                token_ids,
-                skip_special_tokens=sampling_params.get("skip_special_tokens", True),
+        # Cancellation before a replay snapshot must not publish uncommitted text.
+        if base_top_p_token_offsets is None or sample.response_length == base_response_length + stream.output_length:
+            sample.response = base_response + stream.response_text(
+                lambda token_ids: state.tokenizer.decode(
+                    token_ids,
+                    skip_special_tokens=sampling_params.get("skip_special_tokens", True),
+                )
             )
-        )
 
     if state.aborted and not last_meta_info.get("finish_reason"):
         sample.status = Sample.Status.ABORTED

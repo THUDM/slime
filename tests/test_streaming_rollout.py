@@ -187,6 +187,88 @@ def _http_stream(*chunks, lines=None, expected_payload=None, on_close=None):
     return stream
 
 
+def _partial_top_p_sample():
+    sample = Sample(prompt="hello", tokens=[1, 2])
+    sample.append_response_tokens(
+        _streaming_args(),
+        tokens=[11, 12],
+        log_probs=[-0.1, -0.2],
+        trainable=True,
+        text="ab",
+        meta_info={
+            "finish_reason": {"type": "abort"},
+            "top_p_token_ids": _b64_int32([11, 21, 12]),
+            "top_p_token_offsets": _b64_int32([0, 2, 3]),
+        },
+    )
+    return sample
+
+
+@pytest.mark.parametrize("incremental", [True, False], ids=["incremental", "cumulative"])
+@pytest.mark.parametrize("empty_final", [True, False], ids=["empty-final", "last-token"])
+def test_resume_with_terminal_top_p_snapshot(monkeypatch, incremental, empty_final):
+    args = _streaming_args()
+    args.partial_rollout = args.mask_offpolicy_in_partial_rollout = True
+    args.sglang_incremental_streaming_output = incremental
+    sample = _partial_top_p_sample()
+    pairs = [[-0.3, 13, None], [-0.4, 14, None]]
+    chunks = [_chunk("c", pairs[:1], 1), _chunk("d" if incremental else "cd", pairs[1:] if incremental else pairs, 2)]
+    if empty_final:
+        chunks.append(_chunk("" if incremental else "cd", [] if incremental else pairs, 2))
+    chunks[-1]["meta_info"].update(
+        finish_reason={"type": "stop"},
+        top_p_token_ids=_b64_int32([13, 14, 24]),
+        top_p_token_offsets=_b64_int32([0, 1, 3]),
+    )
+    _patch_streaming(
+        monkeypatch, _generation_state(), _http_stream(*chunks, expected_payload={"input_ids": [1, 2, 11, 12]})
+    )
+    monkeypatch.setattr(streaming, "_prepare_prompt_ids", sglang_rollout._prepare_prompt_ids)
+    params = {"max_new_tokens": 4, "top_p": 0.9, "custom_params": {"return_top_p_token_ids": True}}
+    result = asyncio.run(sglang_rollout.generate_and_rm(args, sample, params))
+
+    assert result.status == Sample.Status.COMPLETED
+    assert result.response == "abcd"
+    assert result.tokens == [1, 2, 11, 12, 13, 14]
+    assert result.loss_mask == [0, 0, 1, 1]
+    assert result.rollout_log_probs == [-0.1, -0.2, -0.3, -0.4]
+    assert result.rollout_top_p_token_ids.tolist() == [11, 21, 12, 13, 14, 24]
+    assert result.rollout_top_p_token_offsets.tolist() == [0, 2, 3, 4, 6]
+
+
+def test_resume_cancelled_before_top_p_snapshot_keeps_replayable_prefix(monkeypatch):
+    state = _generation_state()
+    sample = _partial_top_p_sample()
+
+    async def lines():
+        yield "data: " + json.dumps(_chunk("c", [[-0.3, 13, None]], 1))
+        raise asyncio.CancelledError
+
+    _patch_streaming(monkeypatch, state, _http_stream(lines=lines))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(streaming.generate_streaming(_streaming_args(), sample, {"max_new_tokens": 4}))
+
+    assert sample.response == "ab"
+    assert sample.tokens == [1, 2, 11, 12]
+    assert sample.rollout_log_probs == [-0.1, -0.2]
+    assert sample.rollout_top_p_token_offsets.tolist() == [0, 2, 3]
+    assert sample.status == Sample.Status.ABORTED
+
+
+@pytest.mark.parametrize("partial", [False, True], ids=["missing", "last-token-only"])
+def test_resume_rejects_incomplete_top_p_snapshot(monkeypatch, partial):
+    first = _chunk("c", [[-0.3, 13, None]], 1)
+    last = _chunk("d", [[-0.4, 14, None]], 2, finish_reason={"type": "stop"})
+    if partial:
+        last["meta_info"].update(top_p_token_ids=[14], top_p_token_offsets=[0, 1])
+    _patch_streaming(monkeypatch, _generation_state(), _http_stream(first, last))
+    sample = _partial_top_p_sample()
+    with pytest.raises(ValueError, match="top-p snapshot"):
+        asyncio.run(streaming.generate_streaming(_streaming_args(), sample, {"max_new_tokens": 4}))
+    assert sample.tokens == [1, 2, 11, 12]
+    assert sample.response == "ab"
+
+
 def test_streaming_generate_selects_request_abort():
     assert streaming.generate_streaming.abort_mode == "request"
 

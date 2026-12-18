@@ -38,6 +38,12 @@ class SGLangStreamUpdate:
     log_probs: list[float]
     meta_info: dict[str, Any]
 
+    @property
+    def has_top_p_metadata(self) -> bool:
+        return any(
+            self.meta_info.get(key) is not None for key in (*_TOP_P_TOKEN_ID_META_KEYS, *_TOP_P_TOKEN_OFFSET_META_KEYS)
+        )
+
 
 @dataclass
 class SGLangStreamAccumulator:
