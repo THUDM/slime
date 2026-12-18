@@ -124,6 +124,18 @@ def test_on_policy_correction_zero_and_tiny_tails_finite():
     assert torch.isfinite(correction).all() and torch.isfinite(p.grad).all()
 
 
+@pytest.mark.parametrize("token_id", [-1, 12])
+def test_topk_replay_rejects_out_of_vocab_ids(token_id, monkeypatch):
+    from megatron.core import mpu
+    from slime.backends.megatron_utils.loss import get_score_centering_terms
+
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_group", lambda: None, raising=False)
+    batch = make_batch()
+    batch["rollout_topk_token_ids"][1][-1, -1] = token_id
+    with pytest.raises(ValueError, match="outside the model vocabulary"):
+        get_score_centering_terms(args(), batch, torch.randn(1, 16, 12))
+
+
 def make_batch():
     torch.manual_seed(8)
     total, response = [8, 8], [3, 2]
