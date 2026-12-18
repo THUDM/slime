@@ -177,6 +177,74 @@ def test_is_correct_minerva_takes_last_answer_match():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("solution_str", "gt", "expected_correct", "expected_pred"),
+    [
+        ("Reasoning...\n\nAnswer: 16", "16", True, "16"),
+        ("Reasoning...\n\n**Answer:** 16", "16", True, "16"),
+        ("Reasoning...\n\n**answer :** 16", "16", True, "16"),
+        ("Reasoning...\n\n**Answer:**\n\n16", "16", True, "16"),
+        ("Reasoning...\n\n**Answer**: 16", "16", True, "16"),
+        ("Reasoning...\n\n**Answer:** 15", "16", False, "15"),
+        ("The answer is \\boxed{16}\n\n**Answer:**", "16", False, "[INVALID]"),
+    ],
+)
+def test_is_correct_minerva_bold_answer_label(solution_str, gt, expected_correct, expected_pred):
+    """A bold Markdown label must not leak its closing ``**`` into the
+    extracted answer (``**Answer:** 16`` used to give ``**16``)."""
+    correct, pred = is_correct_minerva(solution_str, gt)
+    assert correct is expected_correct
+    assert pred == expected_pred
+    assert compute_score(solution_str, gt)["score"] == (1.0 if expected_correct else -1.0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("marker", ["*", "**"])
+@pytest.mark.parametrize("answer", ["42", "43"])
+def test_is_correct_minerva_markdown_sentence(marker, answer):
+    """Emphasis around the whole sentence keeps the last dollar-delimited answer."""
+    solution = f"{marker}Answer: ${answer}${marker}"
+    correct, pred = is_correct_minerva(solution, "42")
+    assert correct is (answer == "42")
+    assert pred == answer
+    assert compute_score(solution, "42")["score"] == (1.0 if answer == "42" else -1.0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("separator", ["", " "])
+@pytest.mark.parametrize("answer", ["42", "43"])
+def test_is_correct_minerva_markdown_answer(separator, answer):
+    """Bold answer content after a plain label is not an empty bold label."""
+    solution = f"Answer:{separator}**${answer}$**"
+    correct, pred = is_correct_minerva(solution, "42")
+    assert correct is (answer == "42")
+    assert pred == answer
+    assert compute_score(solution, "42")["score"] == (1.0 if answer == "42" else -1.0)
+
+
+@pytest.mark.unit
+def test_is_correct_minerva_mixed_markdown_sentence():
+    solution = "*Answer:**$42$***"
+    assert is_correct_minerva(solution, "42") == (True, "42")
+    assert compute_score(solution, "42")["score"] == 1.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("first", "last"), [("41", "42"), ("42", "43")])
+def test_is_correct_minerva_last_markdown_sentence(first, last):
+    solution = f"Answer: ${first}$\n**Answer: ${last}$**"
+    assert is_correct_minerva(solution, "42") == (last == "42", last)
+    assert compute_score(solution, "42")["score"] == (1.0 if last == "42" else -1.0)
+
+
+@pytest.mark.unit
+def test_is_correct_minerva_markdown_answer_with_angle_brackets():
+    solution = "Answer:**<span>$42$</span>**"
+    assert is_correct_minerva(solution, "42") == (True, "42")
+    assert compute_score(solution, "42")["score"] == 1.0
+
+
+@pytest.mark.unit
 def test_is_correct_minerva_no_answer_marker_is_invalid():
     """No ``Answer: ...`` in text → ``[INVALID]`` sentinel → mismatch."""
     correct, _ = is_correct_minerva("just a number 42", "42")
