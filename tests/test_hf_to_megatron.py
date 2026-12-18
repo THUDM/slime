@@ -436,6 +436,7 @@ def test_loader_scope_stays_explicit():
         "qwen3_5_moe",
         "qwen3_moe",
         "qwen3_next",
+        "qwen4_moe",
     }
 
 

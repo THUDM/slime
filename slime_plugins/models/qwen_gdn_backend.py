@@ -33,6 +33,14 @@ def get_chunk_gated_delta_rule(backend: str):
             raise ImportError("Qwen GDN backend 'fla' requires flash-linear-attention.") from exc
         return chunk_gated_delta_rule
 
+    if backend == "torch":
+        # Numerical reference: the transformers Qwen4 torch implementation.
+        # On CUDA the decorated function dispatches to FLA via the kernel hub;
+        # __wrapped__ is the pure torch chunked implementation.
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import torch_chunk_gated_delta_rule
+
+        return getattr(torch_chunk_gated_delta_rule, "__wrapped__", torch_chunk_gated_delta_rule)
+
     if backend == "flashqla":
         try:
             from flash_qla import chunk_gated_delta_rule

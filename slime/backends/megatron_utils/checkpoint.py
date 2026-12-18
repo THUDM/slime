@@ -173,6 +173,7 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
             # Megatron ae76c60e6 only restores optimizer / scheduler / data progress on request.
             **({"restore_training_state": optimizer is not None} if _load_supports_restore_training_state() else {}),
         )
+        _reload_hf_only_params(args, ddp_model)
         if getattr(args, "ckpt_step", None) is not None and not args.finetune and result[0] != args.ckpt_step:
             raise ValueError(
                 f"Model loaded step {result[0]}, but checkpoint restoration requires step {args.ckpt_step}. "
@@ -195,6 +196,25 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
             args=args,
             load_path=load_path,
         )
+
+
+def _reload_hf_only_params(args, ddp_model):
+    """Reload frozen parameters excluded from Megatron checkpoints from HF."""
+    hf_path = getattr(args, "hf_checkpoint", None)
+    if not hf_path:
+        return
+    from slime.backends.megatron_utils.hf_to_megatron import load_hf_weights
+    from slime.backends.megatron_utils.update_weight.common import named_params_and_buffers
+
+    names = {
+        name
+        for name, parameter in named_params_and_buffers(args, ddp_model)
+        if getattr(parameter, "_slime_reload_from_hf", False)
+    }
+    if not names:
+        return
+    logger.info("Reloading %d HF-only parameter(s) from %s after Megatron checkpoint load", len(names), hf_path)
+    load_hf_weights(args, ddp_model, hf_path, name_filter=names.__contains__)
 
 
 def _is_megatron_checkpoint(path: str | Path) -> bool:

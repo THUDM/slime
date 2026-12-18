@@ -923,6 +923,14 @@ jobs:
             },
             {
               "num_gpus": 0,
+              "test_file": "test_qwen4_moe_ops_ple.py"
+            },
+            {
+              "num_gpus": 0,
+              "test_file": "test_qwen4_moe_weights.py"
+            },
+            {
+              "num_gpus": 0,
               "test_file": "test_megatron_checkpoint.py"
             },
             {
