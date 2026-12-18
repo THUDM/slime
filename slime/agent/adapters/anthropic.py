@@ -138,7 +138,13 @@ def _translate_messages(msgs: list[dict], system: Any) -> list[dict]:
             translated.append(mo)
         elif role == "system":
             flush_results()
-            translated.append({"role": "system", "content": flatten_content(content)})
+            sys_text = flatten_content(content)
+            if translated and translated[-1]["role"] == "system":
+                if sys_text:
+                    prev = translated[-1]["content"]
+                    translated[-1]["content"] = f"{prev}\n\n{sys_text}" if prev else sys_text
+            else:
+                translated.append({"role": "system", "content": sys_text})
     flush_results()
     return translated
 
@@ -344,12 +350,15 @@ def _fold_mid_list_system_into_user(body_obj: dict) -> bool:
 
     changed = False
     TOMBSTONE: dict = {"__folded__": True}
+    forward_insert_offset: dict[int, int] = {}
     for i in system_idx:
         sys_msg = msgs[i]
         wrapped = _wrap(flatten_content(sys_msg.get("content")))
         target = None
         for j in range(i - 1, -1, -1):
             cand = msgs[j]
+            if isinstance(cand, dict) and cand.get("role") == "assistant":
+                break
             if isinstance(cand, dict) and cand.get("role") == "user":
                 target = cand
                 _promote_to_list(target).append(wrapped)
@@ -357,9 +366,13 @@ def _fold_mid_list_system_into_user(body_obj: dict) -> bool:
         if target is None:
             for j in range(i + 1, len(msgs)):
                 cand = msgs[j]
+                if isinstance(cand, dict) and cand.get("role") == "assistant":
+                    break
                 if isinstance(cand, dict) and cand.get("role") == "user":
                     target = cand
-                    _promote_to_list(target).insert(0, wrapped)
+                    insert_pos = forward_insert_offset.get(j, 0)
+                    _promote_to_list(target).insert(insert_pos, wrapped)
+                    forward_insert_offset[j] = insert_pos + 1
                     break
         if target is None:
             msgs[i] = {"role": "user", "content": [wrapped]}

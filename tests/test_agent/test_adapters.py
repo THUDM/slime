@@ -484,6 +484,59 @@ def test_mid_list_system_folds_into_user():
     assert any(b.get("text", "").startswith("<system-reminder>") for b in folded)
 
 
+def test_mid_list_system_does_not_cross_assistant_turn():
+    """Mid-conversation system messages after an assistant turn must attach forward
+    (or become a new user turn) instead of mutating an earlier user turn before
+    the assistant response (which breaks causal order and invalidates prefix cache)."""
+    body = {
+        "messages": [
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": [{"type": "text", "text": "a1"}]},
+            {"role": "system", "content": "rule 1"},
+            {"role": "system", "content": "rule 2"},
+            {"role": "user", "content": "u2"},
+        ]
+    }
+    changed = anthropic._fold_mid_list_system_into_user(body)
+    assert changed
+    assert [m["role"] for m in body["messages"]] == ["user", "assistant", "user"]
+    # Turn 1 prefix remains completely untouched.
+    assert body["messages"][0] == {"role": "user", "content": "u1"}
+    # Both reminders are prepended to u2 in original chronological order.
+    u2_texts = [b["text"] for b in body["messages"][2]["content"]]
+    assert "rule 1" in u2_texts[0]
+    assert "rule 2" in u2_texts[1]
+    assert u2_texts[2] == "u2"
+
+    # Trailing system message after assistant with no following user becomes a user turn.
+    trailing_body = {
+        "messages": [
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": [{"type": "text", "text": "a1"}]},
+            {"role": "system", "content": "trailing rule"},
+        ]
+    }
+    assert anthropic._fold_mid_list_system_into_user(trailing_body)
+    assert [m["role"] for m in trailing_body["messages"]] == ["user", "assistant", "user"]
+    assert trailing_body["messages"][0] == {"role": "user", "content": "u1"}
+    assert "trailing rule" in trailing_body["messages"][2]["content"][0]["text"]
+
+
+def test_anthropic_translate_merges_leading_system_with_top_level_system():
+    """Top-level system plus messages[0] role=system must merge into one leading system message."""
+    translated = anthropic._translate_messages(
+        [
+            {"role": "system", "content": "msg0 sys"},
+            {"role": "user", "content": "u1"},
+        ],
+        system="top sys",
+    )
+    assert translated == [
+        {"role": "system", "content": "top sys\n\nmsg0 sys"},
+        {"role": "user", "content": "u1"},
+    ]
+
+
 # ===========================================================================
 # §7 parsing helpers (slime.agent.parsing)
 # ===========================================================================
