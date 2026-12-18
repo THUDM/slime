@@ -271,7 +271,7 @@ index 9d5690a7..831e3fd9 100644
          top_logprobs_nums_expanded = [
              num for num in batch.top_logprobs_nums for _ in range(max_accept)
 diff --git a/python/sglang/srt/layers/sampler.py b/python/sglang/srt/layers/sampler.py
-index c1dae6ef..753f608c 100644
+index c1dae6ef..f5bb1fb1 100644
 --- a/python/sglang/srt/layers/sampler.py
 +++ b/python/sglang/srt/layers/sampler.py
 @@ -20,6 +20,7 @@ from sglang.srt.layers.logprob_processor import (
@@ -356,7 +356,7 @@ index c1dae6ef..753f608c 100644
          if return_logprob:
              if SGLANG_RETURN_ORIGINAL_LOGPROB:
                  logprobs = original_logprobs
-+            if sampling_info.return_top_p_log_probs is not None and bool(sampling_info.return_top_p_log_probs.any().item()):
++            if sampling_info.need_return_top_p_log_probs and sampling_info.return_top_p_log_probs is not None:
 +                if SGLANG_RETURN_ORIGINAL_LOGPROB or self.use_ascend_backend:
 +                    raise ValueError("Exact top-p score centering requires post-truncation sampler logprobs")
 +                attach_top_p_log_probs(logits_output, logprobs, batch_next_token_ids, sampling_info.return_top_p_log_probs)
@@ -946,10 +946,10 @@ index ed40ce36..3125c275 100644
          input_top_logprobs_val=next_pp_outputs["input_top_logprobs_val"],
          input_top_logprobs_idx=next_pp_outputs["input_top_logprobs_idx"],
 diff --git a/python/sglang/srt/sampling/sampling_batch_info.py b/python/sglang/srt/sampling/sampling_batch_info.py
-index 2472f76a..3a7ac4da 100644
+index 2472f76a..879ad154 100644
 --- a/python/sglang/srt/sampling/sampling_batch_info.py
 +++ b/python/sglang/srt/sampling/sampling_batch_info.py
-@@ -70,6 +70,12 @@ class SamplingBatchInfo:
+@@ -70,6 +70,18 @@ class SamplingBatchInfo:
 
      # Masking tensors for grammar-guided structured outputs
      vocab_size: int
@@ -958,11 +958,17 @@ index 2472f76a..3a7ac4da 100644
 +    return_top_p_token_ids: Optional[torch.Tensor] = None
 +    need_return_top_p_token_ids: bool = False
 +    return_top_p_log_probs: Optional[torch.Tensor] = None
++    # CPU-side mirror of return_top_p_log_probs: per-request flags plus the
++    # batch-level any(). The sampler guard reads need_return_top_p_log_probs
++    # instead of reducing the GPU tensor, which would force a stream
++    # synchronization on every decode step.
++    return_top_p_log_probs_cpu: Optional[List[bool]] = None
++    need_return_top_p_log_probs: bool = False
 +
      grammars: Optional[List[Optional[BaseGrammarObject]]] = None
      rids_int: Optional[torch.Tensor] = None
      bootstrap_room_ids_int: Optional[torch.Tensor] = None
-@@ -140,6 +146,29 @@ class SamplingBatchInfo:
+@@ -140,6 +152,30 @@ class SamplingBatchInfo:
              dtype=torch.float,
              pin_memory=_pin,
          ).to(device, non_blocking=True)
@@ -976,33 +982,36 @@ index 2472f76a..3a7ac4da 100644
 +        return_top_p_token_ids = torch.tensor(
 +            return_top_p_token_ids_cpu, dtype=torch.bool, device=device
 +        )
-+        return_top_p_log_probs = torch.tensor(
-+            [
-+                bool(
-+                    isinstance(r.sampling_params.custom_params, dict)
-+                    and r.sampling_params.custom_params.get(
-+                        "return_top_p_log_probs", False
-+                    )
++        return_top_p_log_probs_cpu = [
++            bool(
++                isinstance(r.sampling_params.custom_params, dict)
++                and r.sampling_params.custom_params.get(
++                    "return_top_p_log_probs", False
 +                )
-+                for r in reqs
-+            ],
++            )
++            for r in reqs
++        ]
++        return_top_p_log_probs = torch.tensor(
++            return_top_p_log_probs_cpu,
 +            dtype=torch.bool,
 +            device=device,
 +        )
          sampling_seed = (
              torch.tensor(
                  [
-@@ -258,6 +287,9 @@ class SamplingBatchInfo:
+@@ -258,6 +294,11 @@ class SamplingBatchInfo:
              npu_top_k_top_p_eligible=all(
                  1 <= r.sampling_params.top_k <= 1024 for r in reqs
              ),
 +            return_top_p_token_ids=return_top_p_token_ids,
 +            return_top_p_log_probs=return_top_p_log_probs,
++            return_top_p_log_probs_cpu=return_top_p_log_probs_cpu,
 +            need_return_top_p_token_ids=any(return_top_p_token_ids_cpu),
++            need_return_top_p_log_probs=any(return_top_p_log_probs_cpu),
              vocab_size=vocab_size,
              penalizer_orchestrator=penalizer_orchestrator,
              has_custom_logit_processor=has_custom_logit_processor,
-@@ -423,6 +455,8 @@ class SamplingBatchInfo:
+@@ -423,12 +464,22 @@ class SamplingBatchInfo:
              "top_ps",
              "top_ks",
              "min_ps",
@@ -1011,7 +1020,21 @@ index 2472f76a..3a7ac4da 100644
              "sampling_seed",
          ]:
              value = getattr(self, item, None)
-@@ -546,6 +580,8 @@ class SamplingBatchInfo:
+             if value is not None:
+                 setattr(self, item, value[keep_indices_device])
+
++        if self.return_top_p_log_probs_cpu is not None:
++            # Keep the CPU-side flags aligned with the filtered GPU tensor so
++            # the batch flag stays an exact any() over the surviving requests.
++            self.return_top_p_log_probs_cpu = [
++                self.return_top_p_log_probs_cpu[i] for i in keep_indices
++            ]
++            self.need_return_top_p_log_probs = any(self.return_top_p_log_probs_cpu)
++
+         if self.logit_bias is not None:
+             self.logit_bias = self.logit_bias[keep_indices_device]
+         if self.return_sampling_masks is not None:
+@@ -546,6 +597,8 @@ class SamplingBatchInfo:
              "top_ps",
              "top_ks",
              "min_ps",
@@ -1020,11 +1043,26 @@ index 2472f76a..3a7ac4da 100644
              "sampling_seed",
          ]:
              self_val = getattr(self, item, None)
-@@ -559,6 +595,7 @@ class SamplingBatchInfo:
+@@ -559,6 +612,22 @@ class SamplingBatchInfo:
          self.need_top_k_sampling |= other.need_top_k_sampling
          self.need_min_p_sampling |= other.need_min_p_sampling
          self.npu_top_k_top_p_eligible &= other.npu_top_k_top_p_eligible
 +        self.need_return_top_p_token_ids |= other.need_return_top_p_token_ids
++        self.need_return_top_p_log_probs |= other.need_return_top_p_log_probs
++        if (
++            self.return_top_p_log_probs_cpu is not None
++            or other.return_top_p_log_probs_cpu is not None
++        ):
++            # Mirror the tensor concatenation above for the CPU-side flags.
++            self.return_top_p_log_probs_cpu = (
++                self.return_top_p_log_probs_cpu
++                if self.return_top_p_log_probs_cpu is not None
++                else [False] * self_len
++            ) + (
++                other.return_top_p_log_probs_cpu
++                if other.return_top_p_log_probs_cpu is not None
++                else [False] * other_len
++            )
 
          self.adjusted_merge_batch(other)
 
@@ -1053,3 +1091,250 @@ index c31157ac..ca004907 100644
                  )
 
              if on_publish is not None:
+diff --git a/test/registered/unit/sampling/test_sampling_batch_info.py b/test/registered/unit/sampling/test_sampling_batch_info.py
+index cfcd9016..8dd2a840 100644
+--- a/test/registered/unit/sampling/test_sampling_batch_info.py
++++ b/test/registered/unit/sampling/test_sampling_batch_info.py
+@@ -854,5 +854,242 @@ class TestFromScheduleBatch(CustomTestCase):
+         self.assertEqual(len(info.custom_params), 2)
+
+
++# return_top_p_log_probs opt-in flags
++class TestTopPLogProbsFlags(CustomTestCase):
++    """Lifecycle of the per-request return_top_p_log_probs opt-in.
++
++    The sampler decides whether to attach top-p logprobs from a batch-level
++    flag, so the flag must stay an exact any() over the flags of the requests
++    currently in the batch. A stale True after the last opted-in request
++    finishes puts every surviving request on the top-p attachment path.
++    """
++
++    def setUp(self):
++        super().setUp()
++        self._exec_ns = SimpleNamespace(
++            deterministic=SimpleNamespace(enable_deterministic_inference=False),
++            features=SimpleNamespace(enable_custom_logit_processor=False),
++        )
++        exec_patch = patch(
++            "sglang.srt.sampling.sampling_batch_info.get_exec",
++            return_value=self._exec_ns,
++        )
++        exec_patch.start()
++        self.addCleanup(exec_patch.stop)
++
++    def _make_req(self, opt_in=False, explicit_false=False):
++        req = MagicMock()
++        req.sampling_params.temperature = 1.0
++        req.sampling_params.top_p = 1.0
++        req.sampling_params.top_k = 1
++        req.sampling_params.min_p = 0.0
++        req.sampling_params.frequency_penalty = 0.0
++        req.sampling_params.presence_penalty = 0.0
++        req.sampling_params.min_new_tokens = 0
++        req.sampling_params.logit_bias = None
++        req.sampling_params.sampling_seed = None
++        req.sampling_params.stop_token_ids = None
++        req.custom_logit_processor = None
++        req.tokenizer.additional_stop_token_ids = None
++        req.tokenizer.eos_token_id = 2
++        if opt_in:
++            req.sampling_params.custom_params = {"return_top_p_log_probs": True}
++        elif explicit_false:
++            req.sampling_params.custom_params = {"return_top_p_log_probs": False}
++        else:
++            req.sampling_params.custom_params = None
++        return req
++
++    def _make_info(self, reqs):
++        batch = MagicMock()
++        batch.reqs = list(reqs)
++        batch.device = DEVICE
++        return SamplingBatchInfo.from_schedule_batch(batch, VOCAB_SIZE)
++
++    def _assert_flags(self, info, expected):
++        self.assertEqual(info.need_return_top_p_log_probs, any(expected))
++        self.assertEqual(info.return_top_p_log_probs.tolist(), expected)
++        # The batch flag must equal the any() of the current positions.
++        self.assertEqual(
++            info.need_return_top_p_log_probs,
++            bool(info.return_top_p_log_probs.any()),
++        )
++
++    def test_normal_batch_flag_false_for_absent_and_explicit_false(self):
++        """Requests that did not opt in must leave the batch flag False."""
++        info = self._make_info(
++            [
++                self._make_req(),
++                self._make_req(explicit_false=True),
++                self._make_req(),
++            ]
++        )
++        self._assert_flags(info, [False, False, False])
++
++    def test_opt_in_request_sets_flag_and_row(self):
++        info = self._make_info([self._make_req(opt_in=True), self._make_req()])
++        self._assert_flags(info, [True, False])
++
++    def test_mixed_merge_both_directions(self):
++        """Merge keeps [self, other] row order; only opted-in rows stay flagged."""
++        normal_into_opted = self._make_info(
++            [self._make_req(opt_in=True), self._make_req()]
++        )
++        normal_into_opted.merge_batch(self._make_info([self._make_req()]))
++        self._assert_flags(normal_into_opted, [True, False, False])
++
++        opted_into_normal = self._make_info([self._make_req(), self._make_req()])
++        opted_into_normal.merge_batch(self._make_info([self._make_req(opt_in=True)]))
++        self._assert_flags(opted_into_normal, [False, False, True])
++
++    def test_last_opt_in_exit_clears_batch_flag(self):
++        """After the last opted-in request leaves, the batch flag must drop to False.
++
++        filter_batch must recompute the flag: keeping the pre-filter value
++        leaves it True while every surviving request opted out.
++        """
++        info = self._make_info(
++            [self._make_req(opt_in=True), self._make_req(), self._make_req()]
++        )
++        self._assert_flags(info, [True, False, False])
++
++        # Reorder survivors [C, A, B]; the flag follows the surviving opt-in row.
++        info.filter_batch([2, 0, 1], torch.tensor([2, 0, 1]))
++        self._assert_flags(info, [False, True, False])
++
++        # Remove the opted-in request; the flag must drop to False.
++        info.filter_batch([0, 2], torch.tensor([0, 2]))
++        self._assert_flags(info, [False, False])
++
++    def test_filter_keeps_flag_while_an_opt_in_survives(self):
++        """Dropping one opted-in request must not clear the flag for the survivor."""
++        info = self._make_info(
++            [
++                self._make_req(opt_in=True),
++                self._make_req(opt_in=True),
++                self._make_req(),
++            ]
++        )
++        info.filter_batch([1, 2], torch.tensor([1, 2]))
++        self._assert_flags(info, [True, False])
++
++        # A later merge with normal requests keeps the flag and the row order.
++        info.merge_batch(self._make_info([self._make_req()]))
++        self._assert_flags(info, [True, False, False])
++
++    def test_cpu_mirror_tracks_tensor_through_filter_and_merge(self):
++        """The CPU-side per-request mirror must match the tensor at every step."""
++        info = self._make_info(
++            [self._make_req(opt_in=True), self._make_req(), self._make_req()]
++        )
++        info.filter_batch([2, 0, 1], torch.tensor([2, 0, 1]))
++        info.merge_batch(self._make_info([self._make_req()]))
++        self.assertEqual(
++            info.return_top_p_log_probs_cpu,
++            info.return_top_p_log_probs.tolist(),
++        )
++        self.assertEqual(len(info.return_top_p_log_probs_cpu), len(info))
++
++
++class TestTopPLogProbsSamplerGuard(CustomTestCase):
++    """The sampler must skip top-p attachment once no surviving request opted in."""
++
++    def setUp(self):
++        super().setUp()
++        self._exec_ns = SimpleNamespace(
++            deterministic=SimpleNamespace(enable_deterministic_inference=False),
++            features=SimpleNamespace(enable_custom_logit_processor=False),
++        )
++        exec_patch = patch(
++            "sglang.srt.sampling.sampling_batch_info.get_exec",
++            return_value=self._exec_ns,
++        )
++        exec_patch.start()
++        self.addCleanup(exec_patch.stop)
++
++    def _make_req(self, opt_in=False):
++        req = MagicMock()
++        req.sampling_params.temperature = 1.0
++        req.sampling_params.top_p = 1.0
++        req.sampling_params.top_k = 1  # greedy: deterministic on CPU
++        req.sampling_params.min_p = 0.0
++        req.sampling_params.frequency_penalty = 0.0
++        req.sampling_params.presence_penalty = 0.0
++        req.sampling_params.min_new_tokens = 0
++        req.sampling_params.logit_bias = None
++        req.sampling_params.sampling_seed = None
++        req.sampling_params.stop_token_ids = None
++        req.custom_logit_processor = None
++        req.tokenizer.additional_stop_token_ids = None
++        req.tokenizer.eos_token_id = 2
++        req.sampling_params.custom_params = (
++            {"return_top_p_log_probs": True} if opt_in else None
++        )
++        return req
++
++    def _make_info(self, reqs):
++        batch = MagicMock()
++        batch.reqs = list(reqs)
++        batch.device = DEVICE
++        return SamplingBatchInfo.from_schedule_batch(batch, VOCAB_SIZE)
++
++    def _make_sampler(self):
++        from sglang.srt.layers.logprob_processor import OutputLogprobProcessor
++        from sglang.srt.layers.sampler import Sampler
++
++        sampler = Sampler.__new__(Sampler)
++        torch.nn.Module.__init__(sampler)
++        sampler.tp_sync_group = None
++        sampler.cp_sync_group = None
++        sampler.rl_on_policy_target = None
++        sampler.enable_deterministic = False
++        sampler.use_log_softmax_logprob = False
++        sampler.use_ascend_backend = False
++        sampler.output_logprob_processor = OutputLogprobProcessor()
++        return sampler
++
++    def test_guard_skips_attachment_after_last_opt_in_exit(self):
++        """Survivors that all opted out still get ordinary logprobs, no attachment."""
++        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
++
++        info = self._make_info(
++            [self._make_req(opt_in=True), self._make_req(), self._make_req()]
++        )
++        info.filter_batch([2, 1], torch.tensor([2, 1]))
++        self.assertFalse(bool(info.return_top_p_log_probs.any()))
++
++        logits = torch.zeros(2, VOCAB_SIZE)
++        logits[0, 3] = 10.0
++        logits[1, 7] = 10.0
++        logits_output = LogitsProcessorOutput(next_token_logits=logits)
++        sampler = self._make_sampler()
++
++        with patch("sglang.srt.layers.sampler.attach_top_p_log_probs") as attach:
++            batch_next_token_ids = sampler.forward(
++                logits_output,
++                info,
++                return_logprob=True,
++                top_logprobs_nums=[0, 0],
++                token_ids_logprobs=[None, None],
++                positions=torch.tensor([0, 1]),
++            )
++
++        attach.assert_not_called()
++        self.assertEqual(batch_next_token_ids.tolist(), [3, 7])
++        # Ordinary per-token logprobs are still produced for the survivors.
++        expected = torch.nn.functional.log_softmax(logits, dim=-1)
++        self.assertIsNotNone(logits_output.next_token_logprobs)
++        self.assertAlmostEqual(
++            logits_output.next_token_logprobs[0].item(),
++            expected[0, 3].item(),
++            places=5,
++        )
++        self.assertAlmostEqual(
++            logits_output.next_token_logprobs[1].item(),
++            expected[1, 7].item(),
++            places=5,
++        )
++
++
+ if __name__ == "__main__":
+     unittest.main()
