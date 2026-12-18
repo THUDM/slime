@@ -188,5 +188,38 @@ def test_whitened_advantages_are_cp_invariant(dp_size, cp_size, tmp_path):
         )
 
 
+@pytest.mark.parametrize("use_opd", [False, True])
+def test_baseline_returns_exclude_opd_penalty(monkeypatch, tmp_path, use_opd):
+    import torch
+    import torch.distributed as dist
+    from megatron.core import mpu
+
+    from slime.backends.megatron_utils.loss import compute_advantages_and_returns
+
+    monkeypatch.setattr(mpu, "is_pipeline_last_stage", lambda: True, raising=False)
+    monkeypatch.setattr(mpu, "get_data_parallel_group", lambda **kwargs: None, raising=False)
+    args = _Args()
+    args.advantage_estimator = "reinforce_plus_plus_baseline"
+    args.use_opd = use_opd
+    args.opd_kl_coef = 0.5
+    data = {
+        "log_probs": [torch.tensor([-1.0, -2.0]), torch.tensor([-1.0])],
+        "teacher_log_probs": [torch.tensor([-2.0, -1.0]), torch.tensor([-1.0])],
+        "loss_masks": [torch.ones(2), torch.ones(1)],
+        "rewards": [1.0, -1.0],
+        "response_lengths": [2, 1],
+        "total_lengths": [4, 3],
+    }
+    dist.init_process_group("gloo", init_method=(tmp_path / "group").as_uri(), rank=0, world_size=1)
+    try:
+        compute_advantages_and_returns(args, data)
+    finally:
+        dist.destroy_process_group()
+
+    expected = torch.tensor([0.5, 1.5, -1.0] if use_opd else [1.0, 1.0, -1.0])
+    torch.testing.assert_close(torch.cat(data["advantages"]), (expected - expected.mean()) / expected.std())
+    torch.testing.assert_close(torch.cat(data["returns"]), torch.tensor([1.0, 1.0, -1.0]))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
