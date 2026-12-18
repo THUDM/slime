@@ -211,12 +211,19 @@ class MultiTurnLossMaskGenerator:
     def gen_multi_turn_loss_mask_distill_qwen(
         self, messages: list[dict], tools: list[dict] = None
     ) -> tuple[list[int], list[int]]:
+        # Only the final assistant turn is trained; every earlier message is prompt context.
         prompt = self.tokenizer.apply_chat_template(
-            messages[:1], tokenize=False, add_generation_prompt=True, tools=tools
+            messages[:-1], tokenize=False, add_generation_prompt=True, tools=tools
         )
         response = messages[-1]["content"]
+        # The generation prompt already opens the reasoning block ("<think>\n").
+        think_prefix = "<think>\n"
+        if prompt.endswith(think_prefix) and response.startswith(think_prefix):
+            response = response[len(think_prefix) :]
         prompt_tokens = self.tokenizer(prompt, add_special_tokens=False)["input_ids"]
         response_tokens = self.tokenizer(response, add_special_tokens=False)["input_ids"]
+        # The chat template ends every assistant turn with EOS; train it so the model learns to stop.
+        response_tokens = response_tokens + [self.tokenizer.eos_token_id]
 
         response_length = len(response_tokens)
         token_ids = prompt_tokens + response_tokens
