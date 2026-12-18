@@ -19,8 +19,19 @@ from slime.backends.sglang_utils.runtime import (
 from slime.backends.sglang_utils.server_control import register_worker, unregister_worker
 from slime.ray.ray_actor import RayActor
 from slime.utils import accelerator
-from slime.utils.http_utils import get_host_info
+from slime.utils.http_utils import get_host_info, set_sglang_admin_api_key, sglang_admin_headers
 from slime.utils.model_config import sglang_model_config_overrides
+
+
+def _admin_post(*args, **kwargs):
+    kwargs["headers"] = sglang_admin_headers(kwargs.get("headers"))
+    return requests.post(*args, **kwargs)
+
+
+def _admin_get(*args, **kwargs):
+    kwargs["headers"] = sglang_admin_headers(kwargs.get("headers"))
+    return requests.get(*args, **kwargs)
+
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +201,8 @@ class SGLangEngine(RayActor):
             num_gpus_per_engine=self.num_gpus_per_engine,
         )
 
+        # The engine talks to its own server, so it uses that server's admin key (--sglang-admin-api-key).
+        set_sglang_admin_api_key(server_args_dict.get("admin_api_key"))
         self.node_rank = server_args_dict["node_rank"]
         self.server_host = server_args_dict["host"]  # with [] if ipv6
         self.server_port = server_args_dict["port"]
@@ -266,7 +279,7 @@ class SGLangEngine(RayActor):
             return
 
         url = f"http://{self.server_host}:{self.server_port}/{endpoint}"
-        response = requests.post(url, json=payload or {}, timeout=timeout)
+        response = _admin_post(url, json=payload or {}, timeout=timeout)
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:
@@ -289,7 +302,7 @@ class SGLangEngine(RayActor):
         if self.node_rank != 0:
             return True
 
-        response = requests.get(
+        response = _admin_get(
             f"http://{self.server_host}:{self.server_port}/health_generate",
             timeout=timeout,
         )
@@ -328,7 +341,7 @@ class SGLangEngine(RayActor):
         # flush cache will not return status_code 200 when there are pending requests
         for _ in range(60):
             try:
-                response = requests.get(f"http://{self.server_host}:{self.server_port}/flush_cache")
+                response = _admin_get(f"http://{self.server_host}:{self.server_port}/flush_cache")
                 if response.status_code == 200:
                     break
                 logger.info(f"Error flushing cache: HTTP {response.status_code} {response.text!r}")
@@ -371,7 +384,7 @@ class SGLangEngine(RayActor):
         if self.node_rank != 0:
             return
         url = f"http://{self.server_host}:{self.server_port}/get_weight_version"
-        response = requests.get(url, timeout=self.args.rollout_health_check_timeout)
+        response = _admin_get(url, timeout=self.args.rollout_health_check_timeout)
         response.raise_for_status()
         return response.json()["weight_version"]
 
@@ -495,14 +508,14 @@ class SGLangEngine(RayActor):
     def pause_generation(self, mode: str = "abort"):
         if self.node_rank != 0:
             return
-        response = requests.post(f"http://{self.server_host}:{self.server_port}/pause_generation", json={"mode": mode})
+        response = _admin_post(f"http://{self.server_host}:{self.server_port}/pause_generation", json={"mode": mode})
         response.raise_for_status()
         return response
 
     def continue_generation(self):
         if self.node_rank != 0:
             return
-        response = requests.post(f"http://{self.server_host}:{self.server_port}/continue_generation", json={})
+        response = _admin_post(f"http://{self.server_host}:{self.server_port}/continue_generation", json={})
         response.raise_for_status()
         return response
 
@@ -541,7 +554,7 @@ class SGLangEngine(RayActor):
     ):
         if self.node_rank != 0:
             return
-        response = requests.post(
+        response = _admin_post(
             f"http://{self.server_host}:{self.server_port}/start_profile",
             json={
                 "output_dir": output_dir,
@@ -559,7 +572,7 @@ class SGLangEngine(RayActor):
     def stop_profile(self):
         if self.node_rank != 0:
             return
-        response = requests.post(f"http://{self.server_host}:{self.server_port}/stop_profile", json={})
+        response = _admin_post(f"http://{self.server_host}:{self.server_port}/stop_profile", json={})
         response.raise_for_status()
         return response
 

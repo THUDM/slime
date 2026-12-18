@@ -6,10 +6,66 @@ import os
 import random
 import socket
 import ssl
+from urllib.parse import urlsplit
 
 import httpx
 
 logger = logging.getLogger(__name__)
+
+
+# SGLang control endpoints guarded by ``--admin-api-key`` (see sglang/srt/utils/auth_levels.json).
+# The generic HTTP helpers below only attach the key for these paths, so it never reaches
+# /generate traffic, the router, or user-supplied URLs (tools, remote reward models, ...).
+SGLANG_ADMIN_ENDPOINTS = frozenset(
+    {
+        "abort_request",
+        "flush_cache",
+        "pause_generation",
+        "continue_generation",
+        "update_weights_from_disk",
+        "update_weights_from_tensor",
+        "update_weights_from_distributed",
+        "update_weight_version",
+        "begin_weight_update",
+        "end_weight_update",
+        "weights_checker",
+        "init_weights_update_group",
+        "destroy_weights_update_group",
+        "release_memory_occupation",
+        "resume_memory_occupation",
+        "start_profile",
+        "stop_profile",
+    }
+)
+
+
+_sglang_admin_api_key: str | None = None
+
+
+def set_sglang_admin_api_key(key: str | None) -> None:
+    """Set this process's SGLang admin key (from ``--sglang-admin-api-key``)."""
+    global _sglang_admin_api_key
+    _sglang_admin_api_key = key or None
+
+
+def sglang_admin_headers(headers: dict | None = None, url: str | None = None) -> dict | None:
+    """Merge ``Authorization: Bearer <SGLang admin key>`` into ``headers``.
+
+    SGLang servers started with ``--admin-api-key`` only serve control endpoints
+    (pause/continue_generation, update_weights_*, flush_cache, abort_request, ...)
+    to clients holding that key. The key is ``--sglang-admin-api-key`` (see
+    ``set_sglang_admin_api_key``), else ``$SLIME_SGLANG_ADMIN_API_KEY``; no-op when
+    neither is set. When ``url`` is given, the key is only added if its last path
+    segment is in ``SGLANG_ADMIN_ENDPOINTS``; callers that only talk to their own
+    engine may omit ``url``.
+    """
+    key = _sglang_admin_api_key or os.environ.get("SLIME_SGLANG_ADMIN_API_KEY")
+    if not key:
+        return headers
+    if url is not None and urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1] not in SGLANG_ADMIN_ENDPOINTS:
+        return headers
+    return {"Authorization": f"Bearer {key}", **(headers or {})}
+
 
 SLIME_HOST_IP_ENV = "SLIME_HOST_IP"
 
@@ -191,7 +247,7 @@ async def _post(client, url, payload, max_retries=60, headers=None, timeout=None
     while retry_count < max_retries:
         response = None
         try:
-            request_kwargs = {"json": payload or {}, "headers": headers}
+            request_kwargs = {"json": payload or {}, "headers": sglang_admin_headers(headers, url)}
             if timeout is not None:
                 request_kwargs["timeout"] = timeout
             response = await client.post(url, **request_kwargs)
@@ -250,6 +306,7 @@ def get_rollout_num_engines(args) -> int:
 def init_http_client(args, *, concurrency: int | None = None):
     """Initialize HTTP client and optionally enable distributed POST via Ray."""
     global _http_client, _client_concurrency, _distributed_post_enabled
+    set_sglang_admin_api_key(getattr(args, "sglang_admin_api_key", None))
     num_engines = get_rollout_num_engines(args)
     if num_engines <= 0:
         return
@@ -349,7 +406,8 @@ async def post(url, payload, max_retries=60, headers=None, timeout=None, score_c
                     url,
                     payload,
                     max_retries,
-                    headers=headers,
+                    # Resolve the admin key here: the poster actors don't share this process's state.
+                    headers=sglang_admin_headers(headers, url),
                     timeout=timeout,
                     score_centering_top_k=score_centering_top_k,
                 )
@@ -370,7 +428,7 @@ async def post(url, payload, max_retries=60, headers=None, timeout=None, score_c
 
 
 async def get(url, *, timeout=None):
-    response = await _http_client.get(url, timeout=timeout)
+    response = await _http_client.get(url, timeout=timeout, headers=sglang_admin_headers(url=url))
     try:
         response.raise_for_status()
         content = await response.aread()
