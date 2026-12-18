@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from slime.utils.ppo_utils import compute_policy_loss
+from slime.utils.ppo_utils import compute_approx_kl, compute_policy_loss
 
 NUM_GPUS = 0
 
@@ -101,6 +101,58 @@ def test_training_loss_keeps_metric_values_normalization_and_gradients(per_token
     loss.backward()
     scale = 2 if per_token else 4 / 128 * 2
     torch.testing.assert_close(logits.grad, logits.detach() * scale)
+
+
+@pytest.mark.parametrize("kl_coef", [0.0, 0.001])
+@pytest.mark.parametrize("mask_first_token", [0.0, 1.0])
+def test_compute_approx_kl_low_var_kl_no_nan_backward_on_large_log_ratio(kl_coef: float, mask_first_token: float):
+    log_probs = torch.tensor([-95.0, -1.0], dtype=torch.float32, requires_grad=True)
+    ref_log_probs = torch.tensor([-2.0, -1.5], dtype=torch.float32)
+    loss_mask = torch.tensor([mask_first_token, 1.0], dtype=torch.float32)
+
+    kl = compute_approx_kl(log_probs, ref_log_probs, kl_loss_type="low_var_kl")
+    loss = kl_coef * (kl * loss_mask).sum()
+    loss.backward()
+
+    assert torch.isfinite(loss)
+    assert log_probs.grad is not None
+    assert torch.isfinite(log_probs.grad).all()
+    assert log_probs.grad[0].item() == 0.0
+
+
+def test_compute_approx_kl_preserves_values_within_normal_range():
+    log_probs = torch.tensor([-3.0, -0.5, -1.2], dtype=torch.float32, requires_grad=True)
+    ref_log_probs = torch.tensor([-1.0, -0.8, -1.2], dtype=torch.float32)
+
+    kl = compute_approx_kl(log_probs, ref_log_probs, kl_loss_type="low_var_kl")
+    expected_ratio = ref_log_probs - log_probs.detach()
+    expected = torch.clamp(expected_ratio.exp() - 1.0 - expected_ratio, min=-10.0, max=10.0)
+    torch.testing.assert_close(kl, expected)
+
+
+@pytest.mark.parametrize(
+    "advantage,mask_first_token",
+    [
+        (1.0, 1.0),
+        (1.0, 0.0),
+        (-1.0, 0.0),
+    ],
+)
+def test_compute_policy_loss_no_nan_on_large_neg_ppo_kl(advantage: float, mask_first_token: float):
+    log_probs = torch.tensor([-1.0, -1.0], dtype=torch.float32, requires_grad=True)
+    old_log_probs = torch.tensor([-95.0, -1.1], dtype=torch.float32)
+    advantages = torch.tensor([advantage, 0.5], dtype=torch.float32)
+    loss_mask = torch.tensor([mask_first_token, 1.0], dtype=torch.float32)
+
+    ppo_kl = old_log_probs - log_probs
+    pg_losses, _ = compute_policy_loss(ppo_kl, advantages, eps_clip=0.2, eps_clip_high=0.28)
+    loss = (pg_losses * loss_mask).sum()
+    loss.backward()
+
+    assert torch.isfinite(loss)
+    assert log_probs.grad is not None
+    assert torch.isfinite(log_probs.grad).all()
+    assert log_probs.grad[0].item() == 0.0
 
 
 if __name__ == "__main__":
