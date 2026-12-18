@@ -87,6 +87,14 @@ $L=0$ 时，偏差为 $-\mathbb E_q[(\rho-U)f\mathbf1_{\rho>U}]$。限制权重�
 
 实现：[`vanilla_tis_function`](https://github.com/THUDM/slime/blob/main/slime/backends/megatron_utils/loss.py)、[`importance_weights`](https://github.com/THUDM/slime/blob/main/slime/utils/ppo_utils.py)。REINFORCE（包括 SC）使用停止梯度的**当前**训练策略作为修正分子，而不是 $p_0$。
 
+### 如何读取 OIS 和 TIS 指标
+
+在逐 token 的计算路径中，`train/ois` 是当前训练策略概率与基准策略概率的比值。默认使用旧训练策略，`--use-rollout-logprobs` 会改用采样策略。若选择训练策略作为基准且没有旧策略的 log-prob，slime 会使用本次前向计算中停止梯度后的 log-prob。
+
+默认的 PPO 风格 GRPO 目标使用内置 TIS 回调时，`train/ois` 记录 $p_\theta/p_0$，`train/tis` 记录 $p_0/q$。该目标下 `--use-rollout-logprobs` 和 `--use-tis` 不能同时启用。使用 REINFORCE 并同时启用这两个选项时，两个指标都记录 $p_\theta/q$。
+
+两个指标都用拒绝采样前的 loss mask 聚合逐 token 比值。`train/tis` 记录裁剪前的比值。在上述 REINFORCE 场景中，如果一个 token 的 $p_\theta=0.6$、$q=0.2$，两个指标记录的比值都是 3。若裁剪上界为 2，loss 使用的权重是 2，`train/tis_clipfrac` 会将该 token 计为已裁剪。
+
 ## ICE-POP
 
 原论文：[Every Step Evolves: Scaling Reinforcement Learning for Trillion-Scale Thinking Model](https://arxiv.org/abs/2510.18855)。
