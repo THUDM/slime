@@ -32,6 +32,11 @@ def create_weight_updater(
         from .update_weight_from_disk import UpdateWeightFromDisk
 
         update_weight_cls = UpdateWeightFromDisk
+    elif update_weight_transport == "nixl":
+        assert update_weight_mode == "full", "--update-weight-transport=nixl requires --update-weight-mode=full"
+        from .update_weight_from_nixl import UpdateWeightFromNixl
+
+        update_weight_cls = UpdateWeightFromNixl
     elif args.colocate:
         from .update_weight_from_tensor import UpdateWeightFromTensor
 
