@@ -413,7 +413,8 @@ def forward_only(
         "total_lengths",
         "response_lengths",
     ]
-    if use_rollout_top_p_replay:
+    is_last_pp_stage = mpu.is_pipeline_last_stage(ignore_virtual=True)
+    if use_rollout_top_p_replay and is_last_pp_stage:
         batch_keys = _with_rollout_top_p_token_keys(args, batch_keys)
 
     def forward_step(
@@ -464,7 +465,7 @@ def forward_only(
             "response_lengths": response_lengths,
             "with_entropy": args.use_rollout_entropy,
         }
-        if use_rollout_top_p_replay:
+        if use_rollout_top_p_replay and is_last_pp_stage:
             output_kwargs.update(get_rollout_top_p_logprob_kwargs(args, batch))
 
         return output_tensor, partial(f, **output_kwargs)
