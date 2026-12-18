@@ -24,12 +24,17 @@ import threading
 import time
 import types
 from collections import deque
+from pathlib import Path
 from types import SimpleNamespace
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 # ``fully_async_rollout`` imports ``sglang_rollout``, which needs sglang_router
 # and (transitively) transformers — both deliberately absent from the CPU CI
-# env. The tests below never dial a server or touch a tokenizer, so stub the
-# imports, same as tests/test_agent/test_agent_rollout_cpu.py.
+# env. Tests use fake tokenizers and loopback servers where needed, so stub
+# these imports, same as tests/test_agent/test_agent_rollout_cpu.py.
 try:
     import sglang_router  # noqa: F401
 except ImportError:
@@ -261,9 +266,10 @@ def test_done_callback_never_blocks_event_loop_thread(monkeypatch):
 
 
 @pytest.mark.unit
-def test_interrupted_segmented_group_retains_successful_siblings(monkeypatch):
+@pytest.mark.parametrize("session_id", [None, "preset-session"])
+def test_interrupted_segmented_group_retains_successful_siblings(monkeypatch, session_id):
     worker = _make_worker(monkeypatch)
-    original = [Sample(index=i, prompt=f"original-{i}") for i in range(8)]
+    original = [Sample(index=i, prompt=f"original-{i}", session_id=session_id) for i in range(8)]
     callback = worker._make_done_cb(0, original)
     original[0].remove_sample = True
     original[0].prompt = "mutated by aborted generator"
@@ -278,8 +284,123 @@ def test_interrupted_segmented_group_retains_successful_siblings(monkeypatch):
             assert isinstance(sample, Sample)
             assert sample.prompt == "original-3"
             assert sample.status == Sample.Status.PENDING and not sample.remove_sample
+            assert sample.session_id is None
         else:
             assert sample is result[index]
+    assert original[3].session_id == session_id
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("status", [Sample.Status.ABORTED, Sample.Status.PENDING])
+def test_segmented_retry_preserves_saved_input_and_queue_metadata(status):
+    original = Sample(index=0, prompt="saved prompt", session_id="preset-session")
+    original._queue_lease = object()
+    original._queue_original_input = {"prompt": "saved prompt"}
+    original._queue_source_positions = [3, 7]
+    result = [[Sample(index=0, status=status)]]
+    [retry] = fa.prepare_retry_group([original], result)
+    assert retry is not original
+    assert original.session_id == "preset-session"
+    assert retry.session_id is None
+    assert retry.prompt == original.prompt
+    assert retry._queue_lease is original._queue_lease
+    assert retry._queue_original_input is original._queue_original_input
+    assert retry._queue_source_positions is original._queue_source_positions
+
+
+@pytest.mark.unit
+def test_segmented_retries_use_fresh_adapter_sessions(monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from tests.test_agent._fakes import FakeSGLangServer, FakeTokenizer
+
+    from slime.agent.adapters.openai import OpenAIAdapter
+    from slime.rollout import sglang_rollout
+
+    worker = _make_worker(monkeypatch)
+    monkeypatch.setattr(sglang_rollout, "GenerateState", lambda args: SimpleNamespace(aborted=False))
+    args = SimpleNamespace(group_rm=False)
+
+    async def run_case():
+        async with FakeSGLangServer([[(-0.1, 901)]] * 3) as upstream:
+            adapter = OpenAIAdapter(tokenizer=FakeTokenizer(outputs={(901,): "done"}), sglang_url=upstream.url)
+            client = TestClient(TestServer(adapter.app))
+            await client.start_server()
+            sessions = []
+            body = {"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}
+
+            async def segmented_agent(args, sample, sampling_params, evaluation):
+                sid = sample.session_id
+                adapter.open_session(sid, sampling_defaults=sampling_params)
+                try:
+                    response = await client.post(
+                        "/v1/chat/completions", headers={"Authorization": f"Bearer {sid}"}, json=body
+                    )
+                    assert response.status == 200, await response.text()
+                    await response.read()
+                    assert sid not in sessions
+                    sessions.append(sid)
+                    # A sandbox failure after a generated turn restarts the whole agent.
+                    if len(sessions) < 3:
+                        raise TimeoutError("sandbox timed out")
+                    return await adapter.finish_session(sid, base_sample=sample, reward=1.0)
+                except TimeoutError:
+                    sample.status = Sample.Status.ABORTED
+                    return [sample]
+                finally:
+                    await adapter.drop_session(sid)
+
+            monkeypatch.setattr(sglang_rollout, "generate_and_rm", segmented_agent)
+            original = Sample(index=0, prompt="hi", session_id="preset-session")
+            sibling = [
+                Sample(
+                    index=1,
+                    session_id="completed-sibling",
+                    status=Sample.Status.COMPLETED,
+                    reward=1.0,
+                    tokens=[10, 11],
+                    loss_mask=[1],
+                    rollout_log_probs=[-0.2],
+                )
+            ]
+            group = [original, sibling]
+            try:
+                for attempt in range(3):
+                    callback = worker._make_done_cb(attempt, group)
+                    task = asyncio.create_task(sglang_rollout.generate_and_rm_group(args, group, {}))
+                    await task
+                    callback(task)
+                    for closed_sid in sessions:
+                        late = await client.post(
+                            "/v1/chat/completions",
+                            headers={"Authorization": f"Bearer {closed_sid}"},
+                            json=body,
+                        )
+                        assert late.status == 503
+                        assert await late.text() == "session closed"
+                    if attempt < 2:
+                        assert worker.queue_size() == 0
+                        group = worker.data_buffer.requeued.pop()
+                        assert group[1] is sibling
+                        assert group[0].status == Sample.Status.PENDING
+                    else:
+                        [(gid, completed)] = worker.get_completed_groups()
+                        assert gid == attempt
+                        assert completed[1] is sibling
+                        [sample] = completed[0]
+                        assert sample.tokens[-1:] == [901]
+                        assert sample.loss_mask == [1]
+                        assert sample.rollout_log_probs == [-0.1]
+                        assert sample.reward == 1.0
+                assert sessions[0] == "preset-session"
+                assert len(set(sessions)) == 3
+                assert upstream.routing_keys == sessions
+                assert original.session_id == "preset-session"
+                assert not worker.data_buffer.requeued
+            finally:
+                await client.close()
+
+    asyncio.run(run_case())
 
 
 def test_oldest_buffer_order_uses_retained_segment_versions():
@@ -306,11 +427,26 @@ def test_retry_rejects_unfinished_segments_before_starting_generation(monkeypatc
 @pytest.mark.parametrize("status", [Sample.Status.PENDING, Sample.Status.ABORTED])
 def test_unfinished_flat_group_is_requeued_without_discarding_partial_response(monkeypatch, status):
     worker = _make_worker(monkeypatch)
-    group = [Sample(index=0, status=status, response="partial", response_length=7)]
+    group = [
+        Sample(
+            index=0,
+            status=status,
+            response="partial",
+            response_length=1,
+            tokens=[10, 11],
+            loss_mask=[1],
+            rollout_log_probs=[-0.2],
+            session_id="partial-session",
+        )
+    ]
     worker._make_done_cb(0, group)(SimpleNamespace(result=lambda: group))
     assert worker.queue_size() == 0
     assert worker.data_buffer.requeued == [group]
     assert worker.data_buffer.requeued[0][0] is group[0]
+    assert group[0].session_id == "partial-session"
+    assert group[0].tokens == [10, 11]
+    assert group[0].response == "partial" and group[0].response_length == 1
+    assert group[0].loss_mask == [1] and group[0].rollout_log_probs == [-0.2]
 
 
 @pytest.mark.unit
