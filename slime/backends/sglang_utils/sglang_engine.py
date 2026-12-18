@@ -231,6 +231,55 @@ class SGLangEngine(RayActor):
         else:
             self.process = launch_server_process(ServerArgs(**server_args_dict))
         self._register_to_router(server_args_dict)
+        self._warn_overridden_server_args(server_args_dict)
+
+    def _explicit_server_args_fields(self):
+        """ServerArgs fields the user set explicitly, via CLI or YAML overrides."""
+        explicit_fields = set()
+        for dest in getattr(self.args, "sglang_explicit_cli_args", ()) or ():
+            if dest.startswith("sglang_") and len(dest) > len("sglang_"):
+                explicit_fields.add(dest[len("sglang_") :])
+        for key in self.sglang_overrides or {}:
+            explicit_fields.add(key.replace("-", "_"))
+        return explicit_fields
+
+    def _warn_overridden_server_args(self, server_args_dict):
+        """Best-effort check that the engine kept the explicitly passed sglang args.
+
+        External launches assert on these mismatches (see _sanity_check_server_args);
+        normal launches previously applied whatever the engine reported without a
+        trace. Typical case: memory-related options such as --sglang-max-total-tokens
+        are recomputed by SGLang from free memory, silently overriding the CLI value.
+        """
+        explicit_fields = self._explicit_server_args_fields()
+        if self.node_rank != 0 or not explicit_fields:
+            return
+        try:
+            actual_server_args = get_server_info(f"http://{self.server_host}:{self.server_port}")
+        except Exception as exc:
+            logger.debug(
+                "Skipping server-args consistency check (server info unavailable from %s:%s): %s",
+                self.server_host,
+                self.server_port,
+                exc,
+            )
+            return
+        mismatches = []
+        for name in sorted(explicit_fields):
+            if name in _EXTERNAL_ENGINE_SKIP_CHECK_FIELDS:
+                continue
+            expected = server_args_dict.get(name)
+            actual_value = actual_server_args.get(name)
+            if expected is None or actual_value is None or expected == actual_value:
+                continue
+            mismatches.append(f"--sglang-{name.replace('_', '-')}: passed {expected!r}, engine reports {actual_value!r}")
+        if mismatches:
+            logger.warning(
+                "The SGLang engine did not keep the explicitly passed arguments: %s. "
+                "SGLang may recompute some values (e.g. memory-related caps) from its own "
+                "configuration; verify them if your run depends on these settings.",
+                "; ".join(mismatches),
+            )
 
     def _register_to_router(self, server_args_dict):
         if self.worker_type == "encoder":
