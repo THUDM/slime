@@ -427,12 +427,11 @@ async def _run_f2p_script(ev: Sandbox, workdir: str, script: str, timeout: int) 
     return 1.0 if ec == 0 else 0.0
 
 
-# Mirror of swebench.harness.run_evaluation.GIT_APPLY_CMDS: try each in order,
-# first success wins. The `patch --fuzz` tier rescues diffs `git apply` rejects.
+# Keep the Git attempt atomic: --reject can leave applied hunks behind
+# for GNU patch to reverse. Retry against the original image, never in reverse.
 _GIT_APPLY_CMDS = (
     "git apply --verbose",
-    "git apply --verbose --reject",
-    "patch --batch --fuzz=5 -p1 -i",
+    "patch --batch --forward --no-backup-if-mismatch --fuzz=5 -p1 -i",
 )
 
 
