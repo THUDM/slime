@@ -54,6 +54,18 @@ Publishing is a separate action: `cd docker && just release` builds and pushes
 `<version>-cu130`, `latest-cu130`, and `latest`. `just release-cu13` remains an
 alias. The version comes from `docker/version.txt`.
 
+## Intel XPU
+
+`docker/Dockerfile.xpu` builds a rollout image for Intel GPUs, with the same
+SGLang commit and `docker/patch/${PATCH_VERSION}` stack as the CUDA image:
+
+```bash
+docker build -f docker/Dockerfile.xpu . -t slimerl/slime:xpu
+```
+
+`--build-arg INSTALL_NIXL=0` skips the NIXL Python package. See
+`docs/en/platform_support/intel_xpu.md` for running engines and connecting a trainer.
+
 ## CUDA 13 on older drivers
 
 The image includes `cuda-compat-13-0` (580.178.04). At container startup, Slime

@@ -7,3 +7,4 @@ Platform-specific installation and execution guides.
    :maxdepth: 1
 
    ../platform_support/amd_tutorial.md
+   ../platform_support/intel_xpu.md

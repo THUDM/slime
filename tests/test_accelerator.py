@@ -68,6 +68,8 @@ def reset_accelerator_selection(monkeypatch):
         "ASCEND_HOME_PATH",
         "SUPA_VISIBLE_DEVICES",
         "BIREN_HOME",
+        "ONEAPI_DEVICE_SELECTOR",
+        "ZE_AFFINITY_MASK",
     ):
         monkeypatch.delenv(name, raising=False)
     accelerator._REGISTRY.clear()
@@ -207,6 +209,7 @@ def test_cpu_only_initialization_does_not_require_an_accelerator(monkeypatch):
     monkeypatch.setattr(accelerator, "is_musa_available", lambda: False)
     monkeypatch.setattr(accelerator, "is_npu_available", lambda: False)
     monkeypatch.setattr(accelerator, "is_supa_available", lambda: False)
+    monkeypatch.setattr(accelerator, "is_xpu_available", lambda: False)
     monkeypatch.setattr(accelerator, "_cuda_available", lambda: False)
 
     assert accelerator.initialize_accelerator() is None
@@ -409,6 +412,73 @@ def test_supa_availability_handles_missing_torch_namespace(monkeypatch):
     monkeypatch.delattr(accelerator.torch, "supa", raising=False)
 
     assert accelerator.is_supa_available() is False
+
+
+@pytest.mark.unit
+def test_xpu_backend_maps_devices_and_process_groups(monkeypatch):
+    monkeypatch.setattr(accelerator.XPUAccelerator, "is_available", lambda self: True)
+    monkeypatch.setenv("ONEAPI_DEVICE_SELECTOR", "level_zero:2,5")
+    accelerator.set_accelerator(accelerator.XPUAccelerator())
+
+    assert accelerator.device_type() == "xpu"
+    assert accelerator.visible_devices_env_key() == "ONEAPI_DEVICE_SELECTOR"
+    assert accelerator.resolve_visible_device_id("5") == 1
+    assert accelerator.resolve_visible_device_id(2.0) == 0
+    assert accelerator.process_group_backend() == "xccl"
+    assert accelerator.weight_update_backend() == "xccl"
+    assert accelerator.process_group_backend("gloo") == "gloo"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("env_name", "value", "physical", "local"),
+    [
+        ("ZE_AFFINITY_MASK", "3,4", "4", 1),
+        ("ONEAPI_DEVICE_SELECTOR", "opencl:*;level_zero:1,3", "3", 1),
+        ("ONEAPI_DEVICE_SELECTOR", "level_zero:*", "6", 6),
+    ],
+)
+def test_xpu_visibility_env_parsing(monkeypatch, env_name, value, physical, local):
+    monkeypatch.setattr(accelerator.XPUAccelerator, "is_available", lambda self: True)
+    monkeypatch.setenv(env_name, value)
+    backend = accelerator.XPUAccelerator()
+
+    assert backend.visible_devices_env == env_name
+    assert backend.resolve_visible_device_id(physical) == local
+
+
+@pytest.mark.unit
+def test_xpu_auto_selected_when_only_xpu_is_available(monkeypatch):
+    for name in ("is_musa_available", "is_npu_available", "is_supa_available", "_cuda_available"):
+        monkeypatch.setattr(accelerator, name, lambda: False)
+    monkeypatch.setattr(accelerator, "is_xpu_available", lambda: True)
+    monkeypatch.setattr(accelerator.XPUAccelerator, "is_available", lambda self: True)
+
+    assert accelerator.get_accelerator().name == "xpu"
+
+
+@pytest.mark.unit
+def test_cuda_wins_over_xpu_when_both_are_available(monkeypatch):
+    for name in ("is_musa_available", "is_npu_available", "is_supa_available"):
+        monkeypatch.setattr(accelerator, name, lambda: False)
+    monkeypatch.setattr(accelerator, "_cuda_available", lambda: True)
+    monkeypatch.setattr(accelerator, "is_xpu_available", lambda: True)
+    monkeypatch.setattr(accelerator.CUDAAccelerator, "is_available", lambda self: True)
+
+    assert accelerator.get_accelerator().name == "cuda"
+
+
+@pytest.mark.unit
+def test_xpu_backend_is_recognized_as_accelerator_backend():
+    assert accelerator.is_accelerator_backend("xccl") is True
+    assert accelerator.is_accelerator_backend("gloo") is False
+
+
+@pytest.mark.unit
+def test_xpu_availability_handles_missing_torch_namespace(monkeypatch):
+    monkeypatch.delattr(accelerator.torch, "xpu", raising=False)
+
+    assert accelerator.is_xpu_available() is False
 
 
 if __name__ == "__main__":

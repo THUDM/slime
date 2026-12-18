@@ -36,9 +36,13 @@ def _gather_sampler_heads_with_cp(value, total_length, response_length):
     if mpu.get_context_parallel_world_size() == 1:
         return value.detach().cpu()
     group = mpu.get_context_parallel_group()
+    from slime.utils import accelerator
+
+    # Device collectives (NCCL/XCCL/HCCL/...) require device tensors even
+    # though heads live on CPU.
     device = (
-        torch.device("cuda", torch.cuda.current_device())
-        if torch.distributed.get_backend(group) == "nccl"
+        accelerator.device()
+        if accelerator.is_accelerator_backend(str(torch.distributed.get_backend(group)))
         else value.device
     )
     # Bound extra device storage to one sample; disk-backed heads never enter
