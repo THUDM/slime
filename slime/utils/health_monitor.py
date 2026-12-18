@@ -1,5 +1,6 @@
 import logging
 import threading
+import time
 
 import ray
 import requests
@@ -32,7 +33,8 @@ class RolloutHealthMonitor:
         self._check_interval = args.rollout_health_check_interval
         self._check_timeout = args.rollout_health_check_timeout
         self._check_first_wait = args.rollout_health_check_first_wait
-        self._need_first_wait = True  # Need to wait after each resume
+        self._schedule = threading.Condition()
+        self._next_check_at = None
         self._check_lock = threading.Lock()
         # A background retire whose server exit was not confirmed; check_once raises it.
         self._retire_error = None
@@ -53,7 +55,7 @@ class RolloutHealthMonitor:
         logger.info("Starting RolloutHealthMonitor...")
         self._stop_event.clear()
         self._pause_event.set()
-        self._need_first_wait = True
+        self._next_check_at = None
         self._thread = threading.Thread(
             target=self._health_monitor_loop,
             name="RolloutHealthMonitor",
@@ -69,7 +71,9 @@ class RolloutHealthMonitor:
             return
 
         logger.info("Stopping RolloutHealthMonitor...")
-        self._stop_event.set()
+        with self._schedule:
+            self._stop_event.set()
+            self._schedule.notify_all()
         if timeout is None:
             timeout = self._check_timeout + 5
         self._thread.join(timeout=timeout)
@@ -83,7 +87,10 @@ class RolloutHealthMonitor:
     def pause(self, *, timeout=None) -> None:
         """Pause health checking. Called when engines are offloaded."""
         logger.info("Pausing health monitor...")
-        self._pause_event.set()
+        with self._schedule:
+            self._pause_event.set()
+            self._next_check_at = None
+            self._schedule.notify_all()
         # Finish an in-flight check before weights or memory ownership change.
         if not self._check_lock.acquire(timeout=self._check_timeout if timeout is None else timeout):
             raise TimeoutError("Health check did not finish before pause deadline")
@@ -92,56 +99,53 @@ class RolloutHealthMonitor:
     def resume(self) -> None:
         """Resume health checking. Called when engines are onloaded."""
         logger.info("Resuming health monitor...")
-        self._need_first_wait = True  # Need to wait after each resume
-        self._pause_event.clear()
+        with self._schedule:
+            self._pause_event.clear()
+            self._next_check_at = time.monotonic() + self._check_first_wait
+            self._schedule.notify_all()
 
     def _health_monitor_loop(self) -> None:
         while not self._stop_event.is_set():
-            # Wait while paused
-            while self._pause_event.is_set() and not self._stop_event.is_set():
-                self._stop_event.wait(timeout=0.5)
-
-            if self._stop_event.is_set():
-                break
-
-            # Do first wait after each resume (for large MoE models to be ready)
-            if self._need_first_wait:
-                logger.info(f"Health monitor doing first wait after resume: {self._check_first_wait}s")
-                if self._stop_event.wait(self._check_first_wait):
-                    logger.info("Health monitor stopped during first wait.")
-                    break
-                if self._pause_event.is_set():
-                    # Got paused during first wait, skip this round and wait again next resume
-                    logger.info("Health monitor paused during first wait, will wait again next resume.")
+            with self._schedule:
+                if self._stop_event.is_set():
+                    return
+                deadline = self._next_check_at
+                if deadline is None:
+                    self._schedule.wait()
                     continue
-                self._need_first_wait = False
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    self._schedule.wait(remaining)
+                    continue
 
-            # Run health checks
-            if not self._pause_event.is_set() and not self._stop_event.is_set():
-                try:
-                    self._run_health_checks()
-                except requests.RequestException:
-                    logger.exception("Failed to unregister an unhealthy worker; retaining it for the next check")
-                except Exception:
-                    # Monitoring must outlive a failed retire; later checks still run.
-                    logger.exception("Health check failed; checking again at the next interval")
-
-            # Wait for next check interval
-            if self._stop_event.wait(self._check_interval):
-                break
+            try:
+                self._run_health_checks(scheduled_at=deadline)
+            except requests.RequestException:
+                logger.exception("Failed to unregister an unhealthy worker; retaining it for the next check")
+            except Exception:
+                # Monitoring must outlive a failed retire; later checks still run.
+                logger.exception("Health check failed; checking again at the next interval")
+            finally:
+                with self._schedule:
+                    if self._next_check_at == deadline:
+                        self._next_check_at = time.monotonic() + self._check_interval
 
     def check_once(self) -> None:
         """Check at the rollout boundary, regardless of interval or warmup grace."""
         self._run_health_checks(force=True)
 
-    def _run_health_checks(self, *, force=False) -> None:
+    def _run_health_checks(self, *, force=False, scheduled_at=None) -> None:
         # The background thread and rollout-completion RPC share this lock, so
         # they cannot retire the same engine while another check uses its handle.
         with self._check_lock:
             if self._stop_event.is_set():
                 return
-            if not force and self._pause_event.is_set():
-                return
+            if not force:
+                with self._schedule:
+                    if self._pause_event.is_set() or (
+                        scheduled_at is not None and scheduled_at != self._next_check_at
+                    ):
+                        return
             retire_error = None
             if force:
                 # Consume any pending background error before probing so a fresh
