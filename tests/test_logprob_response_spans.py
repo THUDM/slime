@@ -72,6 +72,104 @@ def test_response_gather_preserves_packed_cp_tokens_and_gradients(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("response_lengths", [[1, 0, 3], [0, 0, 0], [6, 4, 1]])
+@pytest.mark.parametrize("temperature,apply_temperature", [(1.0, True), (0.7, True), (0.7, False)])
+def test_response_gather_cp1_handles_zero_response_length(
+    monkeypatch, response_lengths, temperature, apply_temperature
+):
+    _set_cp(monkeypatch, size=1, rank=0)
+    total_lengths = [12, 9, 7]
+    tokens = [torch.arange(length) + 100 * i for i, length in enumerate(total_lengths)]
+    logits = torch.randn(1, sum(total_lengths), 5, requires_grad=True)
+    reference = logits.detach().clone().requires_grad_()
+
+    actual = list(
+        get_responses(
+            logits,
+            args=Namespace(rollout_temperature=temperature, allgather_cp=False),
+            unconcat_tokens=tokens,
+            total_lengths=total_lengths,
+            response_lengths=response_lengths,
+            apply_temperature=apply_temperature,
+        )
+    )
+
+    divisor = temperature if apply_temperature else 1.0
+    expected_logits = []
+    end = 0
+    for (actual_logits, actual_tokens), sample_tokens, total, response in zip(
+        actual, tokens, total_lengths, response_lengths, strict=True
+    ):
+        end += total
+        if response == 0:
+            exp_logits = reference[0, :0]
+            exp_tokens = sample_tokens[:0]
+        else:
+            exp_logits = reference[0, end - response - 1 : end - 1] / divisor
+            exp_tokens = sample_tokens[-response:]
+        expected_logits.append(exp_logits)
+        torch.testing.assert_close(actual_logits, exp_logits)
+        torch.testing.assert_close(actual_tokens, exp_tokens)
+
+    sum((i + 1) * rows.square().sum() for i, (rows, _) in enumerate(actual)).backward()
+    sum((i + 1) * rows.square().sum() for i, rows in enumerate(expected_logits)).backward()
+    torch.testing.assert_close(logits.grad, reference.grad)
+
+
+@pytest.mark.unit
+def test_on_policy_distillation_post_process_rewards_zero_response_length():
+    from slime.rollout.on_policy_distillation import post_process_rewards
+    from slime.utils.types import Sample
+
+    s0 = Sample(
+        tokens=[1, 2, 3, 4],
+        response_length=0,
+        reward={"meta_info": {"input_token_logprobs": [[None], [-0.1], [-0.2], [-0.3]]}},
+    )
+    s1 = Sample(
+        tokens=[1, 2, 3, 4],
+        response_length=2,
+        reward={"meta_info": {"input_token_logprobs": [[None], [-0.1], [-0.2], [-0.3]]}},
+    )
+
+    post_process_rewards(Namespace(reward_key=None), [s0, s1])
+
+    assert s0.teacher_log_probs.shape == (0,)
+    torch.testing.assert_close(s1.teacher_log_probs, torch.tensor([-0.2, -0.3]))
+
+
+@pytest.mark.unit
+def test_sft_rollout_zero_response_length(monkeypatch):
+    from slime.rollout import sft_rollout
+    from slime.utils.types import Sample
+
+    class _DummyMaskGenerator:
+        def get_loss_mask(self, messages, tools=None):
+            return [10, 11, 12], [0, 0, 0]
+
+        def get_response_lengths(self, loss_masks):
+            return [0 for _ in loss_masks]
+
+    class _DummyBuffer:
+        def get_samples(self, batch_size):
+            return [[Sample(prompt=[{"role": "user", "content": "hi"}])]]
+
+    monkeypatch.setattr(sft_rollout, "TOKENIZER", object())
+    monkeypatch.setattr(sft_rollout, "PROCESSOR", object())
+    monkeypatch.setattr(sft_rollout, "MASK_GENERATOR", _DummyMaskGenerator())
+    monkeypatch.setattr(sft_rollout, "SAMPLE_PRINTED", True)
+
+    samples = sft_rollout.generate_rollout(
+        Namespace(hf_checkpoint="dummy", loss_mask_type="qwen", rollout_batch_size=1),
+        rollout_id=0,
+        data_buffer=_DummyBuffer(),
+    )
+    sample = samples[0][0]
+    assert sample.response_length == 0
+    assert sample.loss_mask == []
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("rank", "expected"),
     [
