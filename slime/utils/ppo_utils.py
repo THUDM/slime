@@ -782,84 +782,51 @@ def chunked_discounted_returns(
     discount: float,
     chunk_size: int = 128,
 ) -> torch.Tensor:
-    """
-    Compute discounted returns using a parallel scan within fixed-size chunks.
+    """Compute G[t] = rewards[t] + discount * G[t+1] for a batch of sequences.
 
-    This reduces the sequential dependency length from O(T) to O(T / chunk_size),
-    while keeping chunk computations fully parallelizable (O(C^2) per chunk).
-
-    Args:
-        rewards (Tensor): [B, T] reward sequence.
-        discount (float): Discount factor applied at each step.
-        chunk_size (int): sequence chunk length for parallel scan.
-
-    Returns:
-        Tensor: [B, T] discounted returns.
+    Compute local returns in parallel, then combine chunk totals in
+    logarithmically many rounds. The final chunk may be zero-padded.
     """
     assert rewards.ndim == 2
-    B, T = rewards.shape
+    batch, length = rewards.shape
+    if discount == 0.0 or length == 0:
+        return rewards.clone()
 
-    device = rewards.device
-    dtype = rewards.dtype
+    # Accumulate in at least fp32 and avoid rounding near-unit discounts to 1.
+    dtype = torch.float64 if rewards.dtype == torch.float64 else torch.float32
 
-    # Reformulate the backward recurrence as a forward scan on the reversed
-    # sequence: S[i] = rewards[i] + discount * S[i - 1].
-    rewards_rev = torch.flip(rewards, dims=[1])
+    # Older PyTorch versions reject floating-point CUDA cumsum in deterministic mode.
+    if discount == 1.0 and not (rewards.is_cuda and torch.are_deterministic_algorithms_enabled()):
+        return rewards.flip(1).cumsum(1, dtype=dtype).flip(1).to(rewards.dtype)
 
-    if T % chunk_size != 0:
-        pad = chunk_size - (T % chunk_size)
-        rewards_rev = F.pad(rewards_rev, (0, pad))
-    else:
-        pad = 0
+    pad = -length % chunk_size
+    if pad:
+        rewards = F.pad(rewards, (0, pad))
+    n_chunks = rewards.size(1) // chunk_size
 
-    B, T_pad = rewards_rev.shape
-    n_chunks = T_pad // chunk_size
-    rewards_chunks = rewards_rev.view(B, n_chunks, chunk_size)
+    # Entry (i, j) weights reward i in the return at j, for i >= j.
+    powers = discount ** torch.arange(chunk_size + 1, device=rewards.device, dtype=dtype)
+    idx = torch.arange(chunk_size, device=rewards.device)
+    offsets = (idx[:, None] - idx[None, :]).clamp_min(0)
+    weights = powers[offsets].tril()
+    local = rewards.to(dtype).reshape(-1, chunk_size) @ weights
+    local = local.to(dtype).view(batch, n_chunks, chunk_size)
 
-    idx = torch.arange(chunk_size, device=device)
-    row = idx[:, None]
-    col = idx[None, :]
-    diff = col - row
+    if n_chunks > 1:
+        # Each chunk needs the discounted total of all chunks to its right.
+        # Double the number of chunks covered by each total at every step.
+        totals = local[:, 1:, 0]
+        stride = 1
+        while stride < n_chunks - 1:
+            shifted = F.pad(totals[:, stride:], (0, stride))
+            totals = torch.add(totals, shifted, alpha=discount ** (stride * chunk_size))
+            stride *= 2
 
-    M = torch.zeros(chunk_size, chunk_size, device=device, dtype=dtype)
-    mask = diff >= 0
+        # The first token receives discount**chunk_size, the last receives discount.
+        carry = F.pad(totals, (0, 1))
+        local = torch.addcmul(local, carry.unsqueeze(-1), powers[1:].flip(0))
 
-    if discount == 0.0:
-        M[mask & (diff == 0)] = 1.0
-    else:
-        M[mask] = discount ** diff[mask].to(dtype)
-
-    if discount == 0.0:
-        pow_vec = torch.zeros(chunk_size, device=device, dtype=dtype)
-    else:
-        pow_vec = discount ** torch.arange(1, chunk_size + 1, device=device, dtype=dtype)
-
-    rewards_flat = rewards_chunks.reshape(B * n_chunks, chunk_size)
-    S_local_flat = rewards_flat @ M
-    S_local_chunks = S_local_flat.view(B, n_chunks, chunk_size)
-
-    lengths = [chunk_size] * n_chunks
-    if pad > 0:
-        lengths[-1] = chunk_size - pad
-
-    S_rev = rewards_rev.new_zeros(B, T_pad)
-    s_prev = torch.zeros(B, device=device, dtype=dtype)
-
-    for c in range(n_chunks):
-        Lc = lengths[c]
-        start = c * chunk_size
-        end = start + Lc
-
-        S_local = S_local_chunks[:, c, :Lc]
-        S_global = S_local + s_prev.unsqueeze(1) * pow_vec[:Lc]
-
-        S_rev[:, start:end] = S_global
-        s_prev = S_global[:, -1]
-
-    if pad > 0:
-        S_rev = S_rev[:, :T]
-
-    return torch.flip(S_rev, dims=[1])
+    return local.flatten(1)[:, :length].to(rewards.dtype).contiguous()
 
 
 def chunked_gae(
