@@ -15,6 +15,7 @@ import glob
 import gzip
 import json
 import os
+import re
 import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -708,8 +709,8 @@ def main():
         print_cross_rank_summary(analyses)
     else:
         if args.rank is not None:
-            target = f"TP-{args.rank}"
-            matching = [f for f in files if target in f]
+            target = re.compile(rf"(?<![A-Za-z0-9])TP-{args.rank}(?![0-9])")
+            matching = [f for f in files if target.search(os.path.basename(f))]
             if not matching:
                 print(f"No file found for rank {args.rank}")
                 sys.exit(1)
