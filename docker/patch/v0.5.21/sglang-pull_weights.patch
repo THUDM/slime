@@ -198,10 +198,10 @@ index 2490ccb3..adf48712 100644
          obj: CheckWeightsReqInput,
 diff --git a/python/sglang/srt/weight_sync/local_checkpoint.py b/python/sglang/srt/weight_sync/local_checkpoint.py
 new file mode 100644
-index 00000000..822abdb5
+index 00000000..5e29d3d7
 --- /dev/null
 +++ b/python/sglang/srt/weight_sync/local_checkpoint.py
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,371 @@
 +"""Host-local pull of published weights (the /pull_weights endpoint).
 +
 +A trainer publishes each weight sync as a version directory ``weight_v{N:06d}/``
@@ -267,8 +267,11 @@ index 00000000..822abdb5
 +    Seeds from the newest full checkpoint at or below the target — the engine's
 +    own base (``base_dir``) for a pure-delta stream, a published full version
 +    otherwise — then applies the remaining deltas in order. A local checkpoint
-+    already past the seed point just continues its delta chain. Raises on any
-+    per-tensor checksum mismatch (fail loud, never serve bad weights).
++    already past the seed point just continues its delta chain; one past the
++    target is left over from an earlier run on this host (a restart from an
++    older checkpoint, or a new stream) and is reseeded like a fresh host.
++    Raises on any per-tensor checksum mismatch (fail loud, never serve bad
++    weights).
 +    """
 +    # Object-store-backed shared filesystems lack cross-host read-after-write
 +    # consistency: the publisher's files only appear here after an explicit
@@ -278,6 +281,16 @@ index 00000000..822abdb5
 +        _load_hook(pre_read_hook)(source_dir, target_version)
 +    with _pull_lock(local_checkpoint_dir):
 +        applied = _read_applied_version(local_checkpoint_dir)  # None on a fresh host
++        if applied is not None and applied > target_version:
++            # Not this stream's history: reloading it would serve another run's
++            # weights under the requested version.
++            logger.warning(
++                "local checkpoint %s is at v%d, past the requested v%d; reseeding",
++                local_checkpoint_dir,
++                applied,
++                target_version,
++            )
++            applied = None
 +        # Scan back from the target for the newest full version. Stop at the
 +        # local state — below it a reset can never be needed (or, on a fresh
 +        # host, at 0 = the engine's base).
