@@ -211,8 +211,8 @@ def log_rollout_data(
                         )
                         log_dict[key] = (sum_value, count)
                         continue
-                    per_rank_sum = tensor.mean() * cp_size * count
-                    sum_value = per_rank_sum.item()
+                    log_dict[key] = (tensor.float().sum().item(), tensor.numel())
+                    continue
                 else:
                     sum_value = sum(value)
                 log_dict[key] = (sum_value, count)

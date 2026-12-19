@@ -367,3 +367,74 @@ def test_train_one_step_per_token_loss_report_invariant_to_cp(monkeypatch, mock_
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+def test_log_rollout_data_entropy_and_kl_are_cp_invariant_and_handle_empty_shards(monkeypatch):
+    from types import SimpleNamespace
+
+    from megatron.core import mpu
+
+    from slime.observability import train_metric_utils
+
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_rank", lambda: 0, raising=False)
+    monkeypatch.setattr(mpu, "is_pipeline_last_stage", lambda: True, raising=False)
+    monkeypatch.setattr(mpu, "get_data_parallel_world_size", lambda **kwargs: 1, raising=False)
+    args = SimpleNamespace(
+        ci_test=False,
+        log_multi_turn=False,
+        log_passrate=False,
+        log_correct_samples=False,
+        advantage_estimator="ppo",
+        log_reward_category=None,
+    )
+
+    def _run_cp_shards(cp_size: int, shard_entropies: list[list[torch.Tensor]], shard_kls: list[list[torch.Tensor]]):
+        monkeypatch.setattr(mpu, "get_context_parallel_world_size", lambda: cp_size, raising=False)
+        per_rank = []
+        for ent, kl in zip(shard_entropies, shard_kls, strict=True):
+            captured = {}
+            monkeypatch.setattr(
+                train_metric_utils,
+                "gather_log_data",
+                lambda name, a, step, metrics, _c=captured: _c.update(metrics),
+            )
+            data = {
+                "response_lengths": [2, 2],
+                "total_lengths": [4, 4],
+                "loss_masks": [torch.ones(2), torch.ones(2)],
+                "global_batch_sizes": [2],
+                "entropy": ent,
+                "kl": kl,
+            }
+            train_metric_utils.log_rollout_data(0, args, data)
+            per_rank.append(captured)
+        reduced = {}
+        for key in ("entropy", "kl"):
+            total_sum = sum(r[key][0] for r in per_rank)
+            total_cnt = sum(r[key][1] for r in per_rank)
+            reduced[key] = total_sum / total_cnt
+        return reduced
+
+    # Equal shards under cp_size=4 must NOT be inflated by cp_size (4x).
+    res_cp4 = _run_cp_shards(
+        cp_size=4,
+        shard_entropies=[[torch.tensor([0.5, 0.5]), torch.tensor([0.5, 0.5])] for _ in range(4)],
+        shard_kls=[[torch.tensor([0.25, 0.25]), torch.tensor([0.25, 0.25])] for _ in range(4)],
+    )
+    assert res_cp4["entropy"] == pytest.approx(0.5)
+    assert res_cp4["kl"] == pytest.approx(0.25)
+
+    # Empty response shard on one CP rank must not poison gathered mean with NaN.
+    res_empty = _run_cp_shards(
+        cp_size=2,
+        shard_entropies=[
+            [torch.empty(0), torch.empty(0)],
+            [torch.tensor([0.2, 0.4]), torch.tensor([0.6, 0.8])],
+        ],
+        shard_kls=[
+            [torch.empty(0), torch.empty(0)],
+            [torch.tensor([0.1, 0.2]), torch.tensor([0.3, 0.4])],
+        ],
+    )
+    assert res_empty["entropy"] == pytest.approx(0.5)
+    assert res_empty["kl"] == pytest.approx(0.25)
