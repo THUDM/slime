@@ -282,7 +282,9 @@ class UpdateWeightFromDiskDelta(UpdateWeightFromDistributed):
                     accelerator.current_stream().synchronize()
                     payload, pinned = buf, True
                 else:
-                    payload, pinned = flat.cpu().numpy(), False
+                    # The worker keeps these bytes as the next snapshot. On CPU,
+                    # .cpu() would alias weights updated in place before the next sync.
+                    payload, pinned = flat.to(device="cpu", copy=True).numpy(), False
                 self.total_bytes += nbytes
                 inflight.append(pool.submit(diff_and_compress, name, payload, nbytes, pinned))
                 if len(inflight) >= 2 * NUM_WORKERS:
