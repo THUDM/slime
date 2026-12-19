@@ -133,6 +133,11 @@ def should_run_periodic_action(
     if interval is None:
         return False
 
+    if interval <= 0:
+        raise ValueError(f"interval must be positive or None, got {interval}")
+    if num_rollout_per_epoch is not None and num_rollout_per_epoch <= 0:
+        raise ValueError(f"num_rollout_per_epoch must be positive or None, got {num_rollout_per_epoch}")
+
     if num_rollout is not None and rollout_id == num_rollout - 1:
         return True
 

@@ -1999,6 +1999,19 @@ def slime_validate_args(args):
         if args.start_rollout_id is None:
             args.start_rollout_id = 0
 
+    for interval_name in ("eval_interval", "save_interval"):
+        interval = getattr(args, interval_name, None)
+        if interval is not None and interval <= 0:
+            # Zero is a common way to ask for no periodic eval/save in other
+            # frameworks, but here None is the off switch. Without this check
+            # the run only fails with a modulo by zero after the first
+            # rollout and training step, and a negative interval silently
+            # behaves like its absolute value.
+            raise ValueError(
+                f"--{interval_name.replace('_', '-')} must be positive, got {interval}. "
+                "Omit it to disable the periodic action."
+            )
+
     if args.eval_interval is not None:
         assert args.eval_datasets, "Evaluation datasets must be configured when eval_interval is set."
 
