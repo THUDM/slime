@@ -17,12 +17,13 @@ def quantize_params_fp8(args, megatron_name, converted_named_params, quantizatio
     weight_block_size = quantization_config.get("weight_block_size", None)
     force_ue8m0_scale = getattr(args, "force_fp8_ue8m0_scale", False)
 
-    decoder_layers_pattern = r"module\.module\.decoder\.layers\.(\d+)\.(.+)"
+    # VLM wrappers (e.g. qwen3_5_vl, glm5_next) keep the GPT model under `language_model.`.
+    decoder_layers_pattern = r"module\.module\.(?:language_model\.)?decoder\.layers\.(\d+)\.(.+)"
     match = re.match(decoder_layers_pattern, megatron_name)
 
     if not match:
         # check mtp layers
-        mtp_layer_pattern = r"module\.module\.mtp\.layers\.(\d+)\.(.+)"
+        mtp_layer_pattern = r"module\.module\.(?:language_model\.)?mtp\.layers\.(\d+)\.(.+)"
         match = re.match(mtp_layer_pattern, megatron_name)
         if not match:
             return converted_named_params

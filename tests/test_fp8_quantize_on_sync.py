@@ -163,5 +163,51 @@ def test_non_e4m3_fp8_fmt_is_still_rejected():
         )
 
 
+# --- VLM wrappers (qwen3_5_vl, glm5_next) name the language model `module.module.language_model.*` ---
+
+QWEN3_5_PARAMS = [
+    ("decoder.layers.0.self_attention.linear_attn.in_proj_qkv.weight", (384, HIDDEN)),
+    ("decoder.layers.0.self_attention.linear_attn.in_proj_z.weight", (128, HIDDEN)),
+    ("decoder.layers.0.self_attention.linear_attn.out_proj.weight", (HIDDEN, 128)),
+    ("decoder.layers.3.self_attention.linear_qkv.weight", (QKV_ROWS, HIDDEN)),
+    ("decoder.layers.3.self_attention.linear_proj.weight", (HIDDEN, 256)),
+    ("decoder.layers.0.mlp.experts.linear_fc1.weight0", (256, HIDDEN)),
+    ("decoder.layers.0.mlp.experts.linear_fc2.weight0", (HIDDEN, 128)),
+    ("decoder.layers.0.mlp.shared_experts.linear_fc1.weight", (256, HIDDEN)),
+    ("decoder.layers.0.mlp.shared_experts.linear_fc2.weight", (HIDDEN, 128)),
+    ("decoder.layers.0.mlp.shared_experts.gate_weight", (1, HIDDEN)),
+    ("decoder.layers.0.mlp.router.weight", (8, HIDDEN)),
+    ("mtp.layers.0.eh_proj.weight", (HIDDEN, 2 * HIDDEN)),
+    ("mtp.layers.0.transformer_layer.self_attention.linear_qkv.weight", (QKV_ROWS, HIDDEN)),
+    ("mtp.layers.0.transformer_layer.mlp.experts.linear_fc1.weight0", (256, HIDDEN)),
+    ("mtp.layers.0.transformer_layer.mlp.shared_experts.linear_fc2.weight", (HIDDEN, 128)),
+]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("rest, shape", QWEN3_5_PARAMS, ids=[rest for rest, _ in QWEN3_5_PARAMS])
+def test_language_model_prefix_is_quantized_like_the_text_model(rest, shape):
+    param = _param(*shape)
+    text = convert_to_hf(ARGS, "qwen3_5", "module.module." + rest, param, QWEN3_5_FP8)
+    wrapped = convert_to_hf(ARGS, "qwen3_5", "module.module.language_model." + rest, param, QWEN3_5_FP8)
+
+    assert [(name, tensor.dtype) for name, tensor in wrapped] == [(name, tensor.dtype) for name, tensor in text]
+
+
+@pytest.mark.unit
+def test_language_model_prefix_quantizes_decoder_linears():
+    converted = convert_to_hf(
+        ARGS,
+        "qwen3_5",
+        "module.module.language_model.decoder.layers.3.self_attention.linear_qkv.weight",
+        _param(QKV_ROWS, HIDDEN),
+        QWEN3_5_FP8,
+    )
+
+    fp8, bf16 = _fp8_and_bf16(converted)
+    assert fp8 == {f"model.language_model.layers.3.self_attn.{p}_proj.weight" for p in "qkv"}
+    assert not bf16
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
