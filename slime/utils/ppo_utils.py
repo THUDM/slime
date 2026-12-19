@@ -356,6 +356,80 @@ def _get_vocab_parallel_rank_size(process_group) -> tuple[int, int]:
     return 0, 1
 
 
+class _SparseReplayLogProb(torch.autograd.Function):
+    """Normalize a sampled token over a sparse, sharded replay support."""
+
+    @staticmethod
+    def forward(ctx, logits, tokens, indices, tp_group, chunk_size, counts):
+        n, vocab = logits.shape
+        rank, _ = _get_vocab_parallel_rank_size(tp_group)
+        local = tokens - rank * vocab
+        owned = (local >= 0) & (local < vocab)
+        targets = torch.arange(n, device=logits.device) * vocab + local.clamp(0, vocab - 1)
+        target_logits = logits.reshape(-1).index_select(0, targets).masked_fill_(~owned, -torch.inf)
+
+        # The dense mask has set semantics. Count duplicate ids only once,
+        # and always count the sampled token separately on its owning rank.
+        indices = indices.sort().values
+        rows = indices // vocab
+        scores = logits.reshape(-1).index_select(0, indices)
+        scores[1:].masked_fill_(indices[1:] == indices[:-1], -torch.inf)
+        scores.masked_fill_(owned[rows] & (targets[rows] == indices), -torch.inf)
+
+        maxima = target_logits.scatter_reduce(0, rows, scores, reduce="amax", include_self=True)
+        _maybe_all_reduce(maxima, dist.ReduceOp.MAX, tp_group)
+        target_logits.sub_(maxima)
+        scores.sub_(maxima[rows]).exp_()
+        target_exp = target_logits.exp()
+        # Match the original FP32 reduction tree. Even a one-ulp change in
+        # the denominator can cross a BF16 rounding boundary in the LM head.
+        scratch = logits.new_empty((min(n, chunk_size), vocab))
+        denominator = torch.empty_like(target_exp)
+        offset = 0
+        for start, count in zip(range(0, n, chunk_size), counts, strict=True):
+            stop = min(start + chunk_size, n)
+            tile = scratch[: stop - start].zero_()
+            tile.view(-1).index_add_(
+                0, indices[offset : offset + count] - start * vocab, scores[offset : offset + count]
+            )
+            tile.view(-1).index_add_(0, targets[start:stop] - start * vocab, target_exp[start:stop])
+            denominator[start:stop] = tile.sum(dim=-1)
+            offset += count
+        # Combine target and denominator into one SUM after the row MAX.
+        stats = torch.stack((target_logits.masked_fill_(~owned, 0), denominator))
+        _maybe_all_reduce(stats, dist.ReduceOp.SUM, tp_group)
+        log_prob = stats[0] - stats[1].log()
+        if ctx.needs_input_grad[0]:
+            target_grad = (1 - target_exp / stats[1]).masked_fill_(~owned, 0)
+            ctx.save_for_backward(targets, target_grad, indices, scores.div_(stats[1][rows]))
+            ctx.shape = logits.shape
+        return log_prob.unsqueeze(-1)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_output):
+        targets, target_grad, indices, probs = ctx.saved_tensors
+        grad = grad_output.reshape(-1)
+        result = grad.new_zeros(ctx.shape)
+        result.view(-1)[targets] = target_grad * grad
+        # Duplicate and force-kept ids carry zero probability here.
+        result.view(-1).index_add_(0, indices, -probs * grad[indices // ctx.shape[1]])
+        return result, None, None, None, None, None
+
+
+def calculate_sparse_replay_log_probs(logits, tokens, indices, tp_group, chunk_size=-1):
+    """Compute FP32 log-probs at local flat support indices, always including the sampled token."""
+    n, vocab = logits.shape
+    chunk_size = chunk_size if chunk_size > 0 else n
+    if chunk_size >= n:
+        counts = [indices.numel()]
+    else:
+        # The support is on the host before transfer. Partition it without
+        # a GPU synchronization, using the same row chunks as the dense path.
+        counts = torch.bincount(indices // (vocab * chunk_size), minlength=(n + chunk_size - 1) // chunk_size).tolist()
+    return _SparseReplayLogProb.apply(logits, tokens, indices.to(logits.device), tp_group, chunk_size, counts)
+
+
 class _VocabParallelLogProbEntropy(torch.autograd.Function):
     @staticmethod
     def forward(
