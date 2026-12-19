@@ -1,0 +1,167 @@
+"""CPU unit tests for FP8 quantize-on-sync (``quantize_params_fp8``).
+
+With a block-FP8 ``--hf-checkpoint``, every weight that is FP8 in that checkpoint
+must leave ``convert_to_hf`` as ``float8_e4m3fn`` plus ``weight_scale_inv``
+(docs/en/advanced/low-precision.md). SGLang's FP8 parameters for those weights
+otherwise receive a BF16 tensor while keeping the old block scale.
+
+CPU stand-ins (the logic under test is unmodified): if SGLang is not installed,
+``slime.backends.megatron_utils.sglang`` is replaced by a module with the same
+``None`` fallbacks that file already uses for its optional UE8M0 helpers; the
+Triton block-cast kernel is replaced by an equivalent torch implementation.
+"""
+
+import importlib.util
+import sys
+import types
+from pathlib import Path
+
+import pytest
+import torch
+
+NUM_GPUS = 0
+
+# Same as tests/test_hf_to_megatron.py: in the CPU CI image (no Megatron), mount the
+# source package without executing megatron_utils' runtime patch initialization.
+try:
+    _has_megatron = importlib.util.find_spec("megatron.core") is not None
+except ModuleNotFoundError:
+    _has_megatron = False
+if not _has_megatron:
+    _megatron_utils = types.ModuleType("slime.backends.megatron_utils")
+    _megatron_utils.__path__ = [str(Path(__file__).resolve().parents[1] / "slime/backends/megatron_utils")]
+    sys.modules["slime.backends.megatron_utils"] = _megatron_utils
+
+if importlib.util.find_spec("sglang") is None:
+    _sglang_stub = types.ModuleType("slime.backends.megatron_utils.sglang")
+    _sglang_stub.quant_weight_ue8m0 = None
+    _sglang_stub.transform_scale_ue8m0 = None
+    _sglang_stub.should_deepgemm_weight_requant_ue8m0 = None
+    sys.modules.setdefault("slime.backends.megatron_utils.sglang", _sglang_stub)
+
+
+def _blockwise_cast_to_fp8_torch(x, block_size=None):
+    block_m, block_n = block_size or (128, 128)
+    m, n = x.shape
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    padded = x.new_zeros(-(-m // block_m) * block_m, -(-n // block_n) * block_n, dtype=torch.float32)
+    padded[:m, :n] = x.float()
+    blocks = padded.view(padded.shape[0] // block_m, block_m, padded.shape[1] // block_n, block_n)
+    scale = blocks.abs().amax(dim=(1, 3)).clamp(min=1e-10) / fp8_max
+    qweight = (blocks / scale[:, None, :, None]).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+    return qweight.view_as(padded)[:m, :n].contiguous(), scale
+
+
+if importlib.util.find_spec("triton") is None:
+    _kernel_stub = types.ModuleType("slime.backends.megatron_utils.kernels.fp8_kernel")
+    _kernel_stub.blockwise_cast_to_fp8_triton = _blockwise_cast_to_fp8_torch
+    sys.modules.setdefault("slime.backends.megatron_utils.kernels.fp8_kernel", _kernel_stub)
+
+from slime.backends.megatron_utils.megatron_to_hf import convert_to_hf  # noqa: E402
+from slime.backends.megatron_utils.megatron_to_hf.processors import quantizer_fp8  # noqa: E402
+
+FP8 = torch.float8_e4m3fn
+
+# quantization_config of the official FP8 releases (config.json on the Hugging Face Hub).
+MINIMAX_M2_5_FP8 = {
+    "activation_scheme": "dynamic",
+    "fmt": "float8_e4m3fn",
+    "quant_method": "fp8",
+    "weight_block_size": [128, 128],
+    "modules_to_not_convert": ["gate", "e_score_correction_bias", "lm_head"],
+}
+QWEN3_5_FP8 = {
+    "quant_method": "fp8",
+    "activation_scheme": "dynamic",
+    "weight_per_tensor": False,
+    "act_per_tensor": False,
+    "weight_block_size": [128, 128],
+}
+QWEN3_NEXT_FP8 = {
+    "activation_scheme": "dynamic",
+    "fmt": "e4m3",
+    "quant_method": "fp8",
+    "weight_block_size": [128, 128],
+}
+
+HIDDEN = 256
+ARGS = types.SimpleNamespace(
+    kv_channels=64,
+    hidden_size=HIDDEN,
+    num_attention_heads=4,
+    num_query_groups=2,
+    num_layers=40,
+    q_lora_rank=None,
+    vocab_size=320,
+    force_fp8_ue8m0_scale=False,
+)
+QKV_ROWS = (2 * 4 + 2 * 2) * 64  # Qwen3.5 gated attention: q + gate, k, v
+
+
+@pytest.fixture(autouse=True)
+def _torch_block_cast(monkeypatch):
+    monkeypatch.setattr(quantizer_fp8, "blockwise_cast_to_fp8_triton", _blockwise_cast_to_fp8_torch)
+
+
+def _param(*shape):
+    return (torch.randn(*shape, generator=torch.Generator().manual_seed(sum(shape))) * 0.02).to(torch.bfloat16)
+
+
+def _fp8_and_bf16(converted):
+    names = {name for name, _ in converted}
+    fp8, bf16 = set(), set()
+    for name, tensor in converted:
+        if not name.endswith(".weight"):
+            continue
+        if tensor.dtype == FP8:
+            assert name.replace(".weight", ".weight_scale_inv") in names, name
+            fp8.add(name)
+        else:
+            bf16.add(name)
+    return fp8, bf16
+
+
+# --- fmt spelling: "float8_e4m3fn" (official MiniMax-M2.x) is E4M3 -----------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fmt", ["e4m3", "e4m3fn", "float8_e4m3fn"])
+@pytest.mark.parametrize(
+    "name, shape",
+    [
+        ("module.module.decoder.layers.0.self_attention.linear_qkv.weight", ((4 + 2 * 2) * 64, HIDDEN)),
+        ("module.module.decoder.layers.0.mlp.experts.linear_fc1.weight3", (256, HIDDEN)),
+    ],
+)
+def test_minimax_m2_fp8_fmt_spellings_are_quantized(fmt, name, shape):
+    converted = convert_to_hf(ARGS, "minimax_m2", name, _param(*shape), dict(MINIMAX_M2_5_FP8, fmt=fmt))
+
+    fp8, bf16 = _fp8_and_bf16(converted)
+    assert fp8 and not bf16
+
+
+@pytest.mark.unit
+def test_minimax_m2_router_stays_bf16_with_official_config():
+    converted = convert_to_hf(
+        ARGS, "minimax_m2", "module.module.decoder.layers.0.mlp.router.weight", _param(8, HIDDEN), MINIMAX_M2_5_FP8
+    )
+
+    assert [(name, tensor.dtype) for name, tensor in converted] == [
+        ("model.layers.0.block_sparse_moe.gate.weight", torch.bfloat16)
+    ]
+
+
+@pytest.mark.unit
+def test_non_e4m3_fp8_fmt_is_still_rejected():
+    with pytest.raises(AssertionError, match="Unsupported FP8 format"):
+        convert_to_hf(
+            ARGS,
+            "minimax_m2",
+            "module.module.decoder.layers.0.self_attention.linear_qkv.weight",
+            _param((4 + 2 * 2) * 64, HIDDEN),
+            dict(MINIMAX_M2_5_FP8, fmt="e5m2"),
+        )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))

@@ -10,7 +10,9 @@ from ...sglang import quant_weight_ue8m0, should_deepgemm_weight_requant_ue8m0, 
 def quantize_params_fp8(args, megatron_name, converted_named_params, quantization_config, transform_ue8m0=True):
     assert quantization_config["quant_method"] == "fp8"
     fmt = quantization_config.get("fmt", "e4m3")
-    assert fmt == "e4m3", f"Unsupported FP8 format: {fmt}"
+    # "float8_e4m3fn" (the torch dtype name, used e.g. by the official MiniMax-M2.x checkpoints) and "e4m3fn"
+    # denote the same E4M3 format as "e4m3".
+    assert fmt in ("e4m3", "e4m3fn", "float8_e4m3fn"), f"Unsupported FP8 format: {fmt}"
     assert quantization_config["activation_scheme"] == "dynamic"
     weight_block_size = quantization_config.get("weight_block_size", None)
     force_ue8m0_scale = getattr(args, "force_fp8_ue8m0_scale", False)
