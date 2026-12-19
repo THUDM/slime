@@ -82,6 +82,25 @@ def quantize_params_fp8(args, megatron_name, converted_named_params, quantizatio
 
             return quantize_named_params
 
+    # Megatron-native Qwen3.5 GDN (--qwen-gdn-implementation megatron): the fused in_proj is split into
+    # in_proj_qkv / in_proj_z (FP8 in block-quantised checkpoints) and in_proj_b / in_proj_a (kept BF16).
+    if rest == "self_attention.in_proj.weight":
+        quantize_named_params = []
+        for converted_name, param in converted_named_params:
+            if converted_name.endswith((".linear_attn.in_proj_qkv.weight", ".linear_attn.in_proj_z.weight")):
+                quantize_named_params.extend(
+                    _quantize_param(
+                        converted_name,
+                        param,
+                        weight_block_size,
+                        transform_ue8m0,
+                        force_ue8m0_scale=force_ue8m0_scale,
+                    )
+                )
+            else:
+                quantize_named_params.append((converted_name, param))
+        return quantize_named_params
+
     if rest in [
         "self_attention.linear_proj.weight",
         "self_attention.linear_qkv.weight",
@@ -100,6 +119,10 @@ def quantize_params_fp8(args, megatron_name, converted_named_params, quantizatio
         "self_attention.linear_attn.in_proj_qkv.weight",
         "self_attention.linear_attn.in_proj_z.weight",
         "self_attention.linear_attn.out_proj.weight",
+        # Qwen3-Next GDN
+        "self_attention.linear_attn.in_proj_qkvz.weight",
+        # Megatron-native Qwen3.5 GDN
+        "self_attention.out_proj.weight",
     ]:
         quantize_named_params = []
         for converted_name, param in converted_named_params:

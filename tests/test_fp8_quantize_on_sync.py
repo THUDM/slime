@@ -209,5 +209,56 @@ def test_language_model_prefix_quantizes_decoder_linears():
     assert not bf16
 
 
+# --- GDN projections missing from the allow-list ----------------------------------------------------
+
+
+@pytest.mark.unit
+def test_qwen3_next_in_proj_qkvz_is_quantized_and_in_proj_ba_is_not():
+    qkvz = convert_to_hf(
+        ARGS,
+        "qwen3_next",
+        "module.module.decoder.layers.0.self_attention.linear_attn.in_proj_qkvz.weight",
+        _param(768, HIDDEN),
+        QWEN3_NEXT_FP8,
+    )
+    ba = convert_to_hf(
+        ARGS,
+        "qwen3_next",
+        "module.module.decoder.layers.0.self_attention.linear_attn.in_proj_ba.weight",
+        _param(32, HIDDEN),
+        QWEN3_NEXT_FP8,
+    )
+
+    assert _fp8_and_bf16(qkvz) == ({"model.layers.0.linear_attn.in_proj_qkvz.weight"}, set())
+    assert _fp8_and_bf16(ba) == (set(), {"model.layers.0.linear_attn.in_proj_ba.weight"})
+
+
+def _native_in_proj():
+    # --qwen-gdn-implementation megatron: one fused in_proj, split as q, k, v, z, beta, alpha.
+    param = _param(128 * 4 + 16 * 2, HIDDEN)
+    param.partition_sections = (128, 128, 128, 128, 16, 16)
+    return param
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prefix", ["module.module.", "module.module.language_model."])
+def test_native_qwen3_5_gdn_projections_match_the_checkpoint(prefix):
+    layer = "model.language_model.layers.0.linear_attn"
+    in_proj = convert_to_hf(
+        ARGS, "qwen3_5", prefix + "decoder.layers.0.self_attention.in_proj.weight", _native_in_proj(), QWEN3_5_FP8
+    )
+    out_proj = convert_to_hf(
+        ARGS, "qwen3_5", prefix + "decoder.layers.0.self_attention.out_proj.weight", _param(HIDDEN, 128), QWEN3_5_FP8
+    )
+
+    # Official Qwen3.5 FP8 checkpoints store in_proj_qkv / in_proj_z / out_proj as FP8 and
+    # in_proj_b / in_proj_a as BF16 (as tools/convert_hf_to_fp8.py does).
+    assert _fp8_and_bf16(in_proj) == (
+        {f"{layer}.in_proj_qkv.weight", f"{layer}.in_proj_z.weight"},
+        {f"{layer}.in_proj_b.weight", f"{layer}.in_proj_a.weight"},
+    )
+    assert _fp8_and_bf16(out_proj) == ({f"{layer}.out_proj.weight"}, set())
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
