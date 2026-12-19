@@ -55,7 +55,8 @@ def test_chunked_discounted_returns_preserves_right_padding():
         assert torch.count_nonzero(actual[i, length:]) == 0
 
 
-def test_reinforce_plus_plus_returns_matches_serial_for_variable_lengths(monkeypatch):
+@pytest.mark.parametrize("masked_kl", [0.2, torch.inf, torch.nan])
+def test_reinforce_plus_plus_returns_matches_serial_for_variable_lengths(monkeypatch, masked_kl):
     mpu = types.SimpleNamespace(get_context_parallel_world_size=lambda: 1)
     megatron = types.ModuleType("megatron")
     megatron_core = types.ModuleType("megatron.core")
@@ -72,7 +73,8 @@ def test_reinforce_plus_plus_returns_matches_serial_for_variable_lengths(monkeyp
 
     actual = get_reinforce_plus_plus_returns(
         rewards=rewards,
-        kl=kl,
+        # Changing KL on excluded tokens must not change any discounted return.
+        kl=[kl[0].masked_fill(loss_masks[0] == 0, masked_kl), kl[1]],
         loss_masks=loss_masks,
         response_lengths=[3, 3],
         total_lengths=[5, 3],
