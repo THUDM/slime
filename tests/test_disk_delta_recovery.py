@@ -125,6 +125,10 @@ def test_restart_publishes_restored_weights_above_every_attempt(tmp_path, delta_
     current["w"].add_(3)
     updater.update_weights()
     assert versions == [8, 9]
+    # Reuse the CPU tensor across two deltas without reseeding the snapshot.
+    current["w"].add_(1)
+    updater.update_weights()
+    assert versions == [8, 9, 10]
     current["w"].fill_(2)  # Optimizer/model rollback on a replacement trainer.
     replacement = make_updater()
     original_reload = replacement._reload_engines
@@ -140,7 +144,7 @@ def test_restart_publishes_restored_weights_above_every_attempt(tmp_path, delta_
     replacement.update_weights()
     current["w"].add_(1)
     replacement.update_weights()
-    assert versions == [8, 9, 10, 11, 12]
+    assert versions == [8, 9, 10, 11, 12, 13]
     assert (source / "weight_v000007").exists()
     assert (source / "weight_v000008/config.json").read_text() == (base / "config.json").read_text()
 
