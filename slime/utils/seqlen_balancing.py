@@ -177,32 +177,51 @@ def first_fit_pack(total_lengths, max_tokens_per_bin):
     return bins
 
 
+def _split_bin_by_tokens_with_sums(bin_indices: list[int], lengths) -> tuple[list[int], int, list[int], int]:
+    left: list[int] = []
+    right: list[int] = []
+    sum_left = 0
+    sum_right = 0
+    for idx in sorted(bin_indices, key=lambda i: -lengths[i]):
+        w = lengths[idx]
+        if sum_left <= sum_right:
+            left.append(idx)
+            sum_left += w
+        else:
+            right.append(idx)
+            sum_right += w
+    return left, sum_left, right, sum_right
+
+
 def _split_bin_by_tokens(bin_indices: list[int], lengths) -> list[list[int]]:
     """Split a bin's indices into two halves balanced by total tokens (LPT heuristic).
 
-    Returns ``[left, right]`` where both lists together cover ``bin_indices``. Because
-    each half is a strict subset of ``bin_indices``, both have token sums ``<=`` the
-    original bin's sum — useful when you need to grow a bin packing without ever
-    creating a bin larger than the originals.
+    Items are sorted by descending length and assigned to whichever half currently has
+    the smaller sum. Both halves are non-empty when ``len(bin_indices) >= 2``, and each
+    half's sum is ``<=`` the original bin's sum, which is useful when you need to grow
+    a bin packing without ever creating a bin larger than the originals.
     """
-    halves: list[list[int]] = [[], []]
-    sums = [0, 0]
-    for idx in sorted(bin_indices, key=lambda i: -lengths[i]):
-        h = 0 if sums[0] <= sums[1] else 1
-        halves[h].append(idx)
-        sums[h] += lengths[idx]
-    return halves
+    left, _, right, _ = _split_bin_by_tokens_with_sums(bin_indices, lengths)
+    return [left, right]
 
 
 def expand_bins_by_splitting(bins: list[list[int]], target_count: int, lengths) -> None:
     """Grow ``bins`` in place to ``target_count`` by repeatedly splitting the largest
     multi-sample bin via :func:`_split_bin_by_tokens`. Stops early if every remaining
     bin is a singleton (no bin can be split further)."""
-    while len(bins) < target_count:
-        candidates = [(sum(lengths[i] for i in b), idx) for idx, b in enumerate(bins) if len(b) > 1]
-        if not candidates:
-            break
-        _, idx = max(candidates)
-        left, right = _split_bin_by_tokens(bins[idx], lengths)
+    if len(bins) >= target_count:
+        return
+    # Max-heap keyed by (-sum, -idx) matches max((sum, idx)) tie-breaking exactly.
+    heap = [(-sum(lengths[i] for i in b), -idx) for idx, b in enumerate(bins) if len(b) > 1]
+    heapq.heapify(heap)
+    while len(bins) < target_count and heap:
+        _, neg_idx = heapq.heappop(heap)
+        idx = -neg_idx
+        left, sum_left, right, sum_right = _split_bin_by_tokens_with_sums(bins[idx], lengths)
         bins[idx] = left
+        new_idx = len(bins)
         bins.append(right)
+        if len(left) > 1:
+            heapq.heappush(heap, (-sum_left, -idx))
+        if len(right) > 1:
+            heapq.heappush(heap, (-sum_right, -new_idx))
