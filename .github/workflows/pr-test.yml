@@ -317,6 +317,10 @@ jobs:
               "test_file": "test_ppo_logprob_entropy_gpu.py"
             },
             {
+              "num_gpus": 2,
+              "test_file": "test_update_weight_tp_gpu.py"
+            },
+            {
               "num_gpus": 1,
               "test_file": "test_sglang_top_p_copy.py"
             },
@@ -1604,6 +1608,10 @@ jobs:
             {
               "num_gpus": 2,
               "test_file": "test_ppo_logprob_entropy_gpu.py"
+            },
+            {
+              "num_gpus": 2,
+              "test_file": "test_update_weight_tp_gpu.py"
             },
             {
               "num_gpus": 1,
