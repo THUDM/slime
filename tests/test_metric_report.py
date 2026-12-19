@@ -369,7 +369,6 @@ if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
 
 
-
 def test_log_rollout_data_entropy_and_kl_are_cp_invariant_and_handle_empty_shards(monkeypatch):
     from types import SimpleNamespace
 
