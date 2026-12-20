@@ -542,6 +542,7 @@ def train_one_step(
     num_microbatches: int,
     step_global_batch_size: int,
     microbatch_pbar=None,
+    step_loss_batch_size: int | None = None,
 ) -> tuple[dict[str, float], float]:
     """Execute a single pipeline-parallel training step.
 
@@ -560,16 +561,28 @@ def train_one_step(
         step_global_batch_size (int): Rollout count for this training step
             (total across DP; one "rollout" = one execution of one of the
             ``n_samples_per_prompt`` rollouts, which may emit >1 training
-            sample under compact / subagent). Used both as the loss
-            normalizer inside the closure and as the LR scheduler
-            ``increment``. In the common case (1 rollout = 1 sample) this
-            equals the per-step sample count, so behavior is unchanged.
+            sample under compact / subagent). Used as the LR scheduler
+            ``increment``, and as the loss normalizer when
+            ``step_loss_batch_size`` is not given. In the common case
+            (1 rollout = 1 sample) this equals the per-step sample count.
+        step_loss_batch_size (int | None): Rollouts of this step with at
+            least one loss token. Rollouts whose loss mask is all zero
+            (``remove_sample=True``) add nothing to the per-rollout-mean loss,
+            so they are left out of its normalizer. ``None`` keeps
+            ``step_global_batch_size``.
 
     Returns:
         tuple[dict[str, float], float]: Reduced loss dictionary (last stage only)
         and gradient norm for logging.
     """
     args = get_args()
+
+    # Per-rollout-mean loss normalizer. A step whose rollouts were all removed
+    # has an all-zero loss; keep the divisor at 1 so it stays zero, not NaN.
+    if step_loss_batch_size is None:
+        loss_divisor = step_global_batch_size
+    else:
+        loss_divisor = max(step_loss_batch_size, 1)
 
     # Set grad to zero.
     for model_chunk in model:
@@ -666,7 +679,7 @@ def train_one_step(
         if os.environ.get("ENABLE_ROUTING_REPLAY", "0") == "1":
             os.environ["ROUTING_REPLAY_STAGE"] = old_stage
 
-        return output_tensor, partial(loss_function, args, batch, num_microbatches, step_global_batch_size)
+        return output_tensor, partial(loss_function, args, batch, num_microbatches, loss_divisor)
 
     # Forward pass.
     forward_backward_func = get_forward_backward_func()
@@ -722,7 +735,7 @@ def train_one_step(
         loss_reduced = train_metric_utils.reduce_train_step_metrics(
             losses_reduced,
             calculate_per_token_loss=args.calculate_per_token_loss,
-            step_global_batch_size=step_global_batch_size,
+            step_global_batch_size=loss_divisor,
             cp_size=mpu.get_context_parallel_world_size(),
             dp_with_cp_group=mpu.get_data_parallel_group(with_context_parallel=True),
         )
@@ -743,6 +756,7 @@ def train(
     data_iterator: Sequence[DataIterator],
     num_microbatches: Sequence[int],
     global_batch_sizes: Sequence[int],
+    loss_batch_sizes: Sequence[int] | None = None,
 ) -> None:
     """Run training over a rollout consisting of multiple steps.
 
@@ -759,15 +773,23 @@ def train(
         global_batch_sizes (Sequence[int]): Rollout count per step (total
             across DP; one "rollout" = one execution of one of the
             ``n_samples_per_prompt`` rollouts of a prompt). Same length as
-            ``num_microbatches``; consumed by ``train_one_step`` for loss
-            scaling and LR scheduler increments. Equals per-step sample count
+            ``num_microbatches``; consumed by ``train_one_step`` for LR
+            scheduler increments (and loss scaling when ``loss_batch_sizes``
+            is not given). Equals per-step sample count
             in the common case (1 rollout = 1 sample).
+        loss_batch_sizes (Sequence[int] | None): Per step, the rollouts with
+            at least one loss token; the per-rollout-mean loss normalizer.
+            ``None`` falls back to ``global_batch_sizes``.
     """
     args = get_args()
 
     assert len(num_microbatches) == len(global_batch_sizes), (
         f"num_microbatches and global_batch_sizes must have the same length, "
         f"got {len(num_microbatches)} vs {len(global_batch_sizes)}"
+    )
+    assert loss_batch_sizes is None or len(loss_batch_sizes) == len(global_batch_sizes), (
+        f"loss_batch_sizes and global_batch_sizes must have the same length, "
+        f"got {len(loss_batch_sizes)} vs {len(global_batch_sizes)}"
     )
 
     for iterator in data_iterator:
@@ -868,6 +890,7 @@ def train(
             num_microbatches[step_id],
             global_batch_sizes[step_id],
             microbatch_pbar=microbatch_pbar,
+            step_loss_batch_size=None if loss_batch_sizes is None else loss_batch_sizes[step_id],
         )
 
         if step_id == 0:

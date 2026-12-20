@@ -21,7 +21,7 @@ from slime.observability.rollout_data_utils import (
     validate_rollout_routed_experts_for_replay,
 )
 from slime.utils.data import get_source
-from slime.utils.dp_schedule import build_dp_schedule
+from slime.utils.dp_schedule import build_dp_schedule, count_loss_rollouts_per_step
 from slime.utils.misc import Box, load_function
 from slime.utils.types import Sample
 
@@ -128,6 +128,10 @@ class BatchBuilder:
         """Write the global conversion once; every DP layout shares its records."""
         data = dict(data)
         data["total_lengths"] = [len(tokens) for tokens in data["tokens"]]
+        if data.get("rollout_mask_sums") is not None:
+            # Store loss presence as a plain inline list before tensorization so
+            # straw scheduling never materializes the rollout_mask_sums tensor.
+            data["_rollout_has_loss"] = [int(mask_sum > 0) for mask_sum in data["rollout_mask_sums"]]
         tensorize_rollout_data_for_training(data)
         # Keep selection/raw dependencies alive with the conversion. This also
         # makes a queue commit sufficient to recover a lost manager reply.
@@ -446,10 +450,11 @@ class BatchBuilder:
         """Build a schedule over one immutable conversion, without per-rank writes."""
         transport = self.args.rollout_data_transport
         if transport == "straw":
-            # Scheduling needs lengths and rollout identity only. In particular,
-            # replay must not read the full token or R3 payload on the manager.
+            # Scheduling needs lengths, rollout identity, and inline loss
+            # presence only. Replay must not materialize tensor payloads on the
+            # manager.
             reference = data if isinstance(data, DiskPayloadRef) else self.publish_converted(data)
-            data = reference.load(selection={"total_lengths": None, "rollout_ids": None})
+            data = reference.load(selection={"total_lengths": None, "rollout_ids": None, "_rollout_has_loss": None})
         total_lengths = data.get("total_lengths")
         if total_lengths is None:
             total_lengths = [len(tokens) for tokens in data["tokens"]]
@@ -461,6 +466,19 @@ class BatchBuilder:
             global_batch_size=self.args.global_batch_size,
             rollout_indices=data["rollout_ids"],
         )
+        # Per-rollout-mean loss divisor: rollouts whose loss mask is all zero
+        # (remove_sample=True) add nothing to the loss and must not dilute it.
+        rollout_loss_indicator = data.get("_rollout_has_loss")
+        if rollout_loss_indicator is None:
+            rollout_loss_indicator = data.get("rollout_mask_sums")
+        if rollout_loss_indicator is not None:
+            loss_batch_sizes = count_loss_rollouts_per_step(
+                data["rollout_ids"],
+                rollout_loss_indicator,
+                global_batch_size=self.args.global_batch_size,
+            )
+        else:
+            loss_batch_sizes = list(global_batch_sizes)
         fields = [
             "tokens",
             "multimodal_train_inputs",
@@ -499,6 +517,7 @@ class BatchBuilder:
             schedule = {
                 "partition": partition,
                 "global_batch_sizes": global_batch_sizes,
+                "loss_batch_sizes": loss_batch_sizes,
                 "num_microbatches": num_microbatches,
                 "micro_batch_indices": micro_batch_indices[rank],
             }

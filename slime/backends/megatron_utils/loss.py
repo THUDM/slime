@@ -1516,8 +1516,10 @@ def loss_function(
         batch: Mini-batch with "loss_masks", "response_lengths", and other
             keys required by the selected loss function.
         num_microbatches: Number of gradient accumulation steps.
-        step_global_batch_size: Sample count for the current training step
-            (total across DP). Replaces the legacy ``args.global_batch_size``
+        step_global_batch_size: Per-rollout-mean normalizer for the current
+            training step (total across DP): the rollouts that have at least
+            one loss token, so ``remove_sample`` rollouts do not dilute the
+            loss. Replaces the legacy ``args.global_batch_size``
             fallback so the train side stops depending on "every DP rank holds
             the same N samples".
         logits: Model outputs (policy or value head).
