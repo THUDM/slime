@@ -20,19 +20,19 @@ def decode_meta_array(
     if isinstance(keys, str):
         keys = (keys,)
     for key in keys:
-        if key in meta_info:
+        if key in meta_info and meta_info[key] is not None:
             value = meta_info[key]
             break
     else:
         return None
 
-    if value is None:
-        return None
     if isinstance(value, str):
         import pybase64
 
         value = pybase64.b64decode(value.encode("ascii"))
     if isinstance(value, bytes | bytearray | memoryview):
+        if memoryview(value).nbytes == 0:
+            return torch.empty(0, dtype=dtype)
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="The given buffer is not writable", category=UserWarning)
             return torch.frombuffer(value, dtype=dtype)

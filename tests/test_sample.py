@@ -18,9 +18,14 @@ Pins two contracts that the rollout / training boundary depends on:
 from __future__ import annotations
 
 import argparse
+import base64
+import struct
 
 import pytest
+import torch
 
+from slime.rollout.streaming_utils import SGLangStreamAccumulator
+from slime.utils.misc import decode_int32_meta_array
 from slime.utils.types import Sample
 
 
@@ -279,6 +284,105 @@ def test_spec_info_only_updated_when_speculative_enabled():
     with_spec.append_response_tokens(_make_args(speculative=True), tokens=[], trainable=True, meta_info=meta_info)
     assert with_spec.spec_info.spec_accept_token_num == 7
     assert with_spec.spec_info.spec_draft_token_num == 10
+
+
+def _b64_int32(values: list[int]) -> str:
+    return base64.b64encode(struct.pack(f"<{len(values)}i", *values)).decode("ascii")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("payload", ["", b"", bytearray(), memoryview(b"")])
+def test_decode_int32_meta_array_handles_empty_binary_buffers(payload):
+    decoded = decode_int32_meta_array({"top_p_token_ids": payload}, "top_p_token_ids")
+
+    assert torch.is_tensor(decoded)
+    assert decoded.dtype == torch.int32
+    assert decoded.shape == (0,)
+
+
+@pytest.mark.unit
+def test_decode_int32_meta_array_falls_back_when_primary_key_is_none():
+    decoded = decode_int32_meta_array(
+        {
+            "top_p_token_ids": None,
+            "top_p_kept_token_ids": _b64_int32([10, 11]),
+        },
+        ("top_p_token_ids", "top_p_kept_token_ids"),
+    )
+
+    assert torch.is_tensor(decoded)
+    torch.testing.assert_close(decoded, torch.tensor([10, 11], dtype=torch.int32))
+
+
+@pytest.mark.unit
+def test_stream_accumulator_accepts_zero_token_chunk_with_empty_top_p_buffer():
+    accumulator = SGLangStreamAccumulator(output_mode="incremental")
+    accumulator.add(
+        {
+            "text": "a",
+            "meta_info": {
+                "output_token_logprobs": [[-0.1, 11, None]],
+                "output_token_logprobs_length": 1,
+                "top_p_token_ids": _b64_int32([11]),
+                "top_p_token_offsets": _b64_int32([0, 1]),
+            },
+        }
+    )
+
+    update = accumulator.add(
+        {
+            "text": "",
+            "meta_info": {
+                "output_token_logprobs": [],
+                "output_token_logprobs_length": 1,
+                "top_p_token_ids": _b64_int32([]),
+                "top_p_token_offsets": _b64_int32([0]),
+            },
+        }
+    )
+
+    assert update.replace_call_state is False
+    assert update.tokens == []
+    assert accumulator.tokens == [11]
+
+
+@pytest.mark.unit
+def test_append_response_tokens_uses_top_p_fallback_keys_when_primary_keys_are_none():
+    sample = Sample(tokens=[0])
+    sample.append_response_tokens(
+        _make_args(),
+        tokens=[10],
+        log_probs=[-0.1],
+        trainable=True,
+        meta_info={
+            "top_p_token_ids": None,
+            "top_p_kept_token_ids": _b64_int32([10, 11]),
+            "top_p_token_offsets": None,
+            "top_p_kept_token_offsets": _b64_int32([0, 2]),
+            "finish_reason": {"type": "stop"},
+        },
+    )
+
+    torch.testing.assert_close(sample.rollout_top_p_token_ids, torch.tensor([10, 11], dtype=torch.int32))
+    torch.testing.assert_close(sample.rollout_top_p_token_offsets, torch.tensor([0, 2], dtype=torch.int32))
+
+
+@pytest.mark.unit
+def test_append_response_tokens_handles_empty_base64_routed_experts_when_no_rows_expected():
+    sample = Sample(tokens=[101])
+    args = argparse.Namespace(sglang_speculative_algorithm=False, num_layers=2, moe_router_topk=2)
+
+    sample.append_response_tokens(
+        args,
+        tokens=[],
+        trainable=True,
+        meta_info={
+            "routed_experts": _b64_int32([]),
+            "finish_reason": {"type": "abort"},
+        },
+    )
+
+    assert sample.rollout_routed_experts.shape == (0, 2, 2)
 
 
 if __name__ == "__main__":
