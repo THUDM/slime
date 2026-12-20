@@ -366,7 +366,7 @@ async def generate_and_rm(
 
         samples_need_reward = [sample for sample in samples if sample.reward is None]
         with trace_span(samples_need_reward, "reward_model"):
-            rewards = await batched_async_rm(args, samples_need_reward)
+            rewards = await asyncio.gather(*(async_rm(args, item) for item in samples_need_reward))
         for sample, reward in zip(samples_need_reward, rewards, strict=False):
             sample.reward = reward
         return samples
