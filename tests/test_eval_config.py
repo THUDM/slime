@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from slime.utils.eval_config import build_eval_dataset_configs
+from slime.utils.eval_config import build_eval_dataset_configs, ensure_dataset_list
 
 
 NUM_GPUS = 0
@@ -49,6 +49,26 @@ def test_non_spec_defaults_reach_every_dataset():
         assert dataset.rm_type == "deepscaler"
         assert dataset.repetition_penalty == 1.05
         assert dataset.eval_task_timeout == 120
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "datasets",
+    [
+        [{"name": "math", "path": "a.jsonl"}, {"name": "math", "path": "b.jsonl"}],
+        {"math": {"path": "a.jsonl"}, "other": {"name": "math", "path": "b.jsonl"}},
+    ],
+)
+def test_duplicate_eval_dataset_names_raise(datasets):
+    with pytest.raises(ValueError, match="Duplicate evaluation dataset name: 'math'"):
+        build_eval_dataset_configs(_args(), ensure_dataset_list(datasets), defaults={})
+
+
+@pytest.mark.unit
+def test_distinct_eval_names_can_share_a_path():
+    entries = [{"name": name, "path": "math.jsonl"} for name in ("greedy", "sampled")]
+    datasets = build_eval_dataset_configs(_args(), entries, defaults={})
+    assert [dataset.name for dataset in datasets] == ["greedy", "sampled"]
 
 
 @pytest.mark.unit
