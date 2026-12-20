@@ -5,12 +5,37 @@ import numpy as np
 import pytest
 import torch
 
+from slime.observability import rollout_metrics
 from slime.observability.rollout_metrics import _compute_agent_compaction_metrics, _compute_top_p_kept_vocab_metrics
 from slime.rollout.filter_hub.base_types import DynamicFilterOutput, MetricGatherer, call_dynamic_filter
 from slime.utils.misc import decode_int32_meta_array
 from slime.utils.types import Sample
 
 NUM_GPUS = 0
+
+
+@pytest.mark.parametrize("include_valid", [False, True])
+def test_eval_metrics_skip_empty_dataset(monkeypatch, caplog, include_valid):
+    args = Namespace(
+        custom_eval_rollout_log_function_path=None,
+        wandb_always_use_train_step=False,
+        log_passrate=True,
+        n_samples_per_eval_prompt=2,
+    )
+    logged = []
+    monkeypatch.setattr(rollout_metrics.logging_utils, "log", lambda args, data, step_key: logged.append(data))
+    data = {"filtered": {"rewards": [], "truncated": [], "samples": []}}
+    expected = {"eval/step": 7, "timing": 1.5}
+    if include_valid:
+        data["other"] = {"rewards": [1, 0], "truncated": [False, True]}
+        expected.update(
+            {"eval/other": 0.5, "eval/other-truncated_ratio": 0.5, "eval/other-pass@1": 0.5, "eval/other-pass@2": 1.0}
+        )
+
+    rollout_metrics.log_eval_rollout_data(7, args, data, extra_metrics={"timing": 1.5})
+
+    assert logged == [expected]
+    assert "filtered" in caplog.text
 
 
 def test_raw_reward_before_filters_counts_rejected_trajectories_once_before_mutation():
