@@ -1414,7 +1414,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--load-debug-rollout-data-subsample",
                 type=float,
                 default=None,
-                help="Subsample a portion of the debug rollout data for faster debugging.",
+                help="Keep a fraction in (0, 1] of the debug rollout data, with at least one row for nonempty inputs.",
             )
             parser.add_argument(
                 "--save-debug-train-data",

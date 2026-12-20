@@ -111,6 +111,9 @@ def validate_rollout_id_annotated(node, depth=0):
 
 
 def load_debug_rollout_data(path_template, *, rollout_id: int, subsample_ratio=None) -> list[Sample]:
+    if subsample_ratio is not None and not 0 < subsample_ratio <= 1:
+        raise ValueError(f"subsample_ratio must be in (0, 1], got {subsample_ratio}")
+
     path = path_template.format(rollout_id=rollout_id)
     if path.endswith(".straw.json"):
         from slime.data.archive import RolloutArchive
@@ -120,10 +123,13 @@ def load_debug_rollout_data(path_template, *, rollout_id: int, subsample_ratio=N
     else:
         data = torch.load(path, weights_only=False)["samples"]
         data = [Sample.from_dict(sample) for sample in data]
-    if subsample_ratio is not None:
+    if subsample_ratio is not None and data:
         original_num_rows = len(data)
-        rough_subsample_num_rows = int(original_num_rows * subsample_ratio)
-        data = data[: rough_subsample_num_rows // 2] + data[-rough_subsample_num_rows // 2 :]
+        # Keep at least one row: a zero-length tail would make data[-0:] select every row.
+        keep = max(1, int(original_num_rows * subsample_ratio))
+        head = keep // 2
+        tail = keep - head
+        data = data[:head] + data[-tail:]
         logger.info(
             "Subsample loaded debug rollout data using ratio=%s and change num rows %s -> %s",
             subsample_ratio,
