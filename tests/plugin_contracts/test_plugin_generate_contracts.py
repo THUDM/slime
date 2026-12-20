@@ -162,6 +162,23 @@ def test_custom_generate_function_path_supports_user_override(patch_generate_sta
     assert_sample_contract(result)
 
 
+def test_fanout_without_group_rm_scores_only_unrewarded_samples(patch_generate_state, monkeypatch):
+    async def custom_generate_list(args, sample: Sample, sampling_params: dict):
+        sample.status = Sample.Status.COMPLETED
+        scored = Sample(index=1, prompt="prompt-1", status=Sample.Status.COMPLETED, reward=0.0)
+        sibling = Sample(index=2, prompt="prompt-2", status=Sample.Status.COMPLETED)
+        return [sample, scored, sibling]
+
+    monkeypatch.setattr(patch_generate_state, "load_function", lambda _path: custom_generate_list)
+    args = make_args(
+        custom_generate_function_path="plugin_contracts.fake_generate",
+        custom_rm_path="plugin_contracts.test_plugin_path_loading_contracts.reference_single_rm",
+    )
+    result = asyncio.run(generate_and_rm(args, Sample(index=0, prompt="prompt-0"), sampling_params={}))
+
+    assert [sample.reward for sample in result] == [0.1, 0.0, 2.1]
+
+
 def test_generate_and_rm_group_rm_accepts_list_result_from_custom_generate(patch_generate_state, monkeypatch):
     sglang_rollout = patch_generate_state
 
