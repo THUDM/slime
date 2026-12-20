@@ -162,6 +162,28 @@ def test_is_correct_minerva_matches_int_answer():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("prediction", ["4,2", "4, 2", "4,,2", r"\boxed{4,2}", "4{,}2", r"4,\!2", r"4\text{ and }2"])
+def test_dapo_does_not_join_separate_numbers(prediction):
+    result = compute_score(f"Answer: {prediction}", "42")
+    assert result["acc"] is False
+    assert result["score"] == -1.0
+
+
+@pytest.mark.unit
+def test_dapo_conjunction_is_not_a_thousands_separator():
+    assert compute_score(r"Answer: 1\text{ and }234", "1234")["score"] == -1.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "prediction,label",
+    [("1,234,567", "1234567"), (r"\boxed{1{,}234}", "1,234"), (r"1,\!234", "1234"), ("-1{,}234", "-1234")],
+)
+def test_dapo_accepts_grouped_integer(prediction, label):
+    assert compute_score(f"Answer: {prediction}", label)["score"] == 1.0
+
+
+@pytest.mark.unit
 def test_is_correct_minerva_takes_last_answer_match():
     """Multiple ``Answer:`` lines → ``re.findall`` returns the list and
     the function picks ``[-1]`` (line 201). Pinning this means a model
