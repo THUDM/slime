@@ -283,6 +283,7 @@ def build_eval_dataset_configs(
         )
 
     datasets: list[EvalDatasetConfig] = []
+    seen_names: set[str] = set()
     for cfg in raw_config:
         cfg_dict = dict(cfg or {})
         _apply_dataset_field_overrides(args, cfg_dict, defaults, combined_specs)
@@ -292,5 +293,11 @@ def build_eval_dataset_configs(
             if key not in combined_specs:
                 cfg_dict.setdefault(key, value)
         dataset = EvalDatasetConfig(**cfg_dict)
+        # eval_rollout merges results by name, so a collision silently drops an entire dataset.
+        if dataset.name in seen_names:
+            raise ValueError(
+                f"Duplicate evaluation dataset name: {dataset.name!r}. Use a unique name for each dataset."
+            )
+        seen_names.add(dataset.name)
         datasets.append(dataset)
     return datasets
