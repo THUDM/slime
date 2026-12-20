@@ -77,7 +77,7 @@ async def generate_response(args, prompt, key):
                 response_content = contents[1].strip()
                 sample.reason_content = reason_content
                 sample.response_content = response_content
-                return response_content
+                return sample
         sample.reason_content = None
         sample.response_content = None
         return None
@@ -92,7 +92,7 @@ class Agent:
     def __init__(self):
         pass
 
-    async def run(self, args, prompt, max_retries: int = 1, key: str = None) -> str:
+    async def run(self, args, prompt, max_retries: int = 1, key: str = None) -> Sample | None:
         """Runs the agent by sending a prompt to the LLM."""
         for _i in range(max_retries):
             try:
@@ -114,7 +114,8 @@ class SolverAgent(Agent):
     async def generate_initial_solution(self, args, problem_statement) -> str:
         """Generates the first solution attempt."""
         prompt = SOLVER_PROMPT_TEMPLATE.format(problem_statement=problem_statement)
-        return await self.run(args, prompt, max_retries=3, key="solver")
+        sample = await self.run(args, prompt, max_retries=3, key="solver")
+        return sample.response_content if sample is not None else None
 
 
 class RewriterAgent(Agent):
@@ -123,7 +124,7 @@ class RewriterAgent(Agent):
     def __init__(self):
         super().__init__()
 
-    async def rewrite(self, args, problem_statement, previous_solutions: list[str]) -> str:
+    async def rewrite(self, args, problem_statement, previous_solutions: list[str]) -> Sample | None:
         """Generates the rewrited solution."""
 
         # Build the prompt template dynamically.
@@ -156,7 +157,8 @@ class SelectorAgent(Agent):
             format_params[f"solution{i+1}"] = solution
 
         prompt = template.format(**format_params)
-        return await self.run(args, prompt, max_retries=10, key="selector")
+        sample = await self.run(args, prompt, max_retries=10, key="selector")
+        return sample.response_content if sample is not None else None
 
     def extract_selected_solution_idx(self, response: str, candidate_solutions: list[str]) -> int:
         """Extracts the selected solution ID from the response."""
@@ -241,13 +243,11 @@ async def run_agent_system(args, sample):
         rewrite_worker(args, previous_solutions, problem_statement, worker_id)
         for worker_id in range(args.num_parallel)
     ]
-    rewrited_solutions_raw = await asyncio.gather(*tasks, return_exceptions=True)
+    results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    # Filter out failed tasks and keep only valid rewritten solutions.
-    rewrited_solutions = []
-    for _i, result in enumerate(rewrited_solutions_raw):
-        if isinstance(result, str):
-            rewrited_solutions.append(result)
+    # Gather preserves candidate order even when samples are scored in completion order.
+    candidates = [result for result in results if isinstance(result, Sample)]
+    rewrited_solutions = [candidate.response_content for candidate in candidates]
 
     rewards = await batched_async_rm(args, args.results_dict["rewriter"])
     for sample, reward in zip(args.results_dict["rewriter"], rewards, strict=False):
@@ -276,11 +276,7 @@ async def run_agent_system(args, sample):
         if selected_solution_idx is None:
             args.results_dict["selector"][0].reward = 0
         else:
-            selected_solution = rewrited_solutions[selected_solution_idx]
-            for sample in args.results_dict["rewriter"]:
-                if sample.response_content is not None and selected_solution in sample.response_content:
-                    args.results_dict["selector"][0].reward = sample.reward
-                    break
+            args.results_dict["selector"][0].reward = candidates[selected_solution_idx].reward
 
     ## If the final answer is correct, add a positive bonus to all rewards.
     ## Otherwise, add a negative penalty to all rewards.
