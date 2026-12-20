@@ -128,7 +128,7 @@ class UpdateWeightFromDiskDelta(UpdateWeightFromDistributed):
             for chunk in chunks:
                 tensors = [(name, tensor.detach().to(device="cpu", copy=True).contiguous()) for name, tensor in chunk]
                 for name, tensor in tensors:
-                    self._snapshot[name] = tensor.view(torch.uint8).numpy().reshape(-1)
+                    self._snapshot[name] = _flat_bytes(tensor).numpy()
                 writer.write(tensors, chunk_index)
                 chunk_index += dist.get_world_size()
             dist.barrier(group=get_gloo_group())
@@ -274,7 +274,7 @@ class UpdateWeightFromDiskDelta(UpdateWeightFromDistributed):
         inflight: deque = deque()
         try:
             for name, tensor in self._iter_hf_tensors():
-                flat = tensor.detach().contiguous().view(torch.uint8).reshape(-1)
+                flat = _flat_bytes(tensor)
                 nbytes = int(flat.numel())
                 if use_pinned and nbytes <= max_bytes:
                     buf = free_q.get()  # blocks when all buffers are in flight -> backpressures the gather
@@ -312,6 +312,16 @@ class UpdateWeightFromDiskDelta(UpdateWeightFromDistributed):
                 100.0 * changed / max(total, 1),
                 wire / 1e9,
             )
+
+
+def _flat_bytes(tensor: torch.Tensor) -> torch.Tensor:
+    """Expose raw bytes without changing the shape saved in the HF checkpoint."""
+    # A dtype view needs at least one dimension and unit stride on the last one.
+    # Empty and singleton slices can be contiguous even with a larger stride.
+    flat = tensor.detach().contiguous().reshape(-1)
+    if flat.stride(0) != 1:
+        flat = flat.clone(memory_format=torch.contiguous_format)
+    return flat.view(torch.uint8)
 
 
 def _atomic_write(path: str, data: bytes) -> None:
