@@ -162,6 +162,20 @@ def test_reward_correct_letter_metadata_overrides_label():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("label", [0, 0.0])
+@pytest.mark.parametrize("response, expected", [("Answer: B", 1.0), ("Answer: A", 0.0)])
+def test_correct_letter_takes_precedence_over_numeric_label(label, response, expected):
+    metadata = {"choices": ["alpha", "beta"], "correct_letter": " b "}
+    assert compute_gpqa_reward(response, label, metadata) == expected
+
+
+@pytest.mark.unit
+def test_invalid_correct_letter_preserves_numeric_label_fallback():
+    metadata = {"choices": ["alpha", "beta"], "correct_letter": "Z"}
+    assert compute_gpqa_reward("Answer: A", 0, metadata) == 1.0
+
+
+@pytest.mark.unit
 def test_reward_none_response_is_zero():
     """A nil response (custom_generate failure) must score 0, not crash."""
     assert compute_gpqa_reward(None, label="A") == 0.0

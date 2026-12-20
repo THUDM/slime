@@ -83,7 +83,7 @@ def compute_gpqa_reward(response: str, label, metadata: dict | None = None) -> f
         label_text = label.strip()
         if len(label_text) == 1 and label_text.upper() in valid_letters and not correct_letter:
             correct_letter = label_text.upper()
-    elif isinstance(label, (int, float)):
+    elif isinstance(label, (int, float)) and correct_letter not in valid_letters:
         idx = int(label)
         if 0 <= idx < len(valid_letters):
             correct_letter = valid_letters[idx]
