@@ -791,10 +791,17 @@ def compute_advantages_and_returns(args: Namespace, rollout_data: RolloutBatch) 
         old_rewards = rewards
         rewards = []
         kl_coef = -args.kl_coef
-        cp_rank = mpu.get_context_parallel_rank()
-        for reward, per_token_kl in zip(old_rewards, kl, strict=False):
+        cp_size = mpu.get_context_parallel_world_size()
+        for reward, per_token_kl, total, response in zip(
+            old_rewards, kl, total_lengths, response_lengths, strict=True
+        ):
             token_level_rewards = per_token_kl * kl_coef
-            if cp_rank == 0:
+            # Padding can put the last prediction on another rank and leave rank 0 empty.
+            owns_last = cp_size == 1
+            if cp_size > 1:
+                _, _, _, token_offsets = get_logits_and_tokens_offset_with_cp(total, response)
+                owns_last = any(end == total for _, end in token_offsets)
+            if response and owns_last:
                 token_level_rewards[-1] += reward
             rewards.append(token_level_rewards)
         advantages, returns = get_advantages_and_returns_batch(
