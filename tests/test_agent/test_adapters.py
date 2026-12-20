@@ -335,7 +335,8 @@ def test_anthropic_messages_streams_blocks():
     asyncio.run(run_case())
 
 
-def test_openai_chat_completions_streams_chunks_until_done():
+@pytest.mark.parametrize("include_usage", [None, False, True])
+def test_openai_chat_completions_streams_chunks_until_done(include_usage):
     async def run_case():
         async with FakeSGLangServer([[(-0.1, 401)]]) as sglang:
             tok = FakeTokenizer(outputs={(401,): "streamed text"})
@@ -344,10 +345,13 @@ def test_openai_chat_completions_streams_chunks_until_done():
             client = TestClient(TestServer(adapter.app))
             await client.start_server()
             try:
+                body = {"model": "m", "stream": True, "messages": [{"role": "user", "content": "x"}]}
+                if include_usage is not None:
+                    body["stream_options"] = {"include_usage": include_usage}
                 resp = await client.post(
                     "/v1/chat/completions",
                     headers={"Authorization": "Bearer sid-os"},
-                    json={"model": "m", "stream": True, "messages": [{"role": "user", "content": "x"}]},
+                    json=body,
                 )
                 raw = await resp.text()
             finally:
@@ -357,6 +361,16 @@ def test_openai_chat_completions_streams_chunks_until_done():
         events = _parse_sse(raw)
         chunks = [p for _, p in events if isinstance(p, dict)]
         assert chunks[0]["choices"][0]["delta"] == {"role": "assistant"}
+        prompt_tokens = len(sglang.requests[0]["input_ids"])
+        usage = {"prompt_tokens": prompt_tokens, "completion_tokens": 1, "total_tokens": prompt_tokens + 1}
+        if include_usage:
+            final = chunks.pop()
+            assert final["choices"] == [] and final["usage"] == usage
+            assert all(chunk["usage"] is None for chunk in chunks)
+        elif include_usage is False:
+            assert all("usage" not in chunk for chunk in chunks)
+        else:
+            assert chunks[-1]["usage"] == usage
         assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
         assert events[-1] == ("message", "[DONE]")
 
