@@ -430,6 +430,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--rollout-ignore-eos",
+                action="store_true",
+                default=False,
+                help="Ignore EOS during rollout to generate up to rollout-max-response-len for performance testing.",
+            )
+            parser.add_argument(
                 "--rollout-skip-special-tokens",
                 action="store_true",
                 default=False,
