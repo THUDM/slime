@@ -796,5 +796,40 @@ def test_update_weight_broadcast_mode_argument_removed(monkeypatch):
         parser.parse_args(["--rollout-batch-size", "1", "--update-weight-broadcast-mode", "flattened-bucket"])
 
 
+@pytest.mark.unit
+def test_debug_rollout_only_syncs_critic_gpus_and_keeps_offload_train_false_for_ppo(monkeypatch):
+    module = load_slime_arguments_module(monkeypatch)
+    args = make_slime_validate_args(
+        debug_rollout_only=True,
+        advantage_estimator="ppo",
+        colocate=False,
+        actor_num_gpus_per_node=8,
+        actor_num_nodes=1,
+        rollout_num_gpus=4,
+    )
+
+    args, _ = module.slime_validate_args(args)
+
+    assert args.actor_num_gpus_per_node == 4
+    assert args.actor_num_nodes == 1
+    assert args.critic_num_gpus_per_node == 4
+    assert args.critic_num_nodes == 1
+    assert args.offload_train is False
+    assert args.offload_rollout is False
+
+
+@pytest.mark.unit
+def test_debug_rollout_only_requires_rollout_num_gpus_without_colocate_or_external(monkeypatch):
+    module = load_slime_arguments_module(monkeypatch)
+    args = make_slime_validate_args(
+        debug_rollout_only=True,
+        colocate=False,
+        rollout_num_gpus=None,
+    )
+
+    with pytest.raises(ValueError, match="requires --rollout-num-gpus"):
+        module.slime_validate_args(args)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
