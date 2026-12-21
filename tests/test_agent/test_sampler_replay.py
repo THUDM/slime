@@ -95,6 +95,42 @@ def capture(top_p, sc, r3, missing=None):
     return asyncio.run(run())
 
 
+@pytest.mark.parametrize("limit", [1, 2, 3])
+def test_context_limit_drops_prompt_only_replay(limit):
+    turn = capture(0.95, True, False)
+    manager = TrajectoryManager(fork_threshold_tokens=0)
+    manager.record_turn(
+        "s",
+        turn=turn,
+        prompt_messages=[{"role": "user", "content": "repair"}],
+        response_message={"role": "assistant", "content": "inspect"},
+    )
+    assert manager.get_trajectory("s", base_sample=Sample(index=0), reward=1, max_sample_tokens=limit) == []
+
+
+@pytest.mark.parametrize("limit", [6, 7])
+def test_context_limit_checks_for_training_tokens_after_masking_shared_prefix(limit):
+    first = capture(0.95, True, False)
+    user, assistant = {"role": "user", "content": "repair"}, {"role": "assistant", "content": "inspect"}
+    manager = TrajectoryManager(fork_threshold_tokens=0)
+    manager.record_turn("s", turn=first, prompt_messages=[user], response_message=assistant)
+    for token in (9, 8):
+        manager.record_turn(
+            "s",
+            turn=replace(first, prompt_ids=first.prompt_ids + first.output_ids + [token]),
+            prompt_messages=[user, assistant, {"role": "tool", "content": str(token)}],
+            response_message={"role": "assistant", "content": "fixed"},
+        )
+
+    samples = manager.get_trajectory("s", base_sample=Sample(index=0), reward=1, max_sample_tokens=limit)
+    # At six tokens the second branch has only the shared answer and tool output.
+    assert [s.loss_mask for s in samples] == ([[1, 1, 0]] if limit == 6 else [[1, 1, 0, 1], [0, 0, 0, 1]])
+    for sample in samples:
+        assert sample.response_length == len(sample.loss_mask) == len(sample.rollout_log_probs)
+        assert len(sample.rollout_top_p_token_offsets) == sample.response_length + 1
+        assert sample.reward == 1
+
+
 @pytest.mark.parametrize(
     "top_p,sc,r3",
     [(0.95, False, False), (0.95, True, False), (1.0, True, False), (0.95, True, True), (1.0, True, True)],
