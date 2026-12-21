@@ -305,8 +305,9 @@ class _SampleBuilder:
         self.loss_mask.extend([loss_mask] * len(ids))
         self.logprobs.extend(logprobs if logprobs else [0.0] * len(ids))
 
-    def has_trained_response(self) -> bool:
-        return any(self.loss_mask[self.leading_prompt_len :])
+    def has_trained_response(self, max_sample_tokens: int) -> bool:
+        # Check the same prefix that to_sample retains, after masking shared turns.
+        return any(self.loss_mask[self.leading_prompt_len : max_sample_tokens or None])
 
     def to_sample(
         self, base_sample: Sample, extra_metadata: dict[str, Any] | None, max_sample_tokens: int = 0
@@ -596,7 +597,7 @@ class TrajectoryManager:
         return [
             builder.to_sample(base_sample, md, max_sample_tokens)
             for builder in self._split_chain_into_builders(chain)
-            if builder.has_trained_response()
+            if builder.has_trained_response(max_sample_tokens)
         ]
 
 
