@@ -489,13 +489,16 @@ class _VocabParallelLogProbEntropy(torch.autograd.Function):
         grad_entropy_input = None
         if ctx.with_entropy_grad and grad_entropy is not None and grad_entropy.numel() > 0:
             # In the unmasked path, entropy_softmax aliases log_prob_softmax.
-            # Build entropy grad before mutating log_prob_softmax below.
+            # Build the entropy grad before reusing the softmax on the final backward.
             grad_entropy_input = sum_softmax_times_logits - vocab_parallel_logits
             grad_entropy_input.mul_(entropy_softmax)
             grad_entropy_input.mul_(grad_entropy.reshape(-1, 1))
 
         vocab_parallel_size = log_prob_softmax.size(-1)
-        grad_input = log_prob_softmax.neg_()
+        # A retained graph needs the original probabilities on the next backward.
+        # Keep the single-use path allocation-free; if the engine flag is unavailable, play it safe.
+        keep_graph = getattr(torch._C._autograd, "_get_current_graph_task_keep_graph", None)
+        grad_input = log_prob_softmax.neg() if keep_graph is None or keep_graph() else log_prob_softmax.neg_()
         grad_2d = grad_input.view(-1, vocab_parallel_size)
         arange_1d = torch.arange(grad_2d.size(0), device=grad_2d.device)
         target_update = (~target_mask).to(dtype=grad_2d.dtype)
