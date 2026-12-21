@@ -267,6 +267,33 @@ def test_anthropic_messages_nonstream_records_token_segments():
     asyncio.run(run_case())
 
 
+@pytest.mark.parametrize(
+    "overrides, expected",
+    [
+        ({"temperature": None, "top_p": None, "top_k": None}, (0.7, 1.0, 8)),
+        ({"temperature": 0, "top_k": -1}, (0, 1.0, -1)),
+    ],
+)
+def test_openai_only_non_null_sampling_fields_override_session_defaults(overrides, expected):
+    async def run_case():
+        async with FakeSGLangServer([[(-0.3, 201)]]) as sglang:
+            adapter = openai.OpenAIAdapter(tokenizer=FakeTokenizer(outputs={(201,): "hi"}), sglang_url=sglang.url)
+            adapter.open_session("sid", sampling_defaults={"temperature": 0.7, "top_p": 1.0, "top_k": 8})
+            async with TestClient(TestServer(adapter.app)) as client:
+                resp = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": "Bearer sid"},
+                    json={"model": "m", "messages": [{"role": "user", "content": "hello"}], **overrides},
+                )
+                assert resp.status == 200, await resp.text()
+            samples = await _drain(adapter, "sid")
+            params = sglang.requests[0]["sampling_params"]
+            assert (params["temperature"], params["top_p"], params["top_k"]) == expected
+            assert len(samples) == 1 and samples[0].tokens[-1] == 201
+
+    asyncio.run(run_case())
+
+
 def test_openai_chat_completions_nonstream_records_token_segments():
     async def run_case():
         async with FakeSGLangServer([[(-0.3, 201)]]) as sglang:
