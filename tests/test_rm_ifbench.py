@@ -53,3 +53,7 @@ def test_keep_compact_or_shared_kwargs(build_example, kwargs, expected):
 @pytest.mark.unit
 def test_all_blank_instructions(build_example):
     assert build_example({"instruction_id_list": [None, " "]}) is None
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))
