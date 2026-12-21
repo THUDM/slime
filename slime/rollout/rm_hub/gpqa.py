@@ -90,11 +90,18 @@ def compute_gpqa_reward(response: str, label, metadata: dict | None = None) -> f
 
     if not correct_letter and choices and label_text:
         normalized_label = _normalize_text(label_text)
+        # Normalization drops signs and case, so e.g. "5" and "-5" collide.
+        # Keep the first normalized match only as a fallback for inexact labels.
+        match_idx = None
         for idx, choice in enumerate(choices):
-            if _normalize_text(str(choice)) == normalized_label:
-                correct_letter = valid_letters[idx]
-                metadata.setdefault("correct_answer", choice)
+            if str(choice).strip() == label_text:
+                match_idx = idx
                 break
+            if match_idx is None and _normalize_text(str(choice)) == normalized_label:
+                match_idx = idx
+        if match_idx is not None:
+            correct_letter = valid_letters[match_idx]
+            metadata.setdefault("correct_answer", choices[match_idx])
 
     extracted_letter = _extract_letter_from_response(response, valid_letters)
     if extracted_letter and correct_letter:
