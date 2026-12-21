@@ -203,6 +203,23 @@ def test_grade_answer_sympy_equivalent_expressions():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "given, reference, expected",
+    [
+        ("[1,234)", "[1,234]", False),
+        ("(-2,999]", "[-2,999]", False),
+        ("[1,234]", "1234", False),
+        ("1234", "(1,234)", False),
+        ("[0,100]", "[0.0, 100.0]", True),
+        ("(1,234,567, 9)", "(1234567, 9)", True),
+        ("1,234", "1234", True),
+    ],
+)
+def test_math_reward_distinguishes_interval_and_thousands_commas(given, reference, expected):
+    assert grade_answer_verl(r"\boxed{" + given + "}", reference) is expected
+
+
+@pytest.mark.unit
 def test_grade_answer_sympy_fraction_must_match_exactly():
     """Reducible fractions are intentionally NOT considered equal — pinning
     the explicit ``_is_frac`` short-circuit at math_utils.py:453-456."""
