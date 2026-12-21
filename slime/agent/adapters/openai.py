@@ -115,19 +115,37 @@ def _translate_messages(messages: list[dict]) -> list[dict]:
         each response, so keeping the wire ids would diverge the replay match.
     """
     translated: list[dict] = []
+    call_ids = []
+    results = []
+
+    def flush_results():
+        # Templates pair tool results by position. Reorder only a complete,
+        # unambiguous group before dropping the wire IDs.
+        if len(call_ids) > 1 and len(call_ids) == len(results):
+            result_ids = [msg.get("tool_call_id") for msg in results]
+            if all(isinstance(i, str) and i for i in call_ids + result_ids):
+                by_id = dict(zip(result_ids, results, strict=True))
+                if len(by_id) == len(call_ids) and by_id.keys() == set(call_ids):
+                    results[:] = [by_id[i] for i in call_ids]
+        for result in results:
+            translated.append({"role": "tool", "content": flatten_content(result.get("content"))})
+        results.clear()
+        call_ids.clear()
+
     for msg in messages:
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
+        if role == "tool":
+            results.append(msg)
+            continue
+        flush_results()
         content = msg.get("content")
         if role == "developer":  # OpenAI Responses API alias
             role = "system"
 
         if role in {"system", "user"}:
             translated.append({"role": role, "content": flatten_content(content)})
-        elif role == "tool":
-            # drop tool_call_id -- wire-only correlation field; see docstring
-            translated.append({"role": "tool", "content": flatten_content(content)})
         elif role == "assistant":
             assistant: dict[str, Any] = {
                 "role": "assistant",
@@ -141,6 +159,7 @@ def _translate_messages(messages: list[dict]) -> list[dict]:
             for call in tool_calls:
                 if not isinstance(call, dict):
                     continue
+                call_ids.append(call.get("id"))
                 function = call.get("function") or {}
                 name = function.get("name") or call.get("name") or "tool"
                 arguments = function.get("arguments")
@@ -161,6 +180,7 @@ def _translate_messages(messages: list[dict]) -> list[dict]:
                 assistant["tool_calls"] = normalized
             translated.append(assistant)
         # unknown roles are silently dropped
+    flush_results()
     return translated
 
 
