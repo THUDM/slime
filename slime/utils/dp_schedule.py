@@ -165,6 +165,15 @@ def build_dp_schedule(
         )
 
         # 2. Align mbs count to a multiple of ``align_to``.
+        if not args.use_dynamic_batch_size and len(sample_indices) % (args.micro_batch_size * align_to) != 0:
+            raise AssertionError(
+                f"static path: step_size ({len(sample_indices)}) is not a multiple of "
+                f"dp_size * micro_batch_size * mb_group ({args.micro_batch_size * align_to}); got "
+                f"step_size={len(sample_indices)}, micro_batch_size={args.micro_batch_size}, "
+                f"dp_size={dp_size}, mb_group={mb_group if vpp_size > 1 else 1}. "
+                f"Splitting or ragged static mbs would break the fixed-size invariant; adjust the config "
+                f"so step_size % (dp_size * micro_batch_size * mb_group) == 0."
+            )
         target_K = max(((len(step_mbs) + align_to - 1) // align_to) * align_to, align_to)
         if target_K != len(step_mbs):
             if args.use_dynamic_batch_size:
@@ -173,15 +182,6 @@ def build_dp_schedule(
                     f"dynamic path: could only produce {len(step_mbs)} mbs after maximal splitting; "
                     f"need {target_K}. step {step_i} has {len(sample_indices)} samples, below the "
                     f"alignment threshold ({align_to})."
-                )
-            else:
-                raise AssertionError(
-                    f"static path: num_mbs ({len(step_mbs)}) is not a multiple of "
-                    f"dp_size * mb_group ({align_to}); got "
-                    f"step_size={len(sample_indices)}, micro_batch_size={args.micro_batch_size}, "
-                    f"dp_size={dp_size}, mb_group={mb_group if vpp_size > 1 else 1}. "
-                    f"Splitting static mbs would break the fixed-size invariant; adjust the config "
-                    f"so step_size % (dp_size * micro_batch_size * mb_group) == 0."
                 )
 
         K = len(step_mbs)
