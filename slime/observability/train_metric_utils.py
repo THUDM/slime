@@ -1,8 +1,8 @@
 import logging
 from argparse import Namespace
+from collections.abc import Callable
 from copy import deepcopy
 
-import numpy as np
 import torch
 import torch.distributed as dist
 
@@ -89,11 +89,13 @@ def gather_and_reduce_log_dict(
     dp_size: int,
     dp_src_rank: int,
     dp_group,
+    extrema: dict[str, Callable[[list[float]], float]] | None = None,
 ) -> dict | None:
     """Gather per-rank log dicts and reduce each metric on ``dp_src_rank``.
 
-    ``(sum, count)`` tuples reduce to ``Σsum / Σcount``; plain values reduce
-    to a mean across ranks. The helper stays free of reporting side effects so
+    ``(sum, count)`` tuples reduce to ``Σsum / Σcount``. Plain values reduce
+    to a mean across ranks unless an extrema reducer is supplied for the key.
+    The helper stays free of reporting side effects so
     CPU multi-process tests can exercise it with real ``torch.distributed``.
     """
     if dist.get_rank() == dp_src_rank:
@@ -103,7 +105,9 @@ def gather_and_reduce_log_dict(
         for key in log_dict:
             values = [item[key] for item in gathered]
             first = values[0]
-            if isinstance(first, tuple) and len(first) == 2:
+            if extrema is not None and key in extrema:
+                reduced[key] = extrema[key](values)
+            elif isinstance(first, tuple) and len(first) == 2:
                 total_sum = sum(value[0] for value in values)
                 total_count = sum(value[1] for value in values)
                 reduced[key] = total_sum / total_count if total_count else 0.0
@@ -119,6 +123,8 @@ def gather_log_data(
     args: Namespace,
     rollout_id: int,
     log_dict: dict[str, "float | tuple[float, float]"],
+    *,
+    extrema: dict[str, Callable[[list[float]], float]] | None = None,
 ) -> dict[str, float] | None:
     """Gather per-rank metrics and report them through the configured trackers."""
     from megatron.core import mpu
@@ -128,6 +134,7 @@ def gather_log_data(
         dp_size=mpu.get_data_parallel_world_size(with_context_parallel=True),
         dp_src_rank=mpu.get_data_parallel_src_rank(with_context_parallel=True),
         dp_group=mpu.get_data_parallel_group_gloo(with_context_parallel=True),
+        extrema=extrema,
     )
     if reduced is None:
         return None
@@ -308,36 +315,29 @@ def log_multi_turn_data(rollout_id: int, args: Namespace, rollout_data: RolloutB
     if mpu.get_tensor_model_parallel_rank() != 0 or not mpu.is_pipeline_last_stage():
         return
 
+    loss_masks = rollout_data.get("loss_masks", [])
+    raw_response_lengths = [mask.shape[0] for mask in loss_masks]
+    stats = {
+        "raw_response_length/response_length": raw_response_lengths,
+        "wo_obs_response_length/response_length": [mask.sum().item() for mask in loss_masks],
+        "multi_turn_metric/round_number": rollout_data.get("round_number", []),
+    }
     log_dict = {}
-    for key, value in rollout_data.items():
-        if key == "loss_masks" and value:
-            device = value[0].device
-            raw_response_lengths = torch.tensor(
-                [item.shape[0] for item in value],
-                dtype=torch.float32,
-                device=device,
-            )
-            log_dict["raw_response_length/response_length_mean"] = raw_response_lengths.mean().item()
-            log_dict["raw_response_length/response_length_max"] = raw_response_lengths.max().item()
-            log_dict["raw_response_length/response_length_min"] = raw_response_lengths.min().item()
-            log_dict["raw_response_length/response_length_clip_ratio"] = (
-                (raw_response_lengths >= args.rollout_max_response_len).float().mean().item()
-            )
-
-            wo_obs_response_lengths = torch.tensor(
-                [item.sum().item() for item in value],
-                dtype=torch.float32,
-                device=device,
-            )
-            log_dict["wo_obs_response_length/response_length_mean"] = wo_obs_response_lengths.mean().item()
-            log_dict["wo_obs_response_length/response_length_max"] = wo_obs_response_lengths.max().item()
-            log_dict["wo_obs_response_length/response_length_min"] = wo_obs_response_lengths.min().item()
-        if key == "round_number":
-            round_number_array = np.array(value)
-            log_dict["multi_turn_metric/round_number_mean"] = np.mean(round_number_array)
-            log_dict["multi_turn_metric/round_number_max"] = np.max(round_number_array)
-            log_dict["multi_turn_metric/round_number_min"] = np.min(round_number_array)
-    gather_log_data("multi_turn", args, rollout_id, log_dict)
+    extrema = {}
+    for metric, values in stats.items():
+        if not values:
+            continue
+        log_dict[f"{metric}_mean"] = (sum(values), len(values))
+        log_dict[f"{metric}_min"] = min(values)
+        log_dict[f"{metric}_max"] = max(values)
+        extrema[f"{metric}_min"] = min
+        extrema[f"{metric}_max"] = max
+    if raw_response_lengths:
+        log_dict["raw_response_length/response_length_clip_ratio"] = (
+            sum(length >= args.rollout_max_response_len for length in raw_response_lengths),
+            len(raw_response_lengths),
+        )
+    gather_log_data("multi_turn", args, rollout_id, log_dict, extrema=extrema)
 
 
 def log_passrate(rollout_id: int, args: Namespace, rollout_data: RolloutBatch) -> None:
