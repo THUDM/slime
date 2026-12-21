@@ -186,6 +186,22 @@ def test_grade_answer_mathd_canonical_equivalences(given, gt):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "given, reference, expected",
+    [
+        ("x<=2", "x>=2", False),
+        ("x>=2", "2", False),
+        ("x!=2", "x=2", False),
+        ("x<=2", "x <= 2", True),
+        ("k = 2", "2", True),
+    ],
+)
+def test_math_reward_preserves_comparisons(given, reference, expected):
+    assert grade_answer_mathd(given, reference) is expected
+    assert grade_answer_verl(r"\boxed{" + given + "}", reference) is expected
+
+
+@pytest.mark.unit
 def test_grade_answer_mathd_rejects_different():
     assert grade_answer_mathd("42", "43") is False
 
