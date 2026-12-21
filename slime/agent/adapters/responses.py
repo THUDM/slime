@@ -234,8 +234,10 @@ class ResponsesAdapter(OpenAIAdapter):
             if item["type"] == "message":
                 part = item["content"][0]
                 await emit("response.content_part.added", **common, content_index=0, part={**part, "text": ""})
-                await emit("response.output_text.delta", **common, content_index=0, delta=part["text"])
-                await emit("response.output_text.done", **common, content_index=0, text=part["text"])
+                # Both text events require a list. Rollout logprobs cover raw model
+                # tokens, which need not align with the parsed visible text.
+                await emit("response.output_text.delta", **common, content_index=0, delta=part["text"], logprobs=[])
+                await emit("response.output_text.done", **common, content_index=0, text=part["text"], logprobs=[])
                 await emit("response.content_part.done", **common, content_index=0, part=part)
             else:
                 prefix = (
