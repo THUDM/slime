@@ -12,10 +12,14 @@ from slime.utils.misc import should_run_periodic_action
 
 def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
     release_train = args.release_train
+    full_disk_weight_update = (
+        getattr(args, "update_weight_mode", "full") == "full"
+        and getattr(args, "update_weight_transport", "nccl") == "disk"
+    )
 
     actor_model, critic_model = create_training_models(args, pgs, rollout_manager)
 
-    if args.offload_rollout and not release_train:
+    if args.offload_rollout and not release_train and not full_disk_weight_update:
         ray.get(rollout_manager.onload_weights.remote())
 
     # Always push actor weights to rollout once weights are loaded.
@@ -83,7 +87,7 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
             )
 
         offload_train(actor_trains)
-        if args.offload_rollout and not release_train:
+        if args.offload_rollout and not release_train and not full_disk_weight_update:
             ray.get(rollout_manager.onload_weights.remote())
         was_paused = ray.get(rollout_manager.pause_rollout_admission.remote())
         actor_model.update_weights()
