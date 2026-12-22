@@ -67,6 +67,10 @@ def _install_fake_deps(monkeypatch):
     update_weight_pkg.__path__ = [str(REPO_ROOT / "slime" / "backends" / "megatron_utils" / "update_weight")]
     slime_utils_pkg = types.ModuleType("slime.utils")
     slime_utils_pkg.__path__ = [str(REPO_ROOT / "slime" / "utils")]
+    accelerator_mod = types.ModuleType("slime.utils.accelerator")
+    accelerator_mod.device = lambda: "cuda:0"
+    accelerator_mod.current_device = lambda: "cuda:0"
+    accelerator_mod.ipc_collect = lambda: None
 
     dist_mod = types.ModuleType("torch.distributed")
 
@@ -109,10 +113,10 @@ def _install_fake_deps(monkeypatch):
     expert_routing_mod = types.ModuleType("slime.backends.megatron_utils.update_weight.expert_routing")
     expert_routing_mod.configure_expert_routing = lambda *args, **kwargs: (None, [])
 
-    hf_weight_iterator_base_mod = types.ModuleType(
-        "slime.backends.megatron_utils.update_weight.hf_weight_iterator_base"
+    hf_weight_iterator_direct_mod = types.ModuleType(
+        "slime.backends.megatron_utils.update_weight.hf_weight_iterator_direct"
     )
-    hf_weight_iterator_base_mod.HfWeightIteratorBase = types.SimpleNamespace(create=lambda *args, **kwargs: None)
+    hf_weight_iterator_direct_mod.HfWeightIteratorDirect = lambda *args, **kwargs: None
 
     slime_utils_types_mod = types.ModuleType("slime.utils.types")
     slime_utils_types_mod.ParamInfo = type("ParamInfo", (), {})
@@ -133,6 +137,7 @@ def _install_fake_deps(monkeypatch):
     monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils", megatron_utils_pkg)
     monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.update_weight", update_weight_pkg)
     monkeypatch.setitem(sys.modules, "slime.utils", slime_utils_pkg)
+    monkeypatch.setitem(sys.modules, "slime.utils.accelerator", accelerator_mod)
     monkeypatch.setitem(sys.modules, "torch", torch_mod)
     monkeypatch.setitem(sys.modules, "torch.distributed", dist_mod)
     monkeypatch.setitem(sys.modules, "ray", ray_mod)
@@ -145,8 +150,8 @@ def _install_fake_deps(monkeypatch):
     monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.update_weight.expert_routing", expert_routing_mod)
     monkeypatch.setitem(
         sys.modules,
-        "slime.backends.megatron_utils.update_weight.hf_weight_iterator_base",
-        hf_weight_iterator_base_mod,
+        "slime.backends.megatron_utils.update_weight.hf_weight_iterator_direct",
+        hf_weight_iterator_direct_mod,
     )
     monkeypatch.setitem(sys.modules, "slime.utils.types", slime_utils_types_mod)
     monkeypatch.setitem(sys.modules, "slime.utils.distributed_utils", distributed_utils_mod)
@@ -221,6 +226,68 @@ def test_source_rank_pads_empty_colocated_bucket_entries(monkeypatch):
             "weight_version": "7",
         }
     ]
+
+
+@pytest.mark.parametrize("support", [True, False, None])
+@pytest.mark.parametrize("load_format", [None, "custom"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_distributed_broadcast_selects_compatible_format(monkeypatch, support, load_format, empty):
+    _install_fake_deps(monkeypatch)
+    distributed_utils = sys.modules["slime.utils.distributed_utils"]
+    distributed_utils.init_process_group = lambda **kwargs: None
+    common_name = "slime.backends.megatron_utils.update_weight.common"
+    common = types.ModuleType(common_name)
+    common.all_gather_param = lambda *args: None
+    common.named_params_and_buffers = lambda *args: []
+    monkeypatch.setitem(sys.modules, common_name, common)
+
+    if support is None:
+        monkeypatch.delattr(_FakeFlattenedTensorBucket, "supports_multi_dtypes")
+    else:
+        monkeypatch.setattr(_FakeFlattenedTensorBucket, "supports_multi_dtypes", support)
+
+    module_name = "slime.backends.megatron_utils.update_weight.update_weight_from_distributed"
+    module_path = REPO_ROOT / "slime/backends/megatron_utils/update_weight/update_weight_from_distributed.py"
+    spec = importlib.util.spec_from_file_location(module_name, module_path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, module_name, module)
+    spec.loader.exec_module(module)
+
+    broadcasts, waited = [], []
+    group = object()
+
+    def broadcast(tensor, src, group, async_op):
+        broadcasts.append((tensor, src, group, async_op))
+        return types.SimpleNamespace(wait=lambda: waited.append(tensor))
+
+    monkeypatch.setattr(module.dist, "broadcast", broadcast, raising=False)
+    engines = [types.SimpleNamespace(update_weights_from_distributed=_FakeRemoteMethod()) for _ in range(2)]
+    tensors = (
+        []
+        if empty
+        else [
+            ("weight", types.SimpleNamespace(dtype="float16", shape=(2, 3), data="weight-data")),
+            ("scale", types.SimpleNamespace(dtype="float32", shape=(2,), data="scale-data")),
+        ]
+    )
+    refs = module.update_weights_from_distributed("test-group", group, 4, engines, tensors, load_format=load_format)
+
+    flattened = bool(tensors) and support and load_format is None
+    expected_tensors = [("flattened", ("weight", "scale"))] if flattened else [t.data for _, t in tensors]
+    assert broadcasts == [(tensor, 0, group, True) for tensor in expected_tensors]
+    assert waited == expected_tensors
+    assert refs == ["ref-1", "ref-1"]
+    for engine in engines:
+        assert engine.update_weights_from_distributed.calls == [
+            {
+                "names": [name for name, _ in tensors],
+                "dtypes": [tensor.dtype for _, tensor in tensors],
+                "shapes": [tensor.shape for _, tensor in tensors],
+                "group_name": "test-group",
+                "weight_version": "4",
+                "load_format": "flattened_bucket" if flattened else load_format,
+            }
+        ]
 
 
 if __name__ == "__main__":

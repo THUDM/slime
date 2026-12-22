@@ -1,8 +1,11 @@
 import argparse
+import logging
 
 from sglang.srt.server_args import ServerArgs
 from sglang_router.launch_router import RouterArgs
 from slime.utils.http_utils import _wrap_ipv6
+
+logger = logging.getLogger(__name__)
 
 
 # TODO: use all sglang router arguments with `--sglang-router` prefix
@@ -42,6 +45,12 @@ def add_sglang_arguments(parser):
     parser = add_sglang_router_arguments(parser)
     parser.set_defaults(router_balance_abs_threshold=10, router_balance_rel_threshold=1.2)
     parser.add_argument("--sglang-server-concurrency", type=int, default=512)
+    parser.add_argument(
+        "--sglang-python-executable",
+        default=None,
+        help="Python executable or activation wrapper used to start SGLang server subprocesses. "
+        "Must exist on every rollout node. Ray actors remain in the training environment.",
+    )
 
     old_add_argument = parser.add_argument
 
@@ -84,6 +93,13 @@ def add_sglang_arguments(parser):
 
         if canonical_name_for_skip_check and canonical_name_for_skip_check in skipped_args:
             return  # Skip this entire argument definition
+
+        # Existing Slime scripts also use the field name when SGLang's CLI
+        # shortens it to --fp8-gemm-backend / --fp4-gemm-backend.
+        if canonical_name_for_skip_check in ("fp8_gemm_runner_backend", "fp4_gemm_runner_backend"):
+            legacy_flag = f"--{canonical_name_for_skip_check.replace('_', '-')}"
+            if legacy_flag not in name_or_flags:
+                name_or_flags = (*name_or_flags, legacy_flag)
 
         # If not skipped, proceed to prefix flags and dest
         new_name_or_flags_list = []
@@ -152,7 +168,18 @@ def validate_args(args):
         ("sglang_ep_size", "sglang_expert_parallel_size"),
         ("sglang_moe_dp_size", "sglang_moe_data_parallel_size"),
     ):
-        value = getattr(args, current_name) if hasattr(args, current_name) else getattr(args, legacy_name)
+        if hasattr(args, current_name):
+            value = getattr(args, current_name)
+        elif hasattr(args, legacy_name):
+            value = getattr(args, legacy_name)
+        else:
+            logger.warning(
+                "The installed SGLang registered neither %s nor %s; "
+                "skipping compatibility alias normalization for this parameter.",
+                current_name,
+                legacy_name,
+            )
+            continue
         setattr(args, current_name, value)
         setattr(args, legacy_name, value)
 
