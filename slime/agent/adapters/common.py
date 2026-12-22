@@ -510,7 +510,7 @@ def _sampling_params(session: Any, body: dict, *, max_token_keys: tuple[str, ...
             break
 
     for src_k, dst_k in (("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k")):
-        if src_k in body:
+        if body.get(src_k) is not None:
             sp[dst_k] = body[src_k]
 
     for key in stop_keys:
