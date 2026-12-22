@@ -18,9 +18,12 @@ Pins two contracts that the rollout / training boundary depends on:
 from __future__ import annotations
 
 import argparse
+from types import SimpleNamespace
 
 import pytest
+import torch
 
+from slime.rollout.on_policy_distillation import post_process_rewards
 from slime.utils.types import Sample
 
 
@@ -279,6 +282,62 @@ def test_spec_info_only_updated_when_speculative_enabled():
     with_spec.append_response_tokens(_make_args(speculative=True), tokens=[], trainable=True, meta_info=meta_info)
     assert with_spec.spec_info.spec_accept_token_num == 7
     assert with_spec.spec_info.spec_draft_token_num == 10
+
+
+# ---------------------------------------------------------------------------
+# OPD post_process_rewards — empty responses must not inherit prompt logprobs
+# ---------------------------------------------------------------------------
+
+
+def _make_opd_sample(log_probs: list[float], response_length: int) -> Sample:
+    return Sample(
+        tokens=[1, 2, 3],
+        response_length=response_length,
+        reward={
+            "meta_info": {
+                "input_token_logprobs": [[value, index] for index, value in enumerate(log_probs)],
+            }
+        },
+    )
+
+
+@pytest.mark.unit
+def test_opd_empty_response_has_no_teacher_logprobs():
+    """response_length == 0 must yield an empty tensor, not the whole prompt.
+
+    Python's ``t[-0:]`` is the full sequence, so the old slicing silently
+    assigned every prompt logprob to an empty response.
+    """
+    sample = _make_opd_sample([-0.1, -0.2, -0.3], response_length=0)
+    args = SimpleNamespace(reward_key=None)
+
+    raw_rewards, rewards = post_process_rewards(args, [sample])
+
+    assert raw_rewards == rewards == [0.0]
+    assert sample.teacher_log_probs.numel() == 0
+    assert sample.teacher_log_probs.dtype == torch.float32
+
+
+@pytest.mark.unit
+def test_opd_nonempty_response_keeps_only_response_logprobs():
+    sample = _make_opd_sample([-0.1, -0.2, -0.3, -0.4], response_length=2)
+    args = SimpleNamespace(reward_key=None)
+
+    post_process_rewards(args, [sample])
+
+    assert sample.teacher_log_probs.tolist() == pytest.approx([-0.3, -0.4])
+
+
+@pytest.mark.unit
+def test_opd_mixed_empty_and_nonempty_samples_do_not_share_prompts():
+    empty = _make_opd_sample([-0.1, -0.2, -0.3], response_length=0)
+    nonempty = _make_opd_sample([-1.1, -1.2, -1.3, -1.4], response_length=2)
+    args = SimpleNamespace(reward_key=None)
+
+    post_process_rewards(args, [empty, nonempty])
+
+    assert empty.teacher_log_probs.numel() == 0
+    assert nonempty.teacher_log_probs.tolist() == pytest.approx([-1.3, -1.4])
 
 
 if __name__ == "__main__":
