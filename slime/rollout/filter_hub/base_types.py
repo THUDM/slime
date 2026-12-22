@@ -35,7 +35,10 @@ def call_dynamic_filter(fn, args, samples, **kwargs):
         trajectories = [sample[-1] if isinstance(sample, list) else sample for sample in samples]
         if all(sample.reward is not None for sample in trajectories):
             rewards = [sample.get_reward_value(args) for sample in trajectories]
-            reward_stats = (float(sum(rewards)), len(rewards))
+            # OPD and other custom post-processors consume structured rewards
+            # later. Only publish a mean when the whole group has scalar scores.
+            if not any(isinstance(reward, dict) for reward in rewards):
+                reward_stats = (float(sum(rewards)), len(rewards))
 
     output = fn(args, samples, **kwargs) if fn is not None else True
 
