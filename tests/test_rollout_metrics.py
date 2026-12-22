@@ -54,6 +54,27 @@ def test_raw_reward_before_filters_omits_incomplete_candidate_statistics(missing
     assert "rollout/raw_reward_before_filters" not in gatherer.collect()
 
 
+@pytest.mark.parametrize("batch_filter", [False, True])
+def test_raw_reward_before_filters_skips_structured_rewards(batch_filter):
+    # OPD keeps the teacher response intact until reward post-processing.
+    args = Namespace(reward_key=None, rollout_sample_filter_path="example.batch_filter" if batch_filter else None)
+    teacher = {"meta_info": {"input_token_logprobs": [[None, 1], [-0.5, 2]]}}
+    sample = Sample(reward=teacher)
+    gatherer = MetricGatherer()
+    gatherer.on_group_completed(call_dynamic_filter(lambda *a: True, args, [Sample(reward=1.0)]))
+
+    def reject(args, group):
+        assert group[0].reward is teacher
+        return DynamicFilterOutput(keep=False, reason="custom")
+
+    output = call_dynamic_filter(None if batch_filter else reject, args, [sample])
+    assert output.keep is batch_filter
+    assert output.raw_reward_stats is None
+    assert sample.reward is teacher
+    gatherer.on_group_completed(output)
+    assert "rollout/raw_reward_before_filters" not in gatherer.collect()
+
+
 @pytest.mark.parametrize("batch_filter", [None, "example.batch_filter"])
 def test_raw_reward_before_filters_only_needs_one_value_when_filtering_is_enabled(batch_filter):
     args = Namespace(reward_key=None, rollout_sample_filter_path=batch_filter)
