@@ -109,6 +109,14 @@ def test_conversion_rejects_response_length_outside_tokens(response_length):
         builder().convert([sample])
 
 
+@pytest.mark.parametrize("mask", [(1, 1), (0, 0)])
+def test_conversion_requires_a_prompt_token_for_causal_training(mask):
+    sample = segment(0, 1, 1, mask)
+    sample.tokens = sample.tokens[1:]
+    with pytest.raises(ValueError, match="sample index 0.*at least one prompt token"):
+        builder().convert([sample])
+
+
 @pytest.mark.parametrize("field", ["rollout_log_probs", "teacher_log_probs"])
 def test_conversion_rejects_misaligned_response_logprobs(field):
     samples = [segment(0, 1, 1), segment(0, 2, 0)]
