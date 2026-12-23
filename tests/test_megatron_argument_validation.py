@@ -414,6 +414,7 @@ def make_slime_validate_args(**overrides):
         actor_num_nodes=1,
         offload=False,
         offload_train=None,
+        offload_train_process_groups=None,
         offload_rollout=None,
         debug_rollout_only=False,
         colocate=False,
@@ -684,6 +685,48 @@ def test_slime_validate_args_rejects_non_positive_rollout_temperature(monkeypatc
 
     with pytest.raises(ValueError, match="--rollout-temperature must be > 0"):
         args, _ = module.slime_validate_args(args)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "offload", [{"colocate": True}, {"offload": True}, {"offload_train": True}, {"advantage_estimator": "ppo"}]
+)
+@pytest.mark.parametrize(
+    "flags, expected",
+    [([], None), (["--offload-train-process-groups"], True), (["--no-offload-train-process-groups"], False)],
+)
+def test_process_group_policy_preserves_training_offload(monkeypatch, offload, flags, expected):
+    module = load_slime_arguments_module(monkeypatch)
+    parser = module.get_slime_extra_args_provider()(argparse.ArgumentParser())
+    parsed = parser.parse_args(["--rollout-batch-size", "1", *flags])
+    assert parsed.offload_train_process_groups is expected
+    args = make_slime_validate_args(**offload, offload_train_process_groups=parsed.offload_train_process_groups)
+    args, _ = module.slime_validate_args(args)
+
+    assert args.offload_train is True
+    assert args.offload_train_process_groups is (expected is not False)
+    assert args.disable_grad_buffers_cpu_backup and args.disable_param_buffers_cpu_backup
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("setting", [None, False])
+def test_process_groups_stay_resident_without_training_offload(monkeypatch, setting):
+    module = load_slime_arguments_module(monkeypatch)
+    args = make_slime_validate_args(offload_train_process_groups=setting)
+    args, _ = module.slime_validate_args(args)
+    assert args.offload_train_process_groups is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "overrides",
+    [{}, {"colocate": True, "offload_train": False}, {"colocate": True, "release_train": True}],
+)
+def test_process_group_offload_requires_training_offload(monkeypatch, overrides):
+    module = load_slime_arguments_module(monkeypatch)
+    args = make_slime_validate_args(**overrides, offload_train_process_groups=True)
+    with pytest.raises(ValueError, match="--offload-train-process-groups"):
+        module.slime_validate_args(args)
 
 
 @pytest.mark.unit

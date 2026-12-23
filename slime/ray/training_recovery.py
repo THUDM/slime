@@ -106,6 +106,7 @@ def retained_rollout_configuration(args):
         "distribute_saved_activations",
         "sequence_parallel",
         "offload_train",
+        "offload_train_process_groups",
         "use_distributed_optimizer",
         "optimizer_cpu_offload",
         "optimizer_offload_fraction",

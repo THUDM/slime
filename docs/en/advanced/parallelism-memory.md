@@ -39,6 +39,8 @@ flowchart TB
 
 With ideal phase offload, colocated GPU demand approaches $\max(M_{\rm train},M_{\rm rollout})$; resident buffers and transitions add overhead. Separate pools have independent capacity constraints.
 
+By default, Megatron releases training process groups when it offloads training tensors. If the first collectives after wake-up are slow, try `--no-offload-train-process-groups` with `--colocate` or `--offload-train`. WORLD and subgroups then stay alive across sleep, wake-up and weight sync. Training tensors still offload and collective memory checks still run. Communicators occupy device memory during rollout, so measure both step time and memory headroom. Explicitly enabling `--offload-train-process-groups` requires training offload.
+
 ## TP: split one layer
 
 Split a matrix by columns:

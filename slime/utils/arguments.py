@@ -92,6 +92,15 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--offload-train-process-groups",
+                action=argparse.BooleanOptionalAction,
+                help=(
+                    "Release Megatron process groups during training offload. Defaults to the resolved "
+                    "--offload-train setting. Use --no-offload-train-process-groups to avoid communicator "
+                    "reinitialization at the cost of less device memory for rollout."
+                ),
+            )
+            parser.add_argument(
                 "--offload-rollout",
                 action=argparse.BooleanOptionalAction,
                 help=(
@@ -2168,6 +2177,11 @@ def slime_validate_args(args):
 
     if args.use_critic:
         args.offload_train = True
+
+    if args.offload_train_process_groups is None:
+        args.offload_train_process_groups = args.offload_train
+    elif args.offload_train_process_groups and not args.offload_train:
+        raise ValueError("--offload-train-process-groups requires training offload.")
 
     if args.offload_train:
         args.disable_grad_buffers_cpu_backup = True

@@ -492,6 +492,21 @@ class ReloadableProcessGroup(torch.distributed.ProcessGroup):
         self.group.bound_device_id = dev
 
 
+@dataclass(frozen=True)
+class ProcessGroupOffload:
+    """Control group lifetime independently of distributed wrappers and tensor offload."""
+
+    enabled: bool
+
+    def sleep(self) -> None:
+        if self.enabled:
+            destroy_process_groups()
+
+    def wake_up(self) -> None:
+        if self.enabled:
+            reload_process_groups()
+
+
 def destroy_process_groups():
     """Destroy registered subgroups and replace accelerator WORLD with a temporary Gloo WORLD."""
     state = default_process_group_states.get(os.getpid())

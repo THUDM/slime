@@ -114,6 +114,32 @@ def test_configuration_allows_trainer_parallelism_and_memory_changes(args):
         serving.validate_attachment(updated)
 
 
+@pytest.mark.parametrize("previous,current", [(None, True), (None, False), (True, False), (False, True)])
+def test_process_group_policy_preserves_recovery(args, previous, current):
+    args.offload_train = True
+    # Older sessions predate this option entirely.
+    if previous is not None:
+        args.offload_train_process_groups = previous
+    updated = copy.copy(args)
+    updated.offload_train_process_groups = current
+
+    serving = object.__new__(ServingCluster.__ray_metadata__.modified_class)
+    serving.configuration = retained_rollout_configuration(args)
+    serving.driver_job_id = None
+    serving.validate_attachment(updated)
+
+    original = TrainingRecovery(args, RestorePlan())
+    original.persist()
+    restored = TrainingRecovery(updated, RestorePlan())
+    assert restored.incarnation == original.incarnation
+
+    # Without a persistent path, the session name depends on the frozen configuration.
+    for config in (args, updated):
+        config.rollout_data_transport = "object-store"
+        config.save = None
+    assert training_session_name(args) == training_session_name(updated)
+
+
 def test_role_yaml_cannot_override_retained_resume_boundary(args):
     recovery = TrainingRecovery(args, RestorePlan())
     actor = copy.copy(args)
