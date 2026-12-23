@@ -3,6 +3,7 @@ import copy
 import importlib.util
 import json
 import logging
+import math
 import os
 from typing import Any
 
@@ -1293,6 +1294,16 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--opd-teacher-ckpt-step", type=int, default=None, help="The checkpoint step for OPD teacher model."
             )
+            parser.add_argument(
+                "--opd-teacher-request-timeout-secs",
+                type=float,
+                default=None,
+                help=(
+                    "Total timeout in seconds for a single external SGLang OPD teacher request, "
+                    "including connection, server queue and response body. Must be finite and positive. "
+                    "If unset, retain the aiohttp session defaults."
+                ),
+            )
             return parser
 
         # wandb
@@ -1940,6 +1951,9 @@ def slime_validate_args(args):
             )
 
     # Validate on-policy distillation (OPD) arguments
+    teacher_timeout = getattr(args, "opd_teacher_request_timeout_secs", None)
+    if teacher_timeout is not None and (not math.isfinite(teacher_timeout) or teacher_timeout <= 0):
+        raise ValueError("--opd-teacher-request-timeout-secs must be finite and > 0")
     if args.use_opd:
         if args.opd_type is None:
             raise ValueError("--opd-type must be specified when --use-opd is enabled. Choose 'sglang' or 'megatron'.")
