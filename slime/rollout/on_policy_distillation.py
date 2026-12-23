@@ -59,10 +59,7 @@ def post_process_rewards(args, samples: list[Sample], **kwargs):
             raise ValueError(f"Teacher response is too short for OPD sample {index}.")
         entries = entries[-response_length:]
         if any(
-            not isinstance(entry, (list, tuple))
-            or len(entry) < 2
-            or type(entry[1]) is not int
-            or entry[1] != token
+            not isinstance(entry, (list, tuple)) or len(entry) < 2 or type(entry[1]) is not int or entry[1] != token
             for entry, token in zip(entries, sample.tokens[-response_length:], strict=True)
         ):
             raise ValueError(f"Teacher response tokens do not match OPD sample {index}.")
