@@ -81,6 +81,13 @@ def get_model_url(args: Namespace, model_name: str, endpoint: str = "/generate")
     return f"http://{args.sglang_router_ip}:{args.sglang_router_port}{endpoint}"
 
 
+def _use_group_sampling_seeds(args):
+    # Batch-invariant scoring does not require reusing the same seeds for every prompt.
+    return getattr(args, "sglang_enable_deterministic_inference", False) and not getattr(
+        args, "sglang_disable_default_sampling_seed", False
+    )
+
+
 class GenerateState(metaclass=SingletonMeta):
     """
     The global state for the generation process.
@@ -111,7 +118,7 @@ class GenerateState(metaclass=SingletonMeta):
         if args.rollout_top_p != 1.0:
             self.sampling_params["custom_params"] = {"return_top_p_token_ids": True}
 
-        if getattr(args, "sglang_enable_deterministic_inference", False):
+        if _use_group_sampling_seeds(args):
             sampling_seed_base = args.rollout_seed
             self.group_sampling_seeds = [sampling_seed_base + i for i in range(args.n_samples_per_prompt)]
 
@@ -420,7 +427,7 @@ async def generate_and_rm_group(
         if isinstance(sample, list):
             continue
         current_sampling_params = sampling_params.copy()
-        if getattr(args, "sglang_enable_deterministic_inference", False):
+        if _use_group_sampling_seeds(args):
             seed = state.group_sampling_seeds[idx]
             current_sampling_params["sampling_seed"] = seed
         tasks[idx] = asyncio.create_task(generate_and_rm(args, sample, current_sampling_params, evaluation=evaluation))
@@ -723,7 +730,7 @@ async def eval_rollout_single_dataset(
             sample.custom_rm_path = dataset_cfg.custom_rm_path
             sample.generate_function_path = getattr(dataset_cfg, "custom_generate_function_path", None)
             sampling_params = base_sampling_params
-            if getattr(args, "sglang_enable_deterministic_inference", False):
+            if _use_group_sampling_seeds(args):
                 sampling_params = base_sampling_params.copy()
                 sampling_params["sampling_seed"] = args.rollout_seed + j
             tasks.append(

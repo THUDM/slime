@@ -8,6 +8,7 @@ from megatron.core.transformer.module import MegatronModule
 from slime.utils.model_config import load_hf_config
 
 from .glm5_next import get_glm5_next_spec
+from .parity import prompt_mask
 from .vision import Glm5NextVisionModel
 
 
@@ -33,7 +34,9 @@ class Glm5NextModel(MegatronModule):
         self.model = torch.nn.Module()
         if pre_process:
             hf_config.vision_config._attn_implementation = "sdpa"
-            self.model.visual = Glm5NextVisionModel(hf_config.vision_config).to(dtype=config.params_dtype)
+            self.model.visual = Glm5NextVisionModel(
+                hf_config.vision_config, ascend_parity=getattr(args, "glm5_next_ascend_parity", False)
+            ).to(dtype=config.params_dtype)
             for parameter in self.model.visual.parameters():
                 parameter.tensor_model_parallel = False
                 parameter.partition_dim = -1
@@ -62,6 +65,7 @@ class Glm5NextModel(MegatronModule):
         pixel_values_videos=None,
         image_grid_thw=None,
         video_grid_thw=None,
+        multimodal_prompt_lengths=None,
         **kwargs,
     ):
         if packed_seq_params is None:
@@ -69,6 +73,7 @@ class Glm5NextModel(MegatronModule):
         decoder_input = None
         if self.pre_process:
             decoder_input = self.language_model.embedding(input_ids=input_ids, position_ids=None)
+            visual_prompt = None
             if pixel_values is not None or pixel_values_videos is not None:
                 cp_group = self.language_model.pg_collection.cp
                 full_input_ids = input_ids
@@ -78,6 +83,8 @@ class Glm5NextModel(MegatronModule):
                         input_ids.t().contiguous(), group=cp_group
                     ).t()
                     local_start = cp_group.rank() * input_ids.numel()
+                if multimodal_prompt_lengths is not None:
+                    visual_prompt = prompt_mask(full_input_ids[0], packed_seq_params, multimodal_prompt_lengths)
             for values, grids, token in (
                 (pixel_values, image_grid_thw, self.image_token_id),
                 (pixel_values_videos, video_grid_thw, self.video_token_id),
@@ -87,8 +94,10 @@ class Glm5NextModel(MegatronModule):
                 if grids is None:
                     raise ValueError("GLM5-next pixel values require grid_thw")
                 features = self.model.visual(values.to(decoder_input.dtype), grid_thw=grids).pooler_output
-                mask = input_ids.transpose(0, 1) == token
                 full_mask = full_input_ids[0] == token
+                if visual_prompt is not None:
+                    full_mask &= visual_prompt
+                mask = full_mask[local_start : local_start + input_ids.numel()].view(-1, 1)
                 if full_mask.sum().item() != features.shape[0]:
                     raise ValueError(
                         f"GLM5-next image token/features mismatch: {full_mask.sum().item()} vs {features.shape[0]}"

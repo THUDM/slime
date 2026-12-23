@@ -1012,6 +1012,23 @@ def test_aborted_worker_requeues_generator_inputs_for_segmented_agents(monkeypat
         assert sample is original and sample.tokens == [1, 2]
 
 
+@pytest.mark.parametrize("params", [{}, {"sampling_seed": 0}])
+def test_deterministic_scoring_preserves_request_seed_policy(monkeypatch, params):
+    from slime.rollout import sglang_rollout
+
+    async def generate(args, sample, sampling_params, evaluation=False):
+        assert sampling_params == params
+        return sample
+
+    monkeypatch.setattr(sglang_rollout, "GenerateState", lambda args: SimpleNamespace(aborted=False))
+    monkeypatch.setattr(sglang_rollout, "generate_and_rm", generate)
+    args = SimpleNamespace(
+        group_rm=False, sglang_enable_deterministic_inference=True, sglang_disable_default_sampling_seed=True
+    )
+    samples = [Sample(prompt="first"), Sample(prompt="second")]
+    assert asyncio.run(sglang_rollout.generate_and_rm_group(args, samples, dict(params))) == samples
+
+
 @pytest.mark.parametrize("source_factory", [False, True], indirect=True)
 def test_aborted_worker_retains_completed_trajectories_across_queue_handoff(source_factory, monkeypatch):
     from slime.data.transport import pack_rollout_group

@@ -154,3 +154,68 @@ and image/video feature selection and gradients. In the strong-decay test,
 FLA's BF16 backward has cancellation error even at CP=1; the FP32 gate
 parameters are therefore also checked against an independent FP64 recurrence
 to ensure context partitioning does not degrade accuracy.
+
+## BF16 rollout parity on Ascend
+
+This opt-in path targets the BF16, 45-layer, 288-expert model on Ascend 950.
+It uses the serving arithmetic for the actor's forward values. The policy loss
+still differentiates the training computations. It never substitutes the
+logprobs recorded by the rollout worker for the actor's scores.
+
+### Dependencies
+
+Use the [SGLang companion change](https://github.com/sgl-project/sglang/pull/60784)
+on both the actor and the rollout workers. The actor imports its BF16 NPU
+primitives. Use a Megatron installation with Ascend training support, CANN 9.2
+operator bindings (`cann_ops_transformer` with mHC), `torch_npu`, `sgl_kernel_npu`
+and the `fla_npu.ops.ascendc` KDA forward and backward operators.
+[Megatron-LM's checkpoint change](https://github.com/NVIDIA/Megatron-LM/pull/10975)
+allows detached values to be reused during single-layer recomputation. Without
+the hook, the actor repeats the serving computation in the backward pass.
+
+### Configuration
+
+Start from [the GLM-5.3 model arguments](../../../scripts/models/glm5.3-flash-300B.sh).
+The following options replace the corresponding training and serving settings
+of the GPU example. Set `SGLANG_SHARED_EXPERT_TP1=1` in both worker environments
+for the replicated shared expert. Use two 16-device engines for 4 × 8 NPUs.
+
+```bash
+--glm5-next-ascend-parity \
+--tensor-model-parallel-size 1 --context-parallel-size 1 \
+--pipeline-model-parallel-size 2 --decoder-first-pipeline-num-layers 23 \
+--expert-model-parallel-size 16 --expert-tensor-parallel-size 1 \
+--moe-token-dispatcher-type alltoall --freeze-params-name-list 'model.visual.*' \
+--recompute-granularity full --recompute-method uniform --recompute-num-layers 1 \
+--log-probs-chunk-size 256 --rollout-num-gpus-per-engine 16 \
+--sglang-device npu --sglang-attention-backend ascend \
+--sglang-dp-size 1 --sglang-attn-dp-size 16 --sglang-ep-size 16 \
+--sglang-enable-dp-lm-head --sglang-moe-dense-tp-size 1 \
+--sglang-mm-enable-dp-encoder --sglang-disable-shared-experts-fusion \
+--sglang-enable-deterministic-inference --sglang-disable-default-sampling-seed \
+--sglang-linear-attn-decode-backend triton --sglang-kv-cache-dtype bfloat16 \
+--sglang-mamba-ssm-dtype float32 --sglang-page-size 512 \
+--sglang-mamba-track-interval 512 --sglang-mamba-full-memory-ratio 1.0 \
+--sglang-mamba-radix-cache-strategy extra_buffer --sglang-hybrid-cache-checkpoints-level 3 \
+--sglang-sampling-backend pytorch --sglang-boundary-reduction rs+rsv \
+--sglang-moe-a2a-backend none --rollout-temperature 1 --rollout-top-p 1 --rollout-top-k -1
+```
+
+The actor enables NPU determinism level 3. Sampling remains a separate choice.
+With `--sglang-disable-default-sampling-seed`, slime omits its group seed
+schedule and the server leaves unseeded requests on its normal RNG.
+Explicit request seeds still work. Omit that switch for the usual deterministic
+seed schedule. Keep speculative decoding and `--sglang-rl-on-policy-target` off.
+
+### Validation
+
+Run `python -m pytest tests/test_glm5_next_ops.py tests/test_glm5_next_ascend.py`
+for the CPU contracts. These tests use substitutes at vendor kernel boundaries.
+
+For a device check, use Geo3K with 16 prompts and 8 samples per prompt, a
+global batch of 128 and a microbatch of 1. Disable routing replay and omit
+`--use-rollout-logprobs` so the old policy is recomputed. Check
+`train/train_rollout_logprob_abs_diff` against zero on every step, including
+after a nonzero gradient update and weight sync. Compare reward, truncation
+rate, gradient norms and `perf/step_time` on matching inputs. A zero score
+difference alone does not establish correct gradients or task accuracy.

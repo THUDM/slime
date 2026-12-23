@@ -598,6 +598,10 @@ def get_log_probs_and_entropy(
         chunk_size=chunk_size,
         log_prob_keep_mask=top_p_keep_mask,
     )
+    if getattr(args, "glm5_next_ascend_parity", False):
+        from slime_plugins.models.glm5_next.parity import selected_logprobs
+
+        log_prob_full = selected_logprobs(log_prob_full, logits, full_tokens, top_p_keep_mask, chunk_size)
     log_prob_full = log_prob_full.squeeze(-1)  # [T, 1] -> [T]
 
     # --- extract per-sample response portions ---

@@ -3,13 +3,8 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from fla.modules import FusedRMSNormGated, ShortConvolution
-from fla.modules.conv import causal_conv1d
-from fla.ops.cp import build_cp_context
-from fla.ops.kda import chunk_kda
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 
-from slime_plugins.models.glm5.ops.sparse_mla import SparseMLA
 
 from .ops import pooled_indexer_topk
 
@@ -25,11 +20,24 @@ class RMSNorm(nn.Module):
         return (normalized * self.weight.float()).to(x.dtype)
 
 
+class AscendRMSNorm(RMSNorm):
+    def forward(self, x):
+        import torch_npu
+
+        return torch_npu.npu_rms_norm(x, self.weight, self.eps)[0]
+
+
 class KimiDeltaAttention(nn.Module):
     def __init__(self, config, hf_config, pg_collection=None, **kwargs):
         super().__init__()
         self.cp_group = pg_collection.cp if pg_collection is not None else None
         linear = hf_config.linear_attn_config
+        self.ascend_parity = kwargs.get("ascend_parity", False)
+        if self.ascend_parity:
+            from .ascend_kda import FusedRMSNormGated
+        else:
+            from fla.modules import FusedRMSNormGated, ShortConvolution
+
         self.heads = linear["num_heads"]
         self.head_dim = linear["head_dim"]
         self.lower_bound = linear.get("gate_lower_bound", -5.0 if linear.get("safe_gate") else None)
@@ -40,7 +48,11 @@ class KimiDeltaAttention(nn.Module):
             setattr(
                 self,
                 f"{name}_conv1d",
-                ShortConvolution(width, linear["short_conv_kernel_size"], bias=False, activation="silu"),
+                (
+                    nn.Conv1d(width, width, linear["short_conv_kernel_size"], groups=width, bias=False)
+                    if self.ascend_parity
+                    else ShortConvolution(width, linear["short_conv_kernel_size"], bias=False, activation="silu")
+                ),
             )
         self.f_a_proj = nn.Linear(hidden, self.head_dim, bias=False)
         self.f_b_proj = nn.Linear(self.head_dim, width, bias=False)
@@ -60,6 +72,23 @@ class KimiDeltaAttention(nn.Module):
 
     def forward(self, hidden_states, packed_seq_params=None, **kwargs):
         x = hidden_states.transpose(0, 1)
+        if self.ascend_parity:
+            from .ascend_kda import kda
+
+            output = kda(self, x, packed_seq_params, kwargs.get("checkpoint_values"))
+        else:
+            output = self._fla_forward(x, packed_seq_params)
+        output_gate = self.g_b_proj(self.g_a_proj(x)).reshape(-1, self.head_dim)
+        output = self.o_norm(output.reshape(-1, self.head_dim), output_gate).reshape(
+            *x.shape[:-1], self.heads * self.head_dim
+        )
+        return self.o_proj(output).transpose(0, 1).contiguous(), None
+
+    def _fla_forward(self, x, packed_seq_params):
+        from fla.modules.conv import causal_conv1d
+        from fla.ops.cp import build_cp_context
+        from fla.ops.kda import chunk_kda
+
         cu = packed_seq_params.cu_seqlens_q
         cp_context = None
         if self.cp_group is not None and self.cp_group.size() > 1:
@@ -92,11 +121,7 @@ class KimiDeltaAttention(nn.Module):
             cu_seqlens=cu,
             cp_context=cp_context,
         )
-        output_gate = self.g_b_proj(self.g_a_proj(x)).reshape(-1, self.head_dim)
-        output = self.o_norm(output.reshape(-1, self.head_dim), output_gate).reshape(
-            *x.shape[:-1], self.heads * self.head_dim
-        )
-        return self.o_proj(output).transpose(0, 1).contiguous(), None
+        return output
 
 
 class PooledIndexer(nn.Module):
@@ -145,14 +170,16 @@ class NopeDSAttention(nn.Module):
         super().__init__()
         self.cp_group = pg_collection.cp if pg_collection is not None else None
         self.heads = hf_config.num_attention_heads
+        self.ascend_parity = kwargs.get("ascend_parity", False)
         self.qk_dim = hf_config.qk_nope_head_dim
         self.v_dim = hf_config.v_head_dim
         self.kv_rank = hf_config.kv_lora_rank
+        norm = AscendRMSNorm if self.ascend_parity else RMSNorm
         self.q_a_proj = nn.Linear(config.hidden_size, hf_config.q_lora_rank, bias=False)
-        self.q_a_layernorm = RMSNorm(hf_config.q_lora_rank, hf_config.rms_norm_eps)
+        self.q_a_layernorm = norm(hf_config.q_lora_rank, hf_config.rms_norm_eps)
         self.q_b_proj = nn.Linear(hf_config.q_lora_rank, self.heads * self.qk_dim, bias=False)
         self.kv_a_proj_with_mqa = nn.Linear(config.hidden_size, self.kv_rank, bias=False)
-        self.kv_a_layernorm = RMSNorm(self.kv_rank, hf_config.rms_norm_eps)
+        self.kv_a_layernorm = norm(self.kv_rank, hf_config.rms_norm_eps)
         self.kv_b_proj = nn.Linear(self.kv_rank, self.heads * (self.qk_dim + self.v_dim), bias=False)
         self.o_proj = nn.Linear(self.heads * self.v_dim, config.hidden_size, bias=False)
         self.indexer = PooledIndexer(hf_config)
@@ -171,9 +198,18 @@ class NopeDSAttention(nn.Module):
             # Queries stay local; every rank needs all compressed keys/values.
             # The gather's backward reduce-scatters contributions to each KV owner.
             kv = gather_from_sequence_parallel_region(kv, group=self.cp_group)
-        indices = self.indexer(x, q_latent, packed_seq_params, self.cp_group)
-        # The shared GLM5 sparse kernel uses a 512+64 layout. A zero tail is
-        # mathematically exact for no-RoPE MLA and keeps its proven backward.
-        out, _ = SparseMLA.apply(F.pad(q, (0, 64)), F.pad(kv[:, None], (0, 64)), indices, self.qk_dim**-0.5)
+        if self.ascend_parity:
+            from .ascend_dsa import sparse_attention
+
+            out = sparse_attention(
+                self, x, q_latent, q, kv[:, None], packed_seq_params, kwargs.get("checkpoint_values")
+            )
+        else:
+            from slime_plugins.models.glm5.ops.sparse_mla import SparseMLA
+
+            indices = self.indexer(x, q_latent, packed_seq_params, self.cp_group)
+            # The shared GLM5 sparse kernel uses a 512+64 layout. A zero tail is
+            # mathematically exact for no-RoPE MLA and keeps its proven backward.
+            out, _ = SparseMLA.apply(F.pad(q, (0, 64)), F.pad(kv[:, None], (0, 64)), indices, self.qk_dim**-0.5)
         out = torch.bmm(out.transpose(0, 1), wv.transpose(1, 2)).transpose(0, 1)
         return self.o_proj(out.flatten(1)).unsqueeze(1), None

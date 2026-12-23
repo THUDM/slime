@@ -86,6 +86,18 @@ def _wrap_forward_step_with_microbatch_pbar(forward_step_func, pbar):
     return wrapped_forward_step
 
 
+def _multimodal_forward_kwargs(args, batch):
+    inputs = batch["multimodal_train_inputs"]
+    if inputs is None:
+        return {}
+    if not getattr(args, "glm5_next_ascend_parity", False):
+        return inputs
+    prompts = tuple(
+        total - response for total, response in zip(batch["total_lengths"], batch["response_lengths"], strict=True)
+    )
+    return {**inputs, "multimodal_prompt_lengths": prompts}
+
+
 def _with_rollout_top_p_token_keys(args: Namespace, keys: Sequence[str]) -> list[str]:
     if args.rollout_top_p == 1.0:
         return list(keys)
@@ -453,8 +465,7 @@ def forward_only(
             "packed_seq_params": packed_seq_params,
             "loss_mask": batch["full_loss_masks"],
         }
-        if batch["multimodal_train_inputs"] is not None:
-            forward_kwargs.update(batch["multimodal_train_inputs"])
+        forward_kwargs.update(_multimodal_forward_kwargs(args, batch))
         output_tensor = model(**forward_kwargs)
 
         output_kwargs = {
@@ -655,8 +666,7 @@ def train_one_step(
                 "loss_mask": batch["full_loss_masks"],
             }
 
-            if batch["multimodal_train_inputs"] is not None:
-                forward_kwargs.update(batch["multimodal_train_inputs"])
+            forward_kwargs.update(_multimodal_forward_kwargs(args, batch))
 
             if args.enable_mtp_training:
                 forward_kwargs["mtp_kwargs"] = {"mtp_labels": batch["tokens"]}

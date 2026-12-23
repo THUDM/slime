@@ -1177,6 +1177,11 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--glm5-next-ascend-parity",
+                action="store_true",
+                help="Use BF16 GLM-5.3 Ascend serving numerics for actor scoring.",
+            )
+            parser.add_argument(
                 "--use-rollout-logprobs",
                 action="store_true",
                 default=False,
@@ -1922,6 +1927,11 @@ def slime_validate_args(args):
         raise ValueError("--rollout-cleanup-timeout must be positive")
     get_pg_loss_type(args)
     validate_score_centering_args(args)
+    if getattr(args, "glm5_next_ascend_parity", False):
+        if args.model_name != "glm5_next" or not getattr(args, "sglang_enable_deterministic_inference", False):
+            raise ValueError(
+                "--glm5-next-ascend-parity requires --model-name glm5_next and --sglang-enable-deterministic-inference"
+            )
     args.eval_datasets = _resolve_eval_datasets(args)
 
     if args.rollout_temperature <= 0:
