@@ -112,5 +112,42 @@ def test_conversion_aggregates_loss_denominators_over_original_rollout():
     assert data["rollout_log_probs"] == [sample.rollout_log_probs for sample in samples]
 
 
+@pytest.mark.parametrize("response_length", [-1, 3])
+def test_conversion_rejects_response_length_outside_tokens(response_length):
+    sample = segment(0, 1, 1)
+    sample.response_length = response_length
+    sample.loss_mask = None
+    sample.rollout_log_probs = None
+    with pytest.raises(ValueError, match="sample index 0.*response_length"):
+        builder().convert([sample])
+
+
+@pytest.mark.parametrize("field", ["rollout_log_probs", "teacher_log_probs"])
+def test_conversion_rejects_misaligned_response_logprobs(field):
+    samples = [segment(0, 1, 1), segment(0, 2, 0)]
+    if field == "teacher_log_probs":
+        samples[0].teacher_log_probs = [-0.5]
+    setattr(samples[1], field, [-0.1, -0.2])
+    with pytest.raises(ValueError, match=f"sample index 1.*{field} length 2.*response_length 1"):
+        builder().convert(samples)
+
+
+def test_conversion_reports_sample_index_on_loss_mask_length_mismatch():
+    samples = [segment(0, 1, 1), segment(0, 2, 0)]
+    samples[1].loss_mask = [1, 0]
+    with pytest.raises(AssertionError, match="sample index 1.*loss mask length 2.*response length 1"):
+        builder().convert(samples)
+
+
+def test_conversion_preserves_valid_empty_response_and_default_mask():
+    sample = segment(0, 1, 1, ())
+    sample.loss_mask = None
+    sample.teacher_log_probs = []
+    data = builder().convert([sample])
+    assert data["response_lengths"] == [0]
+    assert data["loss_masks"] == [[]]
+    assert data["rollout_log_probs"] == data["teacher_log_probs"] == [[]]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

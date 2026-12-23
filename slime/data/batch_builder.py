@@ -290,14 +290,19 @@ class BatchBuilder:
         # loss mask
         # TODO: compress the loss mask
         loss_masks = []
-        for sample in samples:
+        for sample_idx, sample in enumerate(samples):
+            if not 0 <= sample.response_length <= len(sample.tokens):
+                raise ValueError(
+                    f"Invalid sample index {sample_idx}: response_length {sample.response_length} "
+                    f"must be between 0 and the total token count {len(sample.tokens)}."
+                )
             # always instantiate loss_mask if not provided
             if sample.loss_mask is None:
                 sample.loss_mask = [1] * sample.response_length
 
             assert (
                 len(sample.loss_mask) == sample.response_length
-            ), f"loss mask length {len(sample.loss_mask)} != response length {sample.response_length}"
+            ), f"sample index {sample_idx}: loss mask length {len(sample.loss_mask)} != response length {sample.response_length}"
             if sample.remove_sample:
                 sample.loss_mask = [0] * sample.response_length
             loss_masks.append(sample.loss_mask)
@@ -363,6 +368,17 @@ class BatchBuilder:
             else:
                 train_data["rollout_topk_token_ids"] = [sample.rollout_topk_token_ids for sample in samples]
                 train_data["rollout_topk_log_probs"] = [sample.rollout_topk_log_probs for sample in samples]
+
+        # Custom generation can construct a Sample directly, bypassing the per-response
+        # metadata checks in append_response_tokens(). Validate alignment before tensorization.
+        for sample_idx, sample in enumerate(samples):
+            for key in ("rollout_log_probs", "teacher_log_probs"):
+                logprobs = getattr(sample, key)
+                if logprobs is not None and len(logprobs) != sample.response_length:
+                    raise ValueError(
+                        f"Invalid sample index {sample_idx}: {key} length {len(logprobs)} "
+                        f"!= response_length {sample.response_length}."
+                    )
 
         if getattr(self.args, "rollout_top_p", 1.0) != 1.0:
             for sample in samples:
