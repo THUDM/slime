@@ -280,11 +280,23 @@ def _new_routed_experts_buffer(
     rows: int,
     num_layers: int,
     topk: int,
-    reference: _RoutedExpertsInput,
+    sources: Sequence[_RoutedExpertsInput],
+    num_experts: int,
 ) -> torch.Tensor:
+    reference = sources[0]
+    # A persisted compact capture and a resident int32 capture can coexist in
+    # one microbatch. Select a dtype using metadata only, not by loading refs.
+    dtype = reference.torch_dtype if isinstance(reference, TensorRef) else reference.dtype
+    for source in sources[1:]:
+        source_dtype = source.torch_dtype if isinstance(source, TensorRef) else source.dtype
+        dtype = torch.promote_types(dtype, source_dtype)
+    # Padding can contain any configured expert, even if all captured IDs
+    # happen to fit in a narrower storage dtype.
+    if dtype in (torch.uint8, torch.int8, torch.int16, torch.int32) and num_experts - 1 > torch.iinfo(dtype).max:
+        dtype = torch.int32 if num_experts - 1 <= torch.iinfo(torch.int32).max else torch.int64
     kwargs = {
         "device": (torch.device("cpu") if isinstance(reference, TensorRef) else reference.device),
-        "dtype": (reference.torch_dtype if isinstance(reference, TensorRef) else reference.dtype),
+        "dtype": dtype,
     }
     if kwargs["device"].type == "cpu":
         return torch.empty((rows, num_layers, topk), pin_memory=True, **kwargs)
@@ -524,7 +536,8 @@ def prepare_routed_experts_for_routing_replay(
         range_end - range_start,
         num_layers,
         topk,
-        rollout_routed_experts[0],
+        rollout_routed_experts,
+        num_experts,
     )
     if allgather_cp:
         _fill_routed_experts_allgather_range(
