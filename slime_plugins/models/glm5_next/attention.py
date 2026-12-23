@@ -4,7 +4,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from fla.modules import FusedRMSNormGated, ShortConvolution
-from fla.modules.conv import causal_conv1d
 from fla.ops.cp import build_cp_context
 from fla.ops.kda import chunk_kda
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
@@ -12,6 +11,15 @@ from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel
 from slime_plugins.models.glm5.ops.sparse_mla import SparseMLA
 
 from .ops import pooled_indexer_topk
+
+# FLA 0.6 moved convolution to its own package. Older environments (such as
+# the GB10 image) retain the previous path. Do not hide missing dependencies.
+try:
+    from fla.modules.causal_conv1d import causal_conv1d
+except ModuleNotFoundError as exc:
+    if exc.name != "fla.modules.causal_conv1d":
+        raise
+    from fla.modules.conv import causal_conv1d
 
 
 class RMSNorm(nn.Module):
