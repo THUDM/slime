@@ -17,6 +17,7 @@ from transformers import AutoConfig
 from typing_extensions import override
 
 from slime.backends.megatron_utils.megatron_to_hf import convert_to_hf, remove_padding
+from slime.backends.megatron_utils.megatron_to_hf.checkpoint import load_megatron_args
 
 
 class DummyClass:
@@ -454,7 +455,7 @@ if __name__ == "__main__":
         hf_config = AutoConfig.from_pretrained(args.origin_hf_dir, trust_remote_code=True)
         args.model_name = type(hf_config).__name__.lower()
 
-    megatron_args = torch.load(os.path.join(args.input_dir, "common.pt"), weights_only=False)["args"]
+    megatron_args = load_megatron_args(args.input_dir, WrappedStorageReader(args.input_dir))
 
     load_max_workers = args.load_max_workers
     save_max_workers = args.save_max_workers

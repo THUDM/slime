@@ -14,6 +14,7 @@ from transformers import AutoConfig
 from typing_extensions import override
 
 from slime.backends.megatron_utils.megatron_to_hf import convert_to_hf, remove_padding
+from slime.backends.megatron_utils.megatron_to_hf.checkpoint import load_megatron_args
 
 
 class UnpicklerWrapper(pickle.Unpickler):
@@ -221,7 +222,7 @@ if __name__ == "__main__":
     state_dict = {}
     print(f"loading model from {args.input_dir}")
     t = time.time()
-    megatron_args = torch.load(os.path.join(args.input_dir, "common.pt"), weights_only=False)["args"]
+    megatron_args = load_megatron_args(args.input_dir, WrappedStorageReader(args.input_dir))
     dist_cp.state_dict_loader._load_state_dict(
         state_dict,
         storage_reader=WrappedStorageReader(args.input_dir),
