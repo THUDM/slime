@@ -32,7 +32,7 @@ def _request(timeout=None, *, fail=False):
                 args.opd_teacher_request_timeout_secs = timeout
             sample = Sample(tokens=[1, 2])
             if fail:
-                with pytest.raises(TimeoutError, match="OPD teacher request timed out"):
+                with pytest.raises(asyncio.TimeoutError, match="OPD teacher request timed out"):
                     await reward_func(args, sample)
             else:
                 assert await reward_func(args, sample) == {"meta_info": {"input_token_logprobs": []}}

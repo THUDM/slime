@@ -1,3 +1,4 @@
+import asyncio
 import math
 
 import aiohttp
@@ -36,10 +37,10 @@ async def reward_func(args, sample, **kwargs):
             async with session.post(args.rm_url, json=payload) as resp:
                 resp.raise_for_status()
                 return await resp.json()
-        except TimeoutError as exc:
+        except asyncio.TimeoutError as exc:
             if timeout is None:
                 raise
-            raise TimeoutError(
+            raise asyncio.TimeoutError(
                 f"OPD teacher request timed out (total timeout: {timeout:g}s, input tokens: {len(sample.tokens)})"
             ) from exc
 
