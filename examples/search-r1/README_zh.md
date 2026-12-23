@@ -93,7 +93,7 @@ SEARCH_R1_CONFIGS = {
     "return_logprob": True,  # 设置为 True 以收集日志概率（TIS 所需）
 
     # ============== 奖励模型配置 ==============
-    "format_score": 0.2,
+    "format_score": 0.2,  # 设为 0 时仅按答案是否精确匹配计分。
 }
 ```
 

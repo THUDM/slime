@@ -157,7 +157,7 @@ def compute_score_em(
     solution_str,
     ground_truth,
     method="strict",
-    structure_format_score=0,
+    structure_format_score=None,
     final_format_score=0,
     retrieval_score=0,
     format_score=0,
@@ -169,9 +169,13 @@ def compute_score_em(
         solution_str: the solution text
         ground_truth: the ground truth
         method: the method to extract the solution, choices are 'strict' and 'flexible'
-        format_score: the score for the format
+        structure_format_score: override the format weight, including with an explicit zero
+        format_score: credit for valid structure, deducted from correct answers with invalid structure
         score: the score for the correct answer
     """
+    if structure_format_score is None:
+        structure_format_score = format_score
+
     is_valid_format, _ = is_valid_sequence(solution_str)
     retrieval_correct = False
     if is_valid_format:
