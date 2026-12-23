@@ -121,7 +121,11 @@ def fast_marker_polls(monkeypatch):
     async def _instant(_seconds):
         return None
 
-    monkeypatch.setattr(sandbox_mod, "asyncio", SimpleNamespace(sleep=_instant))
+    monkeypatch.setattr(
+        sandbox_mod,
+        "asyncio",
+        SimpleNamespace(sleep=_instant, wait_for=asyncio.wait_for, TimeoutError=asyncio.TimeoutError),
+    )
 
 
 @pytest.mark.unit
@@ -191,6 +195,91 @@ def test_completion_poll_propagates_a_stopped_sandbox(fast_marker_polls):
 
     with pytest.raises(RuntimeError, match="sandbox must be running"):
         asyncio.run(sandbox_mod._await_done_marker(Sandbox(), "/tmp/.run.done", user="agent", time_budget_sec=60))
+
+
+@pytest.fixture
+def marker_clock(monkeypatch):
+    class Clock:
+        elapsed = 0.0
+
+        def now(self):
+            return self.elapsed
+
+        async def sleep(self, seconds):
+            self.elapsed += seconds
+
+    clock = Clock()
+    monkeypatch.setattr(sandbox_mod, "time", SimpleNamespace(time=clock.now, monotonic=clock.now))
+    monkeypatch.setattr(
+        sandbox_mod,
+        "asyncio",
+        SimpleNamespace(sleep=clock.sleep, wait_for=asyncio.wait_for, TimeoutError=asyncio.TimeoutError),
+    )
+    return clock
+
+
+def test_completion_marker_available_immediately_is_not_delayed(marker_clock):
+    class Sandbox:
+        async def read_file(self, path, *, user):
+            return "0\n"
+
+    result = asyncio.run(sandbox_mod._await_done_marker(Sandbox(), "/tmp/.run.done", user="agent", time_budget_sec=1))
+
+    assert result == 0
+    assert marker_clock.elapsed == 0
+
+
+def test_marker_from_after_budget_is_not_accepted(marker_clock):
+    class Sandbox:
+        async def read_file(self, path, *, user):
+            return "0\n" if marker_clock.elapsed >= 2 else ""
+
+    result = asyncio.run(sandbox_mod._await_done_marker(Sandbox(), "/tmp/.run.done", user="agent", time_budget_sec=1))
+
+    assert result == sandbox_mod.EXIT_TIME_BUDGET_EXCEEDED
+    assert marker_clock.elapsed == 1
+
+
+def test_completion_read_crossing_deadline_is_not_accepted(marker_clock):
+    class Sandbox:
+        async def read_file(self, path, *, user):
+            marker_clock.elapsed += 2
+            return "0\n"
+
+    result = asyncio.run(sandbox_mod._await_done_marker(Sandbox(), "/tmp/.run.done", user="agent", time_budget_sec=1))
+
+    assert result == sandbox_mod.EXIT_TIME_BUDGET_EXCEEDED
+
+
+def test_completion_poll_propagates_provider_timeout_before_budget(marker_clock):
+    class Sandbox:
+        async def read_file(self, path, *, user):
+            raise TimeoutError("provider RPC timeout")
+
+    with pytest.raises(TimeoutError, match="provider RPC timeout"):
+        asyncio.run(sandbox_mod._await_done_marker(Sandbox(), "/tmp/.run.done", user="agent", time_budget_sec=60))
+
+
+def test_stalled_marker_read_is_bounded_by_remaining_budget():
+    class Sandbox:
+        cancelled = False
+
+        async def read_file(self, path, *, user):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                self.cancelled = True
+
+    sandbox = Sandbox()
+
+    async def run():
+        return await asyncio.wait_for(
+            sandbox_mod._await_done_marker(sandbox, "/tmp/.run.done", user="agent", time_budget_sec=0.02),
+            timeout=1,
+        )
+
+    assert asyncio.run(run()) == sandbox_mod.EXIT_TIME_BUDGET_EXCEEDED
+    assert sandbox.cancelled
 
 
 if __name__ == "__main__":
