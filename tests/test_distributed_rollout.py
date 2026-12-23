@@ -2459,6 +2459,44 @@ def test_queue_fetch_finishing_after_pause_preserves_group_without_new_generatio
     asyncio.run(run())
 
 
+def test_slow_checkpoint_drain_warns_and_keeps_state_protected(monkeypatch, caplog):
+    from slime.rollout import fully_async_distributed
+    from slime.rollout.fully_async_distributed import RolloutScheduler
+
+    monkeypatch.setattr(fully_async_distributed, "_DRAIN_WARNING_SECONDS", 0.02)
+    scheduler = RolloutScheduler(SimpleNamespace(), [object()], [1])
+    scheduler.paused = False
+    scheduler.running_workers.add(0)
+    scheduler.configurations[0] = (True, scheduler.rollout_id)
+    pending = object()
+    scheduler.pending[pending] = 0
+    # Admission has been acknowledged, but a fetch/generation is still pending.
+    assert scheduler.pause(drain=False) is False
+    assert not caplog.records
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(scheduler.pause)
+        try:
+            deadline = time.monotonic() + 5
+            while not any("Waiting " in record.message for record in caplog.records):
+                assert time.monotonic() < deadline, "Missing drain diagnostic"
+                time.sleep(0.01)
+            assert not result.done()
+            assert any(
+                "pending results=1, pending controls=0, running workers=[0]" in record.message
+                for record in caplog.records
+            )
+            with pytest.raises(RuntimeError, match="Pause scheduling"):
+                scheduler.state_dict()
+        finally:
+            # Model a slow queue read or result finishing without cancellation.
+            with scheduler.condition:
+                del scheduler.pending[pending]
+                scheduler.running_workers.remove(0)
+                scheduler.condition.notify_all()
+        assert result.result(timeout=5) is True
+    assert scheduler.state_dict() == {"ready": []}
+
+
 @pytest.mark.parametrize("source_factory", [False, True], indirect=True)
 @pytest.mark.parametrize("interrupt_import", [False, True])
 @pytest.mark.parametrize("legacy_inputs", [False, True])
