@@ -1,3 +1,5 @@
+import math
+
 import aiohttp
 import torch
 
@@ -22,11 +24,24 @@ async def reward_func(args, sample, **kwargs):
         image_data = sample.multimodal_inputs["images"]
         payload["image_data"] = [encode_image_for_rollout_engine(image) for image in image_data]
 
+    timeout = getattr(args, "opd_teacher_request_timeout_secs", None)
     session_kwargs = {}
+    if timeout is not None:
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("--opd-teacher-request-timeout-secs must be finite and > 0")
+        session_kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout)
+
     async with aiohttp.ClientSession(**session_kwargs) as session:
-        async with session.post(args.rm_url, json=payload) as resp:
-            resp.raise_for_status()
-            return await resp.json()
+        try:
+            async with session.post(args.rm_url, json=payload) as resp:
+                resp.raise_for_status()
+                return await resp.json()
+        except TimeoutError as exc:
+            if timeout is None:
+                raise
+            raise TimeoutError(
+                f"OPD teacher request timed out (total timeout: {timeout:g}s, input tokens: {len(sample.tokens)})"
+            ) from exc
 
 
 def post_process_rewards(args, samples: list[Sample], **kwargs):
