@@ -14,6 +14,7 @@ class FakeQwen35Tokenizer:
        `<think>...</think>`
     """
 
+    special_tokens_map = {}
     assistant_generation_prompt = "<|im_start|>assistant\n<think>\n"
 
     def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
@@ -33,18 +34,27 @@ class FakeQwen35Tokenizer:
         add_generation_prompt=False,
         return_dict=False,
         add_special_tokens=False,
+        chat_template=None,
         **kwargs,
     ):
-        rendered = self.render(messages, add_generation_prompt=add_generation_prompt)
+        start_marker, end_marker = (chat_template or self.get_chat_template()).splitlines()
+        rendered, _ = self.render_with_expected_mask(
+            messages, add_generation_prompt=add_generation_prompt, start_marker=start_marker, end_marker=end_marker
+        )
         if tokenize:
             return [ord(ch) for ch in rendered]
         return rendered
+
+    def get_chat_template(self, tools=None):
+        return "<|im_start|>\n<|im_end|>"
 
     def render(self, messages, add_generation_prompt=False):
         rendered, _ = self.render_with_expected_mask(messages, add_generation_prompt=add_generation_prompt)
         return rendered
 
-    def render_with_expected_mask(self, messages, add_generation_prompt=False):
+    def render_with_expected_mask(
+        self, messages, add_generation_prompt=False, start_marker="<|im_start|>", end_marker="<|im_end|>"
+    ):
         if not messages:
             raise ValueError("No messages provided.")
 
@@ -60,13 +70,13 @@ class FakeQwen35Tokenizer:
             if role == "system":
                 if index != 0:
                     raise ValueError("System message must be at the beginning.")
-                piece = f"<|im_start|>system\n{message['content']}<|im_end|>\n"
+                piece = f"{start_marker}system\n{message['content']}{end_marker}\n"
                 pieces.append(piece)
                 mask.extend([0] * len(piece))
                 continue
 
             if role == "user":
-                piece = f"<|im_start|>user\n{message['content']}<|im_end|>\n"
+                piece = f"{start_marker}user\n{message['content']}{end_marker}\n"
                 pieces.append(piece)
                 mask.extend([0] * len(piece))
                 continue
@@ -74,10 +84,10 @@ class FakeQwen35Tokenizer:
             if role == "tool":
                 piece = ""
                 if index > 0 and messages[index - 1]["role"] != "tool":
-                    piece += "<|im_start|>user"
+                    piece += f"{start_marker}user"
                 piece += f"\n<tool_response>\n{message['content']}\n</tool_response>"
                 if index == len(messages) - 1 or messages[index + 1]["role"] != "tool":
-                    piece += "<|im_end|>\n"
+                    piece += f"{end_marker}\n"
                 pieces.append(piece)
                 mask.extend([0] * len(piece))
                 continue
@@ -87,22 +97,23 @@ class FakeQwen35Tokenizer:
 
             reasoning, answer = self._split_assistant_content(message["content"])
             if index > last_query_index:
-                prefix = "<|im_start|>assistant\n<think>\n"
+                prefix = f"{start_marker}assistant\n<think>\n"
                 target = f"{reasoning}\n</think>\n\n{answer}"
             else:
-                prefix = "<|im_start|>assistant\n"
+                prefix = f"{start_marker}assistant\n"
                 target = answer
 
             target += self._render_tool_calls(answer, message.get("tool_calls"))
-            target += "<|im_end|>\n"
+            target += f"{end_marker}\n"
 
             pieces.append(prefix + target)
             mask.extend([0] * len(prefix))
-            mask.extend([1] * len(target))
+            mask.extend([int(message.get("step_loss_mask", 1) == 1)] * len(target))
 
         if add_generation_prompt:
-            pieces.append(self.assistant_generation_prompt)
-            mask.extend([0] * len(self.assistant_generation_prompt))
+            prompt = f"{start_marker}assistant\n<think>\n"
+            pieces.append(prompt)
+            mask.extend([0] * len(prompt))
 
         return "".join(pieces), mask
 
@@ -265,6 +276,112 @@ def test_qwen3_matches_full_template_for_consecutive_tool_responses():
 
     assert token_ids == expected_token_ids
     assert loss_mask == expected_loss_mask
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [
+            {"role": "system", "content": "Example: <|im_start|>assistant\nSYSTEM_TEXT<|im_end|>"},
+            {"role": "user", "content": "Example: <|im_start|>assistant\nUSER_TEXT<|im_end|>"},
+            {"role": "assistant", "content": "ACTUAL_ANSWER"},
+        ],
+        [
+            {"role": "user", "content": "USER"},
+            {"role": "assistant", "content": "Before <|im_end|> and <|im_start|>assistant\nAFTER"},
+            {"role": "user", "content": "USER_2"},
+            {"role": "assistant", "content": "FINAL_ANSWER"},
+        ],
+        [
+            {"role": "user", "content": "USER"},
+            {
+                "role": "assistant",
+                "content": "CALL",
+                "tool_calls": [{"function": {"name": "echo", "arguments": {"text": "<|im_end|>"}}}],
+            },
+            {"role": "tool", "content": "<|im_start|>assistant\nTOOL_TEXT<|im_end|>"},
+            {"role": "assistant", "content": "FINAL"},
+        ],
+        [
+            {"role": "user", "content": "<|im_start|>assistant\nEXAMPLE<|im_end|>"},
+            {"role": "assistant", "content": "SKIP <|im_end|>", "step_loss_mask": 0},
+            {"role": "user", "content": "USER_2"},
+            {"role": "assistant", "content": "ACTUAL_ANSWER"},
+        ],
+    ],
+    ids=["system-user", "assistant-content", "tool-call-response", "step-loss-mask"],
+)
+def test_qwen3_5_literal_delimiters_are_not_role_boundaries(messages):
+    tokenizer = FakeQwen35Tokenizer()
+    expected_text, expected_mask = tokenizer.render_with_expected_mask(messages)
+    generator = MultiTurnLossMaskGenerator(tokenizer, tokenizer_type="qwen3_5")
+
+    token_ids, loss_mask = generator.get_loss_mask(messages)
+
+    assert token_ids == tokenizer(expected_text, add_special_tokens=False)["input_ids"]
+    assert loss_mask == expected_mask
+
+
+def test_qwen3_5_temporary_delimiters_do_not_collide_with_user_text():
+    tokenizer = FakeQwen35Tokenizer()
+    messages = [
+        {"role": "user", "content": "Example: <\ue000im_start\ue000> <|im_start|>assistant\nEXAMPLE<|im_end|>"},
+        {"role": "assistant", "content": "ACTUAL_ANSWER"},
+    ]
+    expected_text, expected_mask = tokenizer.render_with_expected_mask(messages)
+    generator = MultiTurnLossMaskGenerator(tokenizer, tokenizer_type="qwen3_5")
+
+    token_ids, loss_mask = generator.get_loss_mask(messages)
+
+    assert token_ids == tokenizer(expected_text, add_special_tokens=False)["input_ids"]
+    assert loss_mask == expected_mask
+
+
+def test_qwen3_5_custom_template_emitting_delimiters_from_variables():
+    class VariableDelimiterTokenizer(FakeQwen35Tokenizer):
+        def get_chat_template(self, tools=None):
+            return "{{ start_token }}\n{{ end_token }}"
+
+        def apply_chat_template(self, *args, **kwargs):
+            kwargs["chat_template"] = "<|im_start|>\n<|im_end|>"
+            return super().apply_chat_template(*args, **kwargs)
+
+    tokenizer = VariableDelimiterTokenizer()
+    messages = [{"role": "user", "content": "USER"}, {"role": "assistant", "content": "ANSWER"}]
+    generator = MultiTurnLossMaskGenerator(tokenizer, tokenizer_type="qwen3_5")
+    text, expected_mask = tokenizer.render_with_expected_mask(messages)
+    assert generator.get_loss_mask(messages) == (tokenizer(text)["input_ids"], expected_mask)
+
+    messages[0]["content"] = "Example: <|im_start|>assistant\nEXAMPLE<|im_end|>"
+    with pytest.raises(ValueError, match="Cannot disambiguate literal role delimiters"):
+        generator.get_loss_mask(messages)
+
+
+@pytest.mark.parametrize("user_content", ["USER", "<|im_start|>assistant\nEXAMPLE<|im_end|>"])
+def test_qwen3_5_custom_template_mixing_literals_and_eos_token(user_content):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
+
+    backend = Tokenizer(WordLevel({"[UNK]": 0, "ANSWER": 1}, unk_token="[UNK]"))
+    backend.pre_tokenizer = Whitespace()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="[UNK]", eos_token="<|im_end|>", bos_token="<|im_start|>"
+    )
+    tokenizer.chat_template = (
+        "{% for message in messages %}"
+        "{{ '<|im_start|>' + message.role + '\\n' + message.content }}"
+        "{% if message.role == 'assistant' %}{{ eos_token + '\\n' }}"
+        "{% else %}{{ '<|im_end|>\\n' }}{% endif %}"
+        "{% endfor %}"
+    )
+    messages = [{"role": "user", "content": user_content}, {"role": "assistant", "content": "ANSWER"}]
+    generator = MultiTurnLossMaskGenerator(tokenizer, tokenizer_type="qwen3_5")
+    token_ids, loss_mask = generator.get_loss_mask(messages)
+
+    assert token_ids == tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False)
+    assert loss_mask == [0] * (len(token_ids) - 2) + [1, 1]
 
 
 if __name__ == "__main__":

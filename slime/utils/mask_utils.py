@@ -1,3 +1,5 @@
+from uuid import uuid4
+
 from transformers import AutoTokenizer
 
 
@@ -159,9 +161,52 @@ class MultiTurnLossMaskGenerator:
                 "`apply_chat_template(..., tokenize=True)` output."
             )
 
-        assistant_header = "<|im_start|>assistant\n"
+        # Search only template-emitted delimiters, not identical text supplied
+        # by messages or tool arguments. Use same-length placeholders in a
+        # temporary rendering so offsets still refer to the original text.
+        start_marker, end_marker = "<|im_start|>", "<|im_end|>"
+        template = self.tokenizer.get_chat_template(tools=tools)
+        role_text = rendered_text
+        # A custom template may also emit a delimiter through a tokenizer
+        # special-token variable (for example, eos_token).
+        special_token_markers = {
+            key: value
+            for key, value in self.tokenizer.special_tokens_map.items()
+            if key in template and isinstance(value, str) and value in (start_marker, end_marker)
+        }
+        if all(
+            marker in template or marker in special_token_markers.values() for marker in (start_marker, end_marker)
+        ):
+            replacements = {}
+            for marker in (start_marker, end_marker):
+                placeholder = marker.replace("|", "\ue000")
+                while placeholder in rendered_text or placeholder in template:
+                    placeholder = uuid4().hex[: len(marker)]
+                replacements[marker] = placeholder
+                template = template.replace(marker, placeholder)
+
+            role_text = self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                tools=tools,
+                chat_template=template,
+                return_dict=False,
+                **{key: replacements[marker] for key, marker in special_token_markers.items()},
+            )
+            restored_text = role_text
+            for marker, placeholder in replacements.items():
+                restored_text = restored_text.replace(placeholder, marker)
+            if restored_text != rendered_text:
+                raise ValueError("Qwen3.5 role delimiter annotation changed rendered text.")
+
+            start_marker, end_marker = replacements[start_marker], replacements[end_marker]
+        elif any(marker in repr(messages) or marker in repr(tools) for marker in (start_marker, end_marker)):
+            # Custom templates can emit these delimiters from variables. Keep
+            # the existing parser for ordinary inputs but reject ambiguous ones.
+            raise ValueError("Cannot disambiguate literal role delimiters in this Qwen3.5 chat template.")
+
+        assistant_header = start_marker + "assistant\n"
         think_prefix = "<think>\n"
-        end_marker = "<|im_end|>"
 
         char_mask = [0] * len(rendered_text)
         cursor = 0
@@ -170,12 +215,12 @@ class MultiTurnLossMaskGenerator:
             if message["role"] != "assistant":
                 continue
 
-            header_pos = rendered_text.find(assistant_header, cursor)
+            header_pos = role_text.find(assistant_header, cursor)
             if header_pos < 0:
                 raise ValueError("Failed to locate assistant message in rendered Qwen3.5 chat template output.")
 
             content_start = header_pos + len(assistant_header)
-            end_pos = rendered_text.find(end_marker, content_start)
+            end_pos = role_text.find(end_marker, content_start)
             if end_pos < 0:
                 raise ValueError("Failed to locate <|im_end|> for assistant message in rendered text.")
 
