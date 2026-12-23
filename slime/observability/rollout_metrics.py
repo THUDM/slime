@@ -44,10 +44,16 @@ _SGLANG_DECODE_PERF_FIELDS = (
 
 
 def compute_metrics_from_samples(args, samples):
-    response_lengths = [sample.effective_response_length for sample in samples]
+    effective_response_lengths = [sample.effective_response_length for sample in samples]
+    effective_response_stats = compute_statistics(effective_response_lengths)
 
     log_dict = {}
-    log_dict |= dict_add_prefix(compute_statistics(response_lengths), "response_len/")
+    # Keep the legacy loss-masked metric for existing dashboards.
+    log_dict |= dict_add_prefix(effective_response_stats, "response_len/")
+    log_dict |= dict_add_prefix(effective_response_stats, "effective_response_len/")
+    log_dict |= dict_add_prefix(
+        compute_statistics([sample.response_length for sample in samples]), "raw_response_len/"
+    )
     log_dict |= _compute_zero_std_metrics(args, samples)
     log_dict |= _compute_spec_metrics(args, samples)
     log_dict |= _compute_prefix_cache_metrics(samples)

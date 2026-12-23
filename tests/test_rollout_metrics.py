@@ -5,7 +5,11 @@ import numpy as np
 import pytest
 import torch
 
-from slime.observability.rollout_metrics import _compute_agent_compaction_metrics, _compute_top_p_kept_vocab_metrics
+from slime.observability.rollout_metrics import (
+    _compute_agent_compaction_metrics,
+    _compute_top_p_kept_vocab_metrics,
+    compute_metrics_from_samples,
+)
 from slime.rollout.filter_hub.base_types import DynamicFilterOutput, MetricGatherer, call_dynamic_filter
 from slime.utils.misc import decode_int32_meta_array
 from slime.utils.types import Sample
@@ -80,6 +84,26 @@ def test_compaction_count_is_one_mean_per_trajectory():
 
 def test_compaction_count_is_omitted_without_observations():
     assert _compute_agent_compaction_metrics([Sample(index=0, group_index=0)]) == {}
+
+
+@pytest.mark.unit
+def test_response_length_metrics_distinguish_raw_span_and_loss_mask():
+    args = Namespace(advantage_estimator="ppo", log_reward_category=None)
+    samples = [
+        Sample(response_length=4, loss_mask=[0, 0, 0, 0], status=Sample.Status.TRUNCATED),
+        Sample(response_length=6, loss_mask=[1, 0, 0, 1, 0, 1]),
+        Sample(response_length=8, loss_mask=None),
+    ]
+
+    metrics = compute_metrics_from_samples(args, samples)
+
+    raw = {"mean": 6.0, "median": 6.0, "min": 4, "max": 8}
+    effective = {"mean": 11 / 3, "median": 3.0, "min": 0, "max": 8}
+    for stat, value in raw.items():
+        assert metrics[f"raw_response_len/{stat}"] == pytest.approx(value)
+    for stat, value in effective.items():
+        assert metrics[f"effective_response_len/{stat}"] == pytest.approx(value)
+        assert metrics[f"response_len/{stat}"] == pytest.approx(value)
 
 
 def _make_args():

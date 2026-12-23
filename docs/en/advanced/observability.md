@@ -28,6 +28,14 @@ These metrics are aggregated once per rollout step, not emitted once per request
 
 Without PD, common `perf/request/...` metrics and available `perf/decode/throughput/...` metrics still exist. Detailed `perf/prefill/...` and `perf/decode/...duration` metrics only appear when SGLang returns the corresponding `pd_*` timing fields.
 
+Response length statistics (`mean`, `median`, `min`, `max`) are logged under `rollout/` and `eval/<dataset>/`:
+
+- `raw_response_len/`: total response token span, including masked positions (such as tool responses).
+- `effective_response_len/`: tokens included in the loss (`sum(loss_mask)`, or the raw length when no mask is provided).
+- `response_len/`: legacy alias of `effective_response_len/`, retained for existing dashboards.
+
+An entirely masked evaluation response, for example a truncated rollout, contributes zero effective tokens even when its raw response length is nonzero.
+
 ## Where Prometheus Data Is Stored
 
 slime does not store per-second Prometheus data. SGLang / router only expose `/metrics` and `/engine_metrics` HTTP endpoints. Prometheus scrapes those endpoints periodically and stores the time series in Prometheus's own TSDB.
