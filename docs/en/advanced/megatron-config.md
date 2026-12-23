@@ -106,6 +106,10 @@ megatron:
 
 In this case the actor keeps the shared CLI arguments unchanged.
 
+### Checkpoint Directories
+
+If the critic resolves to the same `save` path as the actor, its checkpoints go to `<save>/critic`, so that they do not overwrite the actor's. When both roles share `load`, the critic resumes from `<load>/critic` if that directory contains a checkpoint, and otherwise starts from `<load>` like the actor. A `save` or `load` that differs from the actor's is used as given. If only the critic's `load` is set, change it to `<save>/critic` before resuming; otherwise the critic starts from the old checkpoint again.
+
 ---
 
 ## Current Limitations
