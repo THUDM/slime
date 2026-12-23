@@ -311,8 +311,13 @@ def test_teacher_response_suffix_is_preserved():
         [*_OPD_VALID_ENTRIES[:3], [float("nan"), 4, None]],
         [*_OPD_VALID_ENTRIES[:3], [float("-inf"), 4, None]],
         [*_OPD_VALID_ENTRIES[:3], [-1e100, 4, None]],
+        [*_OPD_VALID_ENTRIES[:3], [None, 4, None]],
+        [*_OPD_VALID_ENTRIES[:3], ["-0.5", 4, None]],
+        [*_OPD_VALID_ENTRIES[:3], [True, 4, None]],
+        [*_OPD_VALID_ENTRIES[:3], [[-0.5], 4, None]],
+        [*_OPD_VALID_ENTRIES[:3], [-0.5, 4.0, None]],
     ],
-    ids=["short", "wrong-token", "nan", "inf", "float32-overflow"],
+    ids=["short", "wrong-token", "nan", "inf", "float32-overflow", "null", "string", "bool", "nested", "float-token"],
 )
 def test_invalid_teacher_response_is_rejected_before_assignment(invalid):
     samples = [_opd_sample(_OPD_VALID_ENTRIES), _opd_sample(invalid)]
