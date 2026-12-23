@@ -99,19 +99,6 @@ def test_disabled_normalization_preserves_outcome_rewards():
     assert builder(rewards_normalization=False)._post_process_rewards(samples) == ([1, 1, 0], [1, 1, 0])
 
 
-def test_conversion_aggregates_loss_denominators_over_original_rollout():
-    samples = [segment(5, 2, 1, (1, 0, 1)), segment(5, 3, 0), segment(5, 2, 1, (1, 1, 1))]
-    # An omitted rollout_id falls back to index, as the Sample contract specifies.
-    for sample in samples:
-        sample.rollout_id = None
-    data = builder().convert(samples)
-    assert data["rollout_ids"] == [2, 3, 2]
-    assert data["rollout_mask_sums"] == [5, 1, 5]
-    assert data["rewards"] == pytest.approx([0.5, -0.5, 0.5])
-    assert data["tokens"] == [sample.tokens for sample in samples]
-    assert data["rollout_log_probs"] == [sample.rollout_log_probs for sample in samples]
-
-
 @pytest.mark.parametrize("response_length", [-1, 3])
 def test_conversion_rejects_response_length_outside_tokens(response_length):
     sample = segment(0, 1, 1)
@@ -147,6 +134,19 @@ def test_conversion_preserves_valid_empty_response_and_default_mask():
     assert data["response_lengths"] == [0]
     assert data["loss_masks"] == [[]]
     assert data["rollout_log_probs"] == data["teacher_log_probs"] == [[]]
+
+
+def test_conversion_aggregates_loss_denominators_over_original_rollout():
+    samples = [segment(5, 2, 1, (1, 0, 1)), segment(5, 3, 0), segment(5, 2, 1, (1, 1, 1))]
+    # An omitted rollout_id falls back to index, as the Sample contract specifies.
+    for sample in samples:
+        sample.rollout_id = None
+    data = builder().convert(samples)
+    assert data["rollout_ids"] == [2, 3, 2]
+    assert data["rollout_mask_sums"] == [5, 1, 5]
+    assert data["rewards"] == pytest.approx([0.5, -0.5, 0.5])
+    assert data["tokens"] == [sample.tokens for sample in samples]
+    assert data["rollout_log_probs"] == [sample.rollout_log_probs for sample in samples]
 
 
 if __name__ == "__main__":
