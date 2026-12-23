@@ -104,7 +104,7 @@ The following components are pinned in the image:
   `0.3.13`, which returned success with corrupt RDMA payloads after KV memory
   was unloaded and remapped in local testing. The memory re-registration
   regression and GLM colocated PD tests cover this dependency pin.
-- Flash Linear Attention `0.5.2`.
+- Flash Linear Attention `0.6.2`, including the 64-bit causal-convolution offset fix.
 - FlashAttention 4 from the SGLang base, FlashAttention 3 `3.0.0` from the
   PyTorch CUDA 13 index for Hopper MLA/context-parallel training, and TileLang `0.1.12`.
   CUDA 13 uses the FLA GDN backend; FlashQLA's older TileLang pin is omitted.
