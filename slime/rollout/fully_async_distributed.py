@@ -33,6 +33,9 @@ from slime.utils.misc import load_function
 from slime.utils.types import Sample
 
 
+_DRAIN_WARNING_SECONDS = 60.0
+
+
 class RolloutScheduler:
     """Collect results from autonomous workers into global training batches.
 
@@ -212,6 +215,8 @@ class RolloutScheduler:
             was_paused = self.paused
             self.paused = True
             self.condition.notify_all()
+            started = time.monotonic()
+            next_warning = started + _DRAIN_WARNING_SECONDS
             while self.error is None:
                 unsettled = bool(self.controls) or any(
                     self.configurations.get(worker) != (True, self.rollout_id) for worker in self.running_workers
@@ -220,7 +225,22 @@ class RolloutScheduler:
                     unsettled |= bool(self.pending or self.running_workers)
                 if not unsettled:
                     break
-                self.condition.wait()
+                if not drain:
+                    self.condition.wait()
+                    continue
+                now = time.monotonic()
+                if now >= next_warning:
+                    logging.getLogger(__name__).warning(
+                        "Waiting %.1fs for rollout drain: pending results=%d, pending controls=%d, "
+                        "running workers=%s, ready groups=%d",
+                        now - started,
+                        len(self.pending),
+                        len(self.controls),
+                        sorted(self.running_workers),
+                        len(self.ready),
+                    )
+                    next_warning = now + _DRAIN_WARNING_SECONDS
+                self.condition.wait(timeout=max(0.0, next_warning - time.monotonic()))
             if self.error is not None:
                 raise self.error
             return was_paused
