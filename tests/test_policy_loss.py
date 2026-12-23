@@ -1,13 +1,14 @@
 """CPU tests for PPO policy-loss clipping and its training-path wiring."""
 
 import ast
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from slime.utils.ppo_utils import compute_policy_loss
+from slime.utils.ppo_utils import compute_policy_loss, get_grpo_returns
 
 NUM_GPUS = 0
 
@@ -49,6 +50,125 @@ def test_policy_loss_function_forwards_eps_clip_c():
     assert ast.dump(eps_clip_c_keyword.value) == ast.dump(
         ast.Attribute(value=ast.Name(id="args", ctx=ast.Load()), attr="eps_clip_c", ctx=ast.Load())
     )
+
+
+def _load_megatron_function(filename, name, namespace):
+    # Execute the actual training functions without importing the GPU-only Megatron stack.
+    path = Path(__file__).parents[1] / "slime" / "backends" / "megatron_utils" / filename
+    source = path.read_text()
+    function = next(
+        node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+    exec(
+        compile("from __future__ import annotations\n" + ast.get_source_segment(source, function), str(path), "exec"),
+        namespace,
+    )
+    return namespace[name]
+
+
+@pytest.mark.parametrize("rollout_log_probs", [None, [], [torch.tensor([-0.2, -0.3])]])
+def test_actor_recomputes_missing_log_probs_before_advantages(rollout_log_probs):
+    compute_advantages = _load_megatron_function(
+        "loss.py",
+        "compute_advantages_and_returns",
+        {
+            "torch": torch,
+            "mpu": SimpleNamespace(is_pipeline_last_stage=lambda: True),
+            "get_grpo_returns": get_grpo_returns,
+        },
+    )
+    args = SimpleNamespace(
+        use_rollout_routing_replay=False,
+        compute_advantages_and_returns=True,
+        loss_type="policy_loss",
+        kl_coef=0,
+        use_rollout_logprobs=False,
+        get_mismatch_metrics=False,
+        use_critic=False,
+        use_opd=False,
+        use_routing_replay=False,
+        advantage_estimator="grpo",
+        custom_advantage_function_path=None,
+        normalize_advantages=False,
+    )
+    rollout_data = dict(
+        num_microbatches=[1],
+        global_batch_sizes=[1],
+        rewards=[2.0],
+        response_lengths=[2],
+        total_lengths=[3],
+        loss_masks=[torch.tensor([1, 1])],
+    )
+    if rollout_log_probs is not None:
+        rollout_data["rollout_log_probs"] = rollout_log_probs
+
+    computed = []
+
+    def compute_log_prob(*args, **kwargs):
+        computed.append(True)
+        return {"log_probs": [torch.tensor([-0.2, -0.3])]}
+
+    class AdvantagesComputed(Exception):
+        pass
+
+    def compute_advantages_and_stop(args, data):
+        compute_advantages(args, data)
+        raise AdvantagesComputed  # No need to execute the optimizer in a CPU wiring test.
+
+    train_actor = _load_megatron_function(
+        "actor.py",
+        "train_actor",
+        {
+            "get_data_iterator": lambda data: None,
+            "timer": lambda name: nullcontext(),
+            "inverse_timer": lambda name: nullcontext(),
+            "compute_advantages_and_returns": compute_advantages_and_stop,
+        },
+    )
+    actor = SimpleNamespace(
+        args=args,
+        weights_backuper=SimpleNamespace(backup_tags=[]),
+        compute_log_prob=compute_log_prob,
+        _switch_model=lambda tag: None,
+        _active_model_tag="actor",
+    )
+    with pytest.raises(AdvantagesComputed):
+        train_actor(actor, 0, rollout_data)
+    assert len(computed) == (0 if rollout_log_probs else 1)
+    torch.testing.assert_close(rollout_data["kl"][0], torch.zeros(2))
+    torch.testing.assert_close(rollout_data["advantages"][0], torch.full((2,), 2.0))
+
+
+def test_advantage_computation_reports_missing_response_shape():
+    compute_advantages = _load_megatron_function(
+        "loss.py", "compute_advantages_and_returns", {"mpu": SimpleNamespace(is_pipeline_last_stage=lambda: True)}
+    )
+    with pytest.raises(ValueError, match="requires log_probs, rollout_log_probs, or values"):
+        compute_advantages(SimpleNamespace(kl_coef=0, use_rollout_logprobs=True), {})
+
+
+def test_custom_advantage_computation_can_handle_empty_shape_list():
+    def custom_advantages(args, data):
+        data["advantages"] = data["returns"] = []
+
+    compute_advantages = _load_megatron_function(
+        "loss.py",
+        "compute_advantages_and_returns",
+        {
+            "mpu": SimpleNamespace(is_pipeline_last_stage=lambda: True),
+            "load_function": lambda path: custom_advantages,
+        },
+    )
+    data = {"values": []}
+    args = SimpleNamespace(
+        kl_coef=0,
+        use_rollout_logprobs=False,
+        custom_advantage_function_path="custom_advantages",
+        use_opd=False,
+        normalize_advantages=False,
+    )
+    compute_advantages(args, data)
+    assert data["kl"] == data["advantages"] == data["returns"] == []
 
 
 @pytest.mark.parametrize("per_token", [False, True])

@@ -490,6 +490,9 @@ class MegatronTrainRayActor(TrainRayActor):
                     and self.args.loss_type == "policy_loss"
                     and self.args.kl_coef == 0
                     and not self.args.use_rollout_logprobs
+                    # Advantage computation still needs a response-shaped tensor for zero KL.
+                    # A custom rollout may omit its log probabilities entirely.
+                    and bool(rollout_data.get("rollout_log_probs"))
                     and not self.args.get_mismatch_metrics
                     and not self.args.use_critic
                     and not self.args.use_opd

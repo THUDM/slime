@@ -732,8 +732,8 @@ def compute_advantages_and_returns(args: Namespace, rollout_data: RolloutBatch) 
     `args.normalize_advantages` is True, advantages are whitened across the
     data-parallel-with-context-parallel group using masked statistics.
 
-    Early returns if both `log_probs` and `values` are None (intermediate
-    pipeline stages).
+    Intermediate pipeline stages return early. On the last stage, advantage
+    computation requires response-shaped log probabilities or critic values.
 
     If ``args.custom_advantage_function_path`` is set, it is called after KL computation
     and must populate ``rollout_data["advantages"]`` and
@@ -764,6 +764,10 @@ def compute_advantages_and_returns(args: Namespace, rollout_data: RolloutBatch) 
     if args.kl_coef == 0 or not log_probs:
         # when kl_coef is 0, we won't compute ref_log_prob
         xs = log_probs or rollout_log_probs or values
+        if xs is None:
+            raise ValueError(
+                "Advantage computation requires log_probs, rollout_log_probs, or values to construct KL tensors."
+            )
         kl = [torch.zeros_like(x, dtype=torch.float32, device=x.device) for x in xs]
     else:
         kl = [
