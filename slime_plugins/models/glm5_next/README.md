@@ -209,7 +209,7 @@ seed schedule. Keep speculative decoding and `--sglang-rl-on-policy-target` off.
 
 ### Validation
 
-Run `python -m pytest tests/test_glm5_next_ops.py tests/test_glm5_next_ascend.py`
+Run `python -m pytest tests/test_glm5_next_ops.py`
 for the CPU contracts. These tests use substitutes at vendor kernel boundaries.
 
 For a device check, use Geo3K with 16 prompts and 8 samples per prompt, a
