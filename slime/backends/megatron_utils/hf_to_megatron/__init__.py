@@ -33,6 +33,7 @@ _LOADERS = {
     "qwen3_5_moe": qwen3_5_hf_tensor,
     "qwen3_moe": qwen_moe_hf_tensor,
     "qwen3_next": qwen3_next_hf_tensor,
+    "solar_open": glm4_moe_hf_tensor,
 }
 
 
