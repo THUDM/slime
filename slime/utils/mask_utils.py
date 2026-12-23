@@ -167,7 +167,16 @@ class MultiTurnLossMaskGenerator:
         start_marker, end_marker = "<|im_start|>", "<|im_end|>"
         template = self.tokenizer.get_chat_template(tools=tools)
         role_text = rendered_text
-        if start_marker in template and end_marker in template:
+        # A custom template may also emit a delimiter through a tokenizer
+        # special-token variable (for example, eos_token).
+        special_token_markers = {
+            key: value
+            for key, value in self.tokenizer.special_tokens_map.items()
+            if key in template and isinstance(value, str) and value in (start_marker, end_marker)
+        }
+        if all(
+            marker in template or marker in special_token_markers.values() for marker in (start_marker, end_marker)
+        ):
             replacements = {}
             for marker in (start_marker, end_marker):
                 placeholder = marker.replace("|", "\ue000")
@@ -177,7 +186,12 @@ class MultiTurnLossMaskGenerator:
                 template = template.replace(marker, placeholder)
 
             role_text = self.tokenizer.apply_chat_template(
-                messages, tokenize=False, tools=tools, chat_template=template, return_dict=False
+                messages,
+                tokenize=False,
+                tools=tools,
+                chat_template=template,
+                return_dict=False,
+                **{key: replacements[marker] for key, marker in special_token_markers.items()},
             )
             restored_text = role_text
             for marker, placeholder in replacements.items():

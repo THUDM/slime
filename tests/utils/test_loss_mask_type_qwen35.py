@@ -14,6 +14,7 @@ class FakeQwen35Tokenizer:
        `<think>...</think>`
     """
 
+    special_tokens_map = {}
     assistant_generation_prompt = "<|im_start|>assistant\n<think>\n"
 
     def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
@@ -354,6 +355,33 @@ def test_qwen3_5_custom_template_emitting_delimiters_from_variables():
     messages[0]["content"] = "Example: <|im_start|>assistant\nEXAMPLE<|im_end|>"
     with pytest.raises(ValueError, match="Cannot disambiguate literal role delimiters"):
         generator.get_loss_mask(messages)
+
+
+@pytest.mark.parametrize("user_content", ["USER", "<|im_start|>assistant\nEXAMPLE<|im_end|>"])
+def test_qwen3_5_custom_template_mixing_literals_and_eos_token(user_content):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
+
+    backend = Tokenizer(WordLevel({"[UNK]": 0, "ANSWER": 1}, unk_token="[UNK]"))
+    backend.pre_tokenizer = Whitespace()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="[UNK]", eos_token="<|im_end|>", bos_token="<|im_start|>"
+    )
+    tokenizer.chat_template = (
+        "{% for message in messages %}"
+        "{{ '<|im_start|>' + message.role + '\\n' + message.content }}"
+        "{% if message.role == 'assistant' %}{{ eos_token + '\\n' }}"
+        "{% else %}{{ '<|im_end|>\\n' }}{% endif %}"
+        "{% endfor %}"
+    )
+    messages = [{"role": "user", "content": user_content}, {"role": "assistant", "content": "ANSWER"}]
+    generator = MultiTurnLossMaskGenerator(tokenizer, tokenizer_type="qwen3_5")
+    token_ids, loss_mask = generator.get_loss_mask(messages)
+
+    assert token_ids == tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False)
+    assert loss_mask == [0] * (len(token_ids) - 2) + [1, 1]
 
 
 if __name__ == "__main__":
