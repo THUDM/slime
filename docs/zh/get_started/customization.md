@@ -340,6 +340,8 @@ def get_pg_loss_reducer(
 
 **用途**: 覆盖样本到训练数据格式的转换逻辑。
 
+当自定义生成函数使用默认转换器时，`Sample.tokens` 应包含提示词及其后的响应，并满足 `0 <= response_length <= len(tokens)`。对于非空响应，因果训练要求响应前至少有一个提示词 token（`response_length < len(tokens)`）。如果提供 `loss_mask`、`rollout_log_probs` 或 `teacher_log_probs`，其长度都应与响应对齐（`len(field) == response_length`）。默认转换器会在将批次传给训练器之前检查这些长度。允许空响应，未提供 `loss_mask` 时默认全为 1。需要采样或教师概率的算法仍需要填充相应字段。
+
 **函数签名**:
 ```python
 def convert_samples_to_train_data(

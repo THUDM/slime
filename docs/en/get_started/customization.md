@@ -355,6 +355,8 @@ def get_pg_loss_reducer(
 
 **Purpose**: Override the conversion of samples to training data format.
 
+When using the default converter with a custom generator, ensure `Sample.tokens` contains the prompt followed by the response, and `0 <= response_length <= len(tokens)`. A nonempty response requires at least one preceding prompt token (`response_length < len(tokens)`) for causal training. Each provided `loss_mask`, `rollout_log_probs`, and `teacher_log_probs` must align with the response (`len(field) == response_length`). The default converter checks these lengths before passing the batch to the trainer. Empty responses are valid, and an omitted `loss_mask` defaults to all ones. Algorithms requiring sampler or teacher probabilities still need those fields to be populated.
+
 **Signature**:
 ```python
 def convert_samples_to_train_data(
