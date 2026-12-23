@@ -45,6 +45,23 @@ def post_process_rewards(args, samples: list[Sample], **kwargs):
     raw_rewards = [sample.get_reward_value(args) for sample in samples]
     response_lengths = [sample.response_length for sample in samples]
 
+    # The same-vocabulary teacher is queried with sample.tokens. Check that
+    # its scored response suffix actually corresponds to those tokens.
+    for index, (sample, reward) in enumerate(zip(samples, raw_rewards, strict=True)):
+        response_length = sample.response_length
+        if response_length == 0:
+            continue
+        if not 0 < response_length < len(sample.tokens):
+            raise ValueError(f"Invalid response length for OPD sample {index}.")
+        entries = reward["meta_info"]["input_token_logprobs"][1:]
+        if len(entries) < response_length:
+            raise ValueError(f"Teacher response is too short for OPD sample {index}.")
+        if any(
+            not isinstance(entry, (list, tuple)) or len(entry) < 2 or entry[1] != token
+            for entry, token in zip(entries[-response_length:], sample.tokens[-response_length:], strict=True)
+        ):
+            raise ValueError(f"Teacher response tokens do not match OPD sample {index}.")
+
     # Extract teacher log-probs from the sglang response
     teacher_log_probs = [
         torch.tensor([item[0] for item in reward["meta_info"]["input_token_logprobs"][1:]], dtype=torch.float32)
@@ -54,6 +71,11 @@ def post_process_rewards(args, samples: list[Sample], **kwargs):
         t_log_prob[-response_length:]
         for t_log_prob, response_length in zip(teacher_log_probs, response_lengths, strict=False)
     ]
+
+    # Validate every nonempty response before mutating any sample.
+    for index, (response_length, log_probs) in enumerate(zip(response_lengths, teacher_log_probs, strict=True)):
+        if response_length and (log_probs.ndim != 1 or not torch.isfinite(log_probs).all()):
+            raise ValueError(f"Non-finite or malformed teacher log-probabilities for OPD sample {index}.")
 
     for sample, t_log_probs in zip(samples, teacher_log_probs, strict=False):
         sample.teacher_log_probs = t_log_probs
