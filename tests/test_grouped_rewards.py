@@ -112,5 +112,104 @@ def test_conversion_aggregates_loss_denominators_over_original_rollout():
     assert data["rollout_log_probs"] == [sample.rollout_log_probs for sample in samples]
 
 
+def test_conversion_all_missing_rollout_logprobs_are_optional():
+    samples = [segment(0, i, i) for i in range(2)]
+    for sample in samples:
+        sample.rollout_log_probs = None
+    assert "rollout_log_probs" not in builder().convert(samples)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_conversion_ignores_logprobs_supplied_only_for_masked_samples(reverse):
+    live = segment(0, 1, 1)
+    live.rollout_log_probs = None
+    dead = segment(0, 2, 0, (0, 0))
+    dead.rollout_log_probs = [0.0, 0.0]
+    samples = [live, dead]
+    if reverse:
+        samples.reverse()
+    assert "rollout_log_probs" not in builder().convert(samples)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("remove_sample", [False, True])
+def test_conversion_backfills_missing_logprobs_only_for_masked_samples(reverse, remove_sample):
+    live = segment(0, 1, 1)
+    dead = segment(0, 2, 0, (1, 1) if remove_sample else (0, 0))
+    dead.remove_sample = remove_sample
+    dead.rollout_log_probs = None
+    samples = [live, dead]
+    if reverse:
+        samples.reverse()
+    data = builder().convert(samples)
+    expected = [[-0.5], [0.0, 0.0]]
+    if reverse:
+        expected.reverse()
+    assert data["rollout_log_probs"] == expected
+    # Synthetic placeholders belong to the training batch, not the sampler metadata.
+    assert dead.rollout_log_probs is None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_conversion_rejects_mixed_logprobs_for_trainable_samples(reverse):
+    samples = [segment(0, 1, 1), segment(0, 2, 0)]
+    samples[1].rollout_log_probs = None
+    if reverse:
+        samples.reverse()
+    with pytest.raises(ValueError, match="Rollout logprobs are missing for trainable sample indices"):
+        builder().convert(samples)
+
+
+def test_conversion_teacher_logprobs_are_optional_when_all_absent():
+    samples = [segment(0, 0, 1), segment(0, 1, 0)]
+    assert "teacher_log_probs" not in builder().convert(samples)
+
+
+def test_conversion_preserves_present_teacher_logprobs():
+    samples = [segment(0, 0, 1), segment(0, 1, 0, (1, 1))]
+    samples[0].teacher_log_probs = [-0.1]
+    samples[1].teacher_log_probs = [-0.2, -0.3]
+    assert builder().convert(samples)["teacher_log_probs"] == [[-0.1], [-0.2, -0.3]]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_conversion_rejects_partial_trainable_teacher_logprobs(reverse):
+    scored = segment(0, 0, 1)
+    scored.teacher_log_probs = [-0.1]
+    unscored = segment(0, 1, 0)
+    samples = [scored, unscored]
+    if reverse:
+        samples.reverse()
+    missing_index = samples.index(unscored)
+    with pytest.raises(
+        ValueError, match=rf"Teacher logprobs are missing for trainable sample indices \[{missing_index}\]"
+    ):
+        builder().convert(samples)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("removed", [False, True])
+def test_conversion_backfills_teacher_logprobs_only_for_masked_samples(reverse, removed):
+    scored = segment(0, 0, 1)
+    scored.teacher_log_probs = [-0.1]
+    masked = segment(0, 1, 0, (1, 1) if removed else (0, 0))
+    masked.remove_sample = removed
+    samples = [scored, masked]
+    expected = [[-0.1], [0.0, 0.0]]
+    if reverse:
+        samples.reverse()
+        expected.reverse()
+    assert builder().convert(samples)["teacher_log_probs"] == expected
+    assert masked.teacher_log_probs is None
+
+
+def test_conversion_backfills_missing_teacher_logprobs_for_empty_response():
+    scored = segment(0, 0, 1)
+    scored.teacher_log_probs = [-0.1]
+    empty = segment(0, 1, 0, ())
+    assert builder().convert([empty, scored])["teacher_log_probs"] == [[], [-0.1]]
+    assert empty.teacher_log_probs is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
