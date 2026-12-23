@@ -106,6 +106,10 @@ megatron:
 
 这时 actor 会继续直接使用命令行中的公共参数。
 
+### Checkpoint 目录
+
+如果 critic 最终的 `save` 路径与 actor 相同，critic 的 checkpoint 会写到 `<save>/critic`，避免覆盖 actor 的 checkpoint。两个角色共用 `load` 时，如果 `<load>/critic` 中有 checkpoint，critic 会从该目录恢复；否则与 actor 一样从 `<load>` 开始。与 actor 不同的 `save` 或 `load` 会按原值使用。如果只为 critic 设置了 `load`，恢复训练前请将其改为 `<save>/critic`，否则 critic 会再次从旧的 checkpoint 开始。
+
 ---
 
 ## 当前限制

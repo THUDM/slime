@@ -1,5 +1,6 @@
 import copy
 import logging
+import os
 import socket
 from dataclasses import dataclass
 
@@ -200,6 +201,21 @@ def create_actor_model(args, pgs, rollout_manager, actor_cls=None):
     return actor_model, actor_start_rollout_ids
 
 
+def _separate_critic_checkpoint(actor_args, critic_args):
+    """Both roles write ``<save>/iter_<rollout_id>``, so give the critic a sub-directory of a shared path."""
+
+    def is_shared(name):
+        paths = getattr(actor_args, name), getattr(critic_args, name)
+        return all(paths) and os.path.realpath(paths[0]) == os.path.realpath(paths[1])
+
+    if is_shared("save"):
+        critic_args.save = os.path.join(critic_args.save, "critic")
+    if is_shared("load"):
+        critic_load = os.path.join(critic_args.load, "critic")
+        if os.path.exists(os.path.join(critic_load, "latest_checkpointed_iteration.txt")):
+            critic_args.load = critic_load
+
+
 def create_training_models(args, pgs, rollout_manager, actor_cls=None):
     actor_model, actor_start_rollout_ids = create_actor_model(args, pgs, rollout_manager, actor_cls=actor_cls)
 
@@ -214,6 +230,7 @@ def create_training_models(args, pgs, rollout_manager, actor_cls=None):
         )
         if args.megatron_config_path is None:
             critic_args.disable_param_buffers_cpu_backup = False
+        _separate_critic_checkpoint(actor_model.args, critic_args)
 
         critic_model = allocate_train_group(
             args=critic_args,
@@ -223,6 +240,13 @@ def create_training_models(args, pgs, rollout_manager, actor_cls=None):
             role="critic",
         )
         critic_start_rollout_ids = critic_model.create(rollout_manager=rollout_manager)
+        # 1 is exempt: a release checkpoint or --finetune counts as iteration 0, so the actor is not resuming.
+        if args.start_rollout_id is None and actor_start_rollout_ids[0] not in (1, critic_start_rollout_ids[0]):
+            raise ValueError(
+                f"The actor would resume at rollout {actor_start_rollout_ids[0]}, the critic at "
+                f"{critic_start_rollout_ids[0]}. Check the critic's load path, select a step that both have "
+                "with --ckpt-step, or set --start-rollout-id."
+            )
 
     # TODO how to decide rollout start id when critic is involved? For now we just require user to specify it via args.
     if critic_model is not None:
