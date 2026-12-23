@@ -138,6 +138,69 @@ def test_selective_reads_match_complete_reference(
             assert torch.equal(actual, expected)
 
 
+@pytest.mark.parametrize("allgather_cp", [False, True])
+@pytest.mark.parametrize("sequence_parallel", [False, True])
+def test_mixed_route_dtypes_preserve_expert_ids(tmp_path, monkeypatch, allgather_cp, sequence_parallel):
+    # A custom/cached capture may store small expert IDs as uint8 while the
+    # next sample needs int32. Both are valid for a 320-expert model.
+    num_experts = 320
+    compact = torch.tensor([[[0, 255]], [[1, 254]], [[2, 253]]], dtype=torch.uint8)
+    wide = torch.tensor([[[256, 319]], [[257, 318]], [[258, 317]]], dtype=torch.int32)
+    tensors = [compact, wide]
+    tokens = [torch.arange(len(x) + 1) for x in tensors]
+    mpu = cp_utils.mpu
+    monkeypatch.setattr(mpu, "get_context_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_world_size", lambda: 2, raising=False)
+    with SharedFilesystemStore(tmp_path / "mixed-dtypes", "cp-test", codecs=("tensor.v1",)) as store:
+        (ref,) = publish_tensors(store, {"compact": compact}, submission_id="compact")
+        kwargs = dict(
+            num_experts=num_experts,
+            data_pad_size_multiplier=2,
+            sequence_parallel=sequence_parallel,
+            allgather_cp=allgather_cp,
+        )
+        for cp_rank in range(2):
+            monkeypatch.setattr(mpu, "get_context_parallel_rank", lambda rank=cp_rank: rank)
+            for tp_rank in range(2 if sequence_parallel else 1):
+                monkeypatch.setattr(mpu, "get_tensor_model_parallel_rank", lambda rank=tp_rank: rank, raising=False)
+                actual = prepare_routed_experts_for_routing_replay([ref, wide], tokens, **kwargs)
+                expected = _reference_prepare_routed_experts(
+                    [value.to(torch.int32) for value in tensors],
+                    tokens,
+                    cp_size=2,
+                    cp_rank=cp_rank,
+                    tp_size=2,
+                    tp_rank=tp_rank,
+                    **kwargs,
+                )
+                assert actual.dtype == torch.int32
+                assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("num_experts", [256, 320])
+def test_compact_routes_padding_respects_expert_count(monkeypatch, num_experts):
+    # Padding uses all configured expert IDs, even when every observed route
+    # happens to fit in one byte. The output must represent the padding too.
+    compact = torch.arange(12, dtype=torch.uint8).reshape(2, 3, 2)
+    tokens = [torch.arange(3)]
+    mpu = cp_utils.mpu
+    monkeypatch.setattr(mpu, "get_context_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(mpu, "get_context_parallel_rank", lambda: 0)
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_world_size", lambda: 1, raising=False)
+    kwargs = dict(
+        num_experts=num_experts,
+        data_pad_size_multiplier=64,
+        sequence_parallel=False,
+        allgather_cp=True,
+    )
+    actual = prepare_routed_experts_for_routing_replay([compact], tokens, **kwargs)
+    expected = _reference_prepare_routed_experts(
+        [compact.to(torch.int32)], tokens, cp_size=1, cp_rank=0, tp_size=1, tp_rank=0, **kwargs
+    )
+    assert actual.dtype == (torch.uint8 if num_experts == 256 else torch.int32)
+    assert torch.equal(actual.to(torch.int32), expected)
+
+
 @pytest.mark.parametrize("resident_type", ["tensor", "numpy", "list"])
 def test_microbatch_passes_lazy_refs_to_layout_preparation(tmp_path, monkeypatch, resident_type):
     routes = torch.arange(17 * 6 * 2, dtype=torch.int32).reshape(17, 6, 2) % 288
