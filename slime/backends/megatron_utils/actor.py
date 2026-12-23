@@ -25,10 +25,9 @@ from slime.utils.memory_utils import clear_memory, print_memory, reset_cuda_stac
 from slime.utils.misc import Box
 from slime.utils.model_config import load_hf_config
 from slime.utils.reloadable_process_group import (
-    destroy_process_groups,
+    ProcessGroupOffload,
     monkey_patch_torch_dist,
     register_default_process_group,
-    reload_process_groups,
 )
 from slime.utils.routed_experts import (
     RoutedExpertsLayerRef,
@@ -73,7 +72,9 @@ class MegatronTrainRayActor(TrainRayActor):
             self.args = args
             return 0
 
+        self._process_groups = ProcessGroupOffload(enabled=args.offload_train_process_groups)
         if args.offload_train:
+            # Retained groups still need backend normalization and collective memory checks.
             monkey_patch_torch_dist()
         super().init(args, role, with_ref, with_opd_teacher)
         if args.offload_train:
@@ -191,7 +192,7 @@ class MegatronTrainRayActor(TrainRayActor):
             and hasattr(self.weight_updater, "disconnect_rollout_engines")
         ):
             self.weight_updater.disconnect_rollout_engines()
-        destroy_process_groups()
+        self._process_groups.sleep()
 
         torch_memory_saver.pause()
         reset_cuda_stack_size()
@@ -206,7 +207,7 @@ class MegatronTrainRayActor(TrainRayActor):
         torch_memory_saver.resume()
 
         clear_memory()
-        reload_process_groups()
+        self._process_groups.wake_up()
 
         if mpu.get_pipeline_model_parallel_world_size() > 2:
             # Megatron's patched batched pipeline P2P uses the default WORLD
@@ -214,7 +215,7 @@ class MegatronTrainRayActor(TrainRayActor):
             # entering batch_isend_irecv(), but PyTorch requires every rank when
             # that is the first NCCL operation on a group.  Prime WORLD here,
             # after the memory saver is resumed, so later stages cannot miss its
-            # lazy initialization.  Sleep still destroys it completely.
+            # lazy initialization, even when we keep process groups alive.
             dist.barrier(device_ids=[accelerator.current_device()])
         if self.role == "actor":
             self._switch_model("actor")
@@ -656,7 +657,7 @@ class MegatronTrainRayActor(TrainRayActor):
         if reconnect_rollout_engines:
             self.wake_up()
         elif self.args.offload_train:
-            reload_process_groups()
+            self._process_groups.wake_up()
 
         if num_new_engines > 0 or reconnect_rollout_engines:
             # A replacement trainer must reconnect even to surviving engines;
@@ -681,7 +682,7 @@ class MegatronTrainRayActor(TrainRayActor):
         if reconnect_rollout_engines:
             self.sleep()
         elif self.args.offload_train:
-            destroy_process_groups()
+            self._process_groups.sleep()
 
     def load_other_checkpoint(self, model_tag: str, path: str) -> None:
         old_args = (

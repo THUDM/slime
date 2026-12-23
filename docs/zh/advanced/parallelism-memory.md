@@ -39,6 +39,8 @@ flowchart TB
 
 理想的阶段 offload 使同卡显存需求接近 $\max(M_{\rm train},M_{\rm rollout})$，还需考虑常驻 buffers 与切换开销。分离布局则分别满足两个池的容量约束。
 
+默认情况下，Megatron 在卸载训练张量时也释放训练通信组。如果每次唤醒后的首次集合通信耗时较长，可以在 `--colocate` 或 `--offload-train` 下尝试 `--no-offload-train-process-groups`。这样 WORLD 和子通信组在休眠、唤醒及权重同步期间保持存活，训练张量仍正常卸载，集合通信的显存检查仍然生效。通信器在推理期间也占用显存，请同时检查单步耗时和剩余显存。显式开启 `--offload-train-process-groups` 需要启用训练卸载。
+
 ## TP：拆一个层
 
 按矩阵列拆分：
