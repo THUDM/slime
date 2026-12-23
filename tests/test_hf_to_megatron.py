@@ -414,6 +414,60 @@ def test_minimax_and_mimo_keep_their_small_qwen_deltas():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("model_name", ["solar_open", "SolarOpenConfig", "SolarOpenForCausalLM"])
+@pytest.mark.parametrize(
+    ("component", "shape", "hf_suffixes"),
+    [
+        (
+            "self_attention.linear_qkv.weight",
+            (32, 8),
+            ["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
+        ),
+        ("self_attention.linear_proj.weight", (8, 16), ["self_attn.o_proj.weight"]),
+        ("self_attention.linear_qkv.layer_norm_weight", (8,), ["input_layernorm.weight"]),
+        ("pre_mlp_layernorm.weight", (8,), ["post_attention_layernorm.weight"]),
+        ("mlp.router.weight", (4, 8), ["mlp.gate.weight"]),
+        ("mlp.router.expert_bias", (4,), ["mlp.gate.e_score_correction_bias"]),
+        (
+            "mlp.experts.linear_fc1.weight3",
+            (12, 8),
+            ["mlp.experts.3.gate_proj.weight", "mlp.experts.3.up_proj.weight"],
+        ),
+        ("mlp.experts.linear_fc2.weight3", (8, 6), ["mlp.experts.3.down_proj.weight"]),
+        (
+            "mlp.shared_experts.linear_fc1.weight",
+            (12, 8),
+            ["mlp.shared_experts.gate_proj.weight", "mlp.shared_experts.up_proj.weight"],
+        ),
+        ("mlp.shared_experts.linear_fc2.weight", (8, 6), ["mlp.shared_experts.down_proj.weight"]),
+    ],
+)
+def test_solar_open_checkpoint_roundtrip(model_name, component, shape, hf_suffixes):
+    # Solar Open's explicit head_dim is larger than hidden_size / num_heads.
+    config = types.SimpleNamespace(
+        model_type="solar_open",
+        hidden_size=8,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        tie_word_embeddings=False,
+    )
+    args = types.SimpleNamespace(
+        **{**vars(_EXPORT_ARGS), "num_attention_heads": 2, "num_query_groups": 1, "kv_channels": 8}
+    )
+    parameter = torch.arange(torch.tensor(shape).prod()).reshape(shape).float()
+    name = f"module.module.decoder.layers.0.{component}"
+    converted = dict(convert_to_hf(args, model_name, name, parameter))
+    assert list(converted) == [f"model.layers.0.{suffix}" for suffix in hf_suffixes]
+    if component == "self_attention.linear_qkv.weight":
+        assert converted["model.layers.0.self_attn.q_proj.weight"].shape == (16, 8)
+        assert converted["model.layers.0.self_attn.k_proj.weight"].shape == (8, 8)
+        assert converted["model.layers.0.self_attn.v_proj.weight"].shape == (8, 8)
+    loaded = _LOADERS["solar_open"](name, Reader(**converted), config)
+    assert torch.equal(loaded, parameter)
+
+
+@pytest.mark.unit
 def test_loader_scope_stays_explicit():
     assert set(_LOADERS) == {
         "deepseek_v3",
@@ -436,6 +490,7 @@ def test_loader_scope_stays_explicit():
         "qwen3_5_moe",
         "qwen3_moe",
         "qwen3_next",
+        "solar_open",
     }
 
 
