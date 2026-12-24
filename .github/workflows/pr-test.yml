@@ -1400,6 +1400,10 @@ jobs:
             },
             {
               "num_gpus": 0,
+              "test_file": "test_post_process_rewards.py"
+            },
+            {
+              "num_gpus": 0,
               "test_file": "test_agent/test_adapters.py"
             },
             {
