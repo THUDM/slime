@@ -1,3 +1,4 @@
+import copy
 import importlib.util
 import sys
 import types
@@ -5,6 +6,7 @@ from pathlib import Path
 
 import pytest
 import torch
+import torch.utils.checkpoint
 
 NUM_GPUS = 0
 
@@ -209,6 +211,90 @@ def test_mla_q_norm_requires_q_lora(monkeypatch, q_lora_rank):
     resolved = attention._resolve_qk_norm_config(types.SimpleNamespace(linear_q_proj=q_projection))
     assert resolved["linear_q_proj"] is (q_projection if q_lora_rank is None else fused_q_projection)
     assert resolved["linear_kv_up_proj"] is kv_projection
+
+
+class _RecomputedDecoder(torch.nn.Module):
+    """Three layers behind a re-entrant checkpoint, as in Megatron's TransformerBlock."""
+
+    def __init__(self, recompute_granularity):
+        super().__init__()
+        self.config = types.SimpleNamespace(recompute_granularity=recompute_granularity)
+        self.layers = torch.nn.ModuleList([torch.nn.Linear(4, 4) for _ in range(3)])
+        self.final_layernorm = torch.nn.LayerNorm(4)
+
+    def forward(self, hidden_states):
+        for layer in self.layers:
+            if self.config.recompute_granularity == "full":
+                hidden_states = torch.utils.checkpoint.checkpoint(layer, hidden_states, use_reentrant=True)
+            else:
+                hidden_states = layer(hidden_states)
+        return self.final_layernorm(hidden_states)
+
+
+class _RecomputedModel(torch.nn.Module):
+    def __init__(self, recompute_granularity):
+        super().__init__()
+        self.embedding = torch.nn.Embedding(8, 4)
+        self.decoder = _RecomputedDecoder(recompute_granularity)
+
+    def forward(self, tokens):
+        return self.decoder(hidden_states=self.embedding(tokens))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("recompute_granularity", [None, "full"])
+@pytest.mark.filterwarnings("ignore:None of the inputs have requires_grad")
+def test_frozen_embedding_keeps_recomputed_layers_trainable(monkeypatch, recompute_granularity):
+    model_provider = _load_model_provider(monkeypatch)
+    torch.manual_seed(0)
+    model = _RecomputedModel(recompute_granularity)
+    reference = copy.deepcopy(model)
+    reference.decoder.config.recompute_granularity = None
+    reference.embedding.weight.requires_grad = False
+    args = types.SimpleNamespace(
+        only_train_params_name_list=None,
+        freeze_params_name_list=["embedding"],
+        freeze_indexer=False,
+    )
+
+    model_provider.freeze_model_params(model, args)
+
+    tokens = torch.tensor([[1, 2, 3]])
+    model(tokens)[..., 0].square().sum().backward()
+    reference(tokens)[..., 0].square().sum().backward()
+    assert model.embedding.weight.grad is None
+    for (name, param), expected in zip(model.decoder.named_parameters(), reference.decoder.parameters(), strict=True):
+        assert param.grad is not None, name
+        torch.testing.assert_close(param.grad, expected.grad)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("only_train", [None, ["final_layernorm"]])
+def test_no_recompute_hook_without_need(monkeypatch, only_train):
+    """Nothing frozen, or no trainable layer: a hook would only add a backward pass."""
+    model_provider = _load_model_provider(monkeypatch)
+    model = _RecomputedModel("full")
+    args = types.SimpleNamespace(
+        only_train_params_name_list=only_train, freeze_params_name_list=None, freeze_indexer=False
+    )
+
+    model_provider.freeze_model_params(model, args)
+
+    assert not model.decoder._forward_pre_hooks
+
+
+@pytest.mark.unit
+def test_freeze_accepts_custom_decoder_without_config(monkeypatch):
+    model_provider = _load_model_provider(monkeypatch)
+    model = _RecomputedModel(None)
+    del model.decoder.config
+    args = types.SimpleNamespace(
+        only_train_params_name_list=None, freeze_params_name_list=["embedding"], freeze_indexer=False
+    )
+
+    model_provider.freeze_model_params(model, args)
+
+    assert not model.embedding.weight.requires_grad
 
 
 if __name__ == "__main__":
