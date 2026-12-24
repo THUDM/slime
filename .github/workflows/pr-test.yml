@@ -1045,6 +1045,10 @@ jobs:
             },
             {
               "num_gpus": 0,
+              "test_file": "test_linear_logprob_entropy.py"
+            },
+            {
+              "num_gpus": 0,
               "test_file": "test_discounted_returns.py"
             },
             {
