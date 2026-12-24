@@ -83,8 +83,9 @@ async def _await_done_marker(sb: Sandbox, done_file: str, *, user: str, time_bud
     Read immediately, then poll directly at intervals of at most 5s. Spawning
     a shell for each poll adds load and some providers terminate the whole
     sandbox when an exec times out. File reads are idempotent RPCs and still
-    keep the sandbox active. The poll and sleep both respect the remaining
-    monotonic time budget.
+    keep the sandbox active. Poll more frequently in the final interval so
+    that a sleep cannot consume the entire last five seconds. Reads and sleeps
+    still respect the remaining monotonic time budget.
     """
     deadline = time.monotonic() + time_budget_sec
     while (remaining := deadline - time.monotonic()) > 0:
@@ -103,7 +104,8 @@ async def _await_done_marker(sb: Sandbox, done_file: str, *, user: str, time_bud
             return EXIT_TIME_BUDGET_EXCEEDED
         if (out or "").strip():
             return int(out.strip())
-        await asyncio.sleep(min(5, remaining))
+        delay = 5 if remaining > 5 else min(1, time_budget_sec / 5)
+        await asyncio.sleep(min(delay, remaining))
     return EXIT_TIME_BUDGET_EXCEEDED
 
 

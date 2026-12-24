@@ -229,6 +229,20 @@ def test_completion_marker_available_immediately_is_not_delayed(marker_clock):
     assert marker_clock.elapsed == 0
 
 
+@pytest.mark.parametrize(("budget", "written_at"), [(5, 3), (60, 57)])
+def test_completion_marker_written_in_final_poll_interval(marker_clock, budget, written_at):
+    class Sandbox:
+        async def read_file(self, path, *, user):
+            return "7\n" if marker_clock.elapsed >= written_at else ""
+
+    result = asyncio.run(
+        sandbox_mod._await_done_marker(Sandbox(), "/tmp/.run.done", user="agent", time_budget_sec=budget)
+    )
+
+    assert result == 7
+    assert written_at <= marker_clock.elapsed < budget
+
+
 def test_marker_from_after_budget_is_not_accepted(marker_clock):
     class Sandbox:
         async def read_file(self, path, *, user):
