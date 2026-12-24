@@ -80,19 +80,32 @@ async def _await_done_marker(sb: Sandbox, done_file: str, *, user: str, time_bud
     """Poll a detached command's exit-code marker until it appears, returning the
     exit code (or ``EXIT_TIME_BUDGET_EXCEEDED`` if the budget runs out first).
 
-    Read the marker directly every 5s. Spawning a shell for each poll adds load
-    and some providers terminate the whole sandbox when an exec times out.
-    File reads are idempotent RPCs and still keep the sandbox active.
+    Read immediately, then poll directly at intervals of at most 5s. Spawning
+    a shell for each poll adds load and some providers terminate the whole
+    sandbox when an exec times out. File reads are idempotent RPCs and still
+    keep the sandbox active. Poll more frequently in the final interval so
+    that a sleep cannot consume the entire last five seconds. Reads and sleeps
+    still respect the remaining monotonic time budget.
     """
-    deadline = time.time() + time_budget_sec
-    while time.time() < deadline:
-        await asyncio.sleep(5)
+    deadline = time.monotonic() + time_budget_sec
+    while (remaining := deadline - time.monotonic()) > 0:
         try:
-            out = await sb.read_file(done_file, user=user)
+            out = await asyncio.wait_for(sb.read_file(done_file, user=user), timeout=remaining)
         except FileNotFoundError:
-            continue
+            out = ""
+        except asyncio.TimeoutError:
+            # A backend may itself raise TimeoutError before the budget is
+            # exhausted. Preserve that transport failure for the caller.
+            if time.monotonic() < deadline:
+                raise
+            return EXIT_TIME_BUDGET_EXCEEDED
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return EXIT_TIME_BUDGET_EXCEEDED
         if (out or "").strip():
             return int(out.strip())
+        delay = 5 if remaining > 5 else min(1, time_budget_sec / 5)
+        await asyncio.sleep(min(delay, remaining))
     return EXIT_TIME_BUDGET_EXCEEDED
 
 
