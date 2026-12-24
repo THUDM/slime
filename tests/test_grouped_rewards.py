@@ -112,5 +112,25 @@ def test_conversion_aggregates_loss_denominators_over_original_rollout():
     assert data["rollout_log_probs"] == [sample.rollout_log_probs for sample in samples]
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_mixed_raw_reward_metadata_preserves_selected_rewards(reverse):
+    samples = [
+        segment(5, 2, {"quality": 0.7, "length": 0.2}),
+        segment(5, 3, {"quality": 0.4, "length": 0.9}),
+    ]
+    samples[0].metadata["raw_reward"] = 0.0
+    expected_raw = [0.0, 0.4]
+    expected_rewards = [0.7, 0.4]
+    if reverse:
+        samples.reverse()
+        expected_raw.reverse()
+        expected_rewards.reverse()
+
+    batch = builder(reward_key="quality", rewards_normalization=False).convert(samples)
+
+    assert batch["raw_reward"] == expected_raw
+    assert batch["rewards"] == expected_rewards
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
