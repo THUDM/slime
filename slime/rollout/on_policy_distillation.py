@@ -58,10 +58,18 @@ def post_process_rewards(args, samples: list[Sample], **kwargs):
         if len(entries) < response_length:
             raise ValueError(f"Teacher response is too short for OPD sample {index}.")
         entries = entries[-response_length:]
-        if any(
-            not isinstance(entry, (list, tuple)) or len(entry) < 2 or type(entry[1]) is not int or entry[1] != token
-            for entry, token in zip(entries, sample.tokens[-response_length:], strict=True)
-        ):
+        image_mask = sample.loss_mask if sample.multimodal_inputs and sample.multimodal_inputs.get("images") else None
+        if image_mask is not None and len(image_mask) != response_length:
+            raise ValueError(f"Invalid response loss mask for OPD sample {index}.")
+        for position, (entry, token) in enumerate(zip(entries, sample.tokens[-response_length:], strict=True)):
+            if not isinstance(entry, (list, tuple)) or len(entry) < 2 or type(entry[1]) is not int:
+                raise ValueError(f"Malformed teacher token entry for OPD sample {index}.")
+            if entry[1] == token:
+                continue
+            # SGLang reports multimodal image hash padding as token ID 0.
+            # Only tolerate this substitution on observations masked from loss.
+            if image_mask is not None and image_mask[position] == 0 and entry[1] == 0:
+                continue
             raise ValueError(f"Teacher response tokens do not match OPD sample {index}.")
         if any(type(entry[0]) not in (int, float) for entry in entries):
             raise ValueError(f"Malformed teacher log-probabilities for OPD sample {index}.")

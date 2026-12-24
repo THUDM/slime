@@ -303,6 +303,34 @@ def test_teacher_response_suffix_is_preserved():
 
 
 @pytest.mark.unit
+def test_teacher_allows_zero_token_id_for_masked_multimodal_observation():
+    sample = _opd_sample([*_OPD_VALID_ENTRIES[:2], [-0.4, 0, None], _OPD_VALID_ENTRIES[3]])
+    sample.loss_mask = [0, 1]
+    sample.multimodal_inputs = {"images": ["fake_url"]}
+
+    raw_rewards, rewards = post_process_rewards(argparse.Namespace(reward_key=None), [sample])
+
+    assert raw_rewards == rewards == [0.0]
+    torch.testing.assert_close(sample.teacher_log_probs, torch.tensor([-0.4, -0.5], dtype=torch.float32))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("token_id", "loss_mask", "has_images"),
+    [(0, [1, 1], True), (0, [0, 1], False), (0, None, True), (9, [0, 1], True)],
+)
+def test_teacher_still_checks_token_ids_outside_masked_image_padding(token_id, loss_mask, has_images):
+    sample = _opd_sample([*_OPD_VALID_ENTRIES[:2], [-0.4, token_id, None], _OPD_VALID_ENTRIES[3]])
+    sample.loss_mask = loss_mask
+    if has_images:
+        sample.multimodal_inputs = {"images": ["fake_url"]}
+
+    with pytest.raises(ValueError, match="Teacher response tokens do not match"):
+        post_process_rewards(argparse.Namespace(reward_key=None), [sample])
+    assert sample.teacher_log_probs is None
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "invalid",
     [
