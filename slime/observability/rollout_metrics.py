@@ -150,7 +150,10 @@ def _iter_sglang_generate_attrs(all_samples: list[Sample]):
         if not isinstance(trace, dict):
             continue
         for event in trace.get("events") or []:
-            if event.get("type") != "span_end" or event.get("name") != "sglang_generate":
+            if event.get("type") != "span_end" or event.get("name") not in (
+                "sglang_generate",
+                "sglang_generate_stream",
+            ):
                 continue
             attrs = event.get("attrs")
             if isinstance(attrs, dict):
