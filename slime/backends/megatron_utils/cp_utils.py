@@ -289,7 +289,7 @@ def _new_routed_experts_buffer(
         "device": (torch.device("cpu") if isinstance(reference, TensorRef) else reference.device),
         "dtype": (reference.torch_dtype if isinstance(reference, TensorRef) else reference.dtype),
     }
-    if kwargs["device"].type == "cpu":
+    if kwargs["device"].type == "cpu" and torch.cuda.is_available():
         return torch.empty((rows, num_layers, topk), pin_memory=True, **kwargs)
     return torch.empty((rows, num_layers, topk), **kwargs)
 
