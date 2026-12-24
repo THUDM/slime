@@ -286,11 +286,9 @@ def save_tensors(args, model_name, state_dict, output_dir, chunk_size, vocab_siz
     def process_and_collect(name_param_pair):
         name, param = name_param_pair
         try:
-            converted = process_param(args, model_name, name, param, vocab_size)
-            return converted
+            return process_param(args, model_name, name, param, vocab_size)
         except Exception as e:
-            print(f"Error processing {name}: {e}")
-            return []
+            raise RuntimeError(f"Failed to convert checkpoint parameter {name}") from e
 
     print(f"Processing with {max_workers} workers")
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
