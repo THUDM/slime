@@ -126,10 +126,20 @@ def save_tensors(args, model_name, state_dict, output_dir, chunk_size, vocab_siz
             total_size += tensor_size
 
     if origin_hf_dir is not None:
-        safetensors_files = [f for f in os.listdir(origin_hf_dir) if f.endswith(".safetensors")]
-        for filename in safetensors_files:
+        index_path = os.path.join(origin_hf_dir, "model.safetensors.index.json")
+        if os.path.isfile(index_path):
+            # Use the authoritative index so leftover shards cannot shadow current weights.
+            with open(index_path, encoding="utf-8") as index_file:
+                weight_map = json.load(index_file)["weight_map"]
+            shard_keys = {}
+            for name, filename in weight_map.items():
+                shard_keys.setdefault(filename, []).append(name)
+        else:
+            shard_keys = {name: None for name in os.listdir(origin_hf_dir) if name.endswith(".safetensors")}
+
+        for filename, keys in shard_keys.items():
             with safetensors.safe_open(os.path.join(origin_hf_dir, filename), framework="pt", device="cpu") as f:
-                for k in f.keys():
+                for k in keys if keys is not None else f.keys():
                     if k not in converted_names:
                         converted_name = k
                         print(f"add {k} from origin hf checkpoint")
