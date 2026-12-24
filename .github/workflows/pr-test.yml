@@ -927,10 +927,6 @@ jobs:
             },
             {
               "num_gpus": 0,
-              "test_file": "test_torch_dist_chunking.py"
-            },
-            {
-              "num_gpus": 0,
               "test_file": "test_reference_top_p_replay.py"
             },
             {
@@ -1264,6 +1260,10 @@ jobs:
             {
               "num_gpus": 0,
               "test_file": "test_tau_bench_token_delta.py"
+            },
+            {
+              "num_gpus": 0,
+              "test_file": "test_torch_dist_chunking.py"
             },
             {
               "num_gpus": 0,
