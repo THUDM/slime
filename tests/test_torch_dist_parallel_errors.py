@@ -50,7 +50,7 @@ def test_parallel_checkpoint_export_conversion_status(tmp_path, invalid):
     log = result.stdout + result.stderr
     if invalid:
         assert result.returncode != 0, log
-        assert unsupported in log
+        assert "Failed to convert checkpoint parameter module.module." + unsupported in log
         assert not index.exists()
     else:
         assert result.returncode == 0, log
