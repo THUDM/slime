@@ -70,6 +70,26 @@ def test_segment_count_matching_batch_size_does_not_override_group_ids():
     assert builder()._post_process_rewards(samples)[1] == pytest.approx([0.5, 0.5, 0.5, -0.5])
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_mixed_raw_reward_metadata_preserves_selected_rewards(reverse):
+    samples = [
+        segment(5, 2, {"quality": 0.7, "length": 0.2}),
+        segment(5, 3, {"quality": 0.4, "length": 0.9}),
+    ]
+    samples[0].metadata["raw_reward"] = 0.0
+    expected_raw = [0.0, 0.4]
+    expected_rewards = [0.7, 0.4]
+    if reverse:
+        samples.reverse()
+        expected_raw.reverse()
+        expected_rewards.reverse()
+
+    batch = builder(reward_key="quality", rewards_normalization=False).convert(samples)
+
+    assert batch["raw_reward"] == expected_raw
+    assert batch["rewards"] == expected_rewards
+
+
 def test_single_rollout_group_has_finite_zero_advantage():
     samples = [segment(3, 8, 1), segment(3, 8, 1), segment(4, 9, 0)]
     assert builder(grpo_std_normalization=True)._post_process_rewards(samples)[1] == [0, 0, 0]
@@ -110,26 +130,6 @@ def test_conversion_aggregates_loss_denominators_over_original_rollout():
     assert data["rewards"] == pytest.approx([0.5, -0.5, 0.5])
     assert data["tokens"] == [sample.tokens for sample in samples]
     assert data["rollout_log_probs"] == [sample.rollout_log_probs for sample in samples]
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-def test_mixed_raw_reward_metadata_preserves_selected_rewards(reverse):
-    samples = [
-        segment(5, 2, {"quality": 0.7, "length": 0.2}),
-        segment(5, 3, {"quality": 0.4, "length": 0.9}),
-    ]
-    samples[0].metadata["raw_reward"] = 0.0
-    expected_raw = [0.0, 0.4]
-    expected_rewards = [0.7, 0.4]
-    if reverse:
-        samples.reverse()
-        expected_raw.reverse()
-        expected_rewards.reverse()
-
-    batch = builder(reward_key="quality", rewards_normalization=False).convert(samples)
-
-    assert batch["raw_reward"] == expected_raw
-    assert batch["rewards"] == expected_rewards
 
 
 if __name__ == "__main__":
