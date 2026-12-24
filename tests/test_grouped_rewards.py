@@ -94,6 +94,29 @@ def test_legacy_flat_batches_without_identifiers_keep_positional_groups():
     assert builder()._post_process_rewards(samples)[1] == pytest.approx([0.5, -0.5, 1, -1])
 
 
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        ({}, {"round_number": 1}),
+        ({"round_number": 1}, {}),
+        (None, None),
+        ({"round_number": 1}, {"round_number": None}),
+    ],
+)
+def test_conversion_omits_round_numbers_when_metadata_is_incomplete(metadata):
+    samples = [segment(0, i, i) for i in range(2)]
+    for sample, fields in zip(samples, metadata, strict=True):
+        sample.metadata = fields
+    assert "round_number" not in builder().convert(samples)
+
+
+def test_conversion_preserves_round_numbers_when_every_sample_provides_them():
+    samples = [segment(0, i, i) for i in range(2)]
+    for sample, count in zip(samples, (0, 2), strict=True):
+        sample.metadata = {"round_number": count}
+    assert builder().convert(samples)["round_number"] == [0, 2]
+
+
 def test_disabled_normalization_preserves_outcome_rewards():
     samples = [segment(5, 2, 1), segment(5, 2, 1), segment(5, 3, 0)]
     assert builder(rewards_normalization=False)._post_process_rewards(samples) == ([1, 1, 0], [1, 1, 0])

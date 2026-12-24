@@ -328,9 +328,10 @@ class BatchBuilder:
                 for sample in samples
             ]
 
-        # For rollout buffer
-        if samples[0].metadata and "round_number" in samples[0].metadata:
-            train_data["round_number"] = [sample.metadata["round_number"] for sample in samples]
+        # Keep the optional round metric sample-aligned for DP partitioning.
+        round_numbers = [(sample.metadata or {}).get("round_number") for sample in samples]
+        if all(round_number is not None for round_number in round_numbers):
+            train_data["round_number"] = round_numbers
 
         # Add rollout log probabilities for off-policy correction
         if samples[0].rollout_log_probs is not None:
