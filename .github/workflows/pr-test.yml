@@ -1061,6 +1061,10 @@ jobs:
             },
             {
               "num_gpus": 0,
+              "test_file": "test_opd_post_process_rewards.py"
+            },
+            {
+              "num_gpus": 0,
               "test_file": "test_eval_config.py"
             },
             {
