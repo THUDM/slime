@@ -180,6 +180,11 @@ class MultiTurnLossMaskGenerator:
         def _render_group_piece(group: list[dict], start_idx: int) -> str | None:
             role = group[0]["role"]
             try:
+                if start_idx == 0 and role == "system":
+                    # Qwen3.5 requires a user query even when rendering a system prefix.
+                    tail = _render_text([dummy_user])
+                    full = _render_text(group + [dummy_user], with_tools=True)
+                    return full.removesuffix(tail) if tail and full.endswith(tail) else None
                 if start_idx == 0:
                     return _render_text(group, with_tools=True)
 

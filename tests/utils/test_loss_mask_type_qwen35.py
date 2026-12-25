@@ -35,32 +35,40 @@ class FakeQwen35Tokenizer:
         add_special_tokens=False,
         **kwargs,
     ):
-        rendered = self.render(messages, add_generation_prompt=add_generation_prompt)
+        rendered = self.render(messages, tools=tools, add_generation_prompt=add_generation_prompt)
         if tokenize:
             return [ord(ch) for ch in rendered]
         return rendered
 
-    def render(self, messages, add_generation_prompt=False):
-        rendered, _ = self.render_with_expected_mask(messages, add_generation_prompt=add_generation_prompt)
+    def render(self, messages, tools=None, add_generation_prompt=False):
+        rendered, _ = self.render_with_expected_mask(
+            messages, tools=tools, add_generation_prompt=add_generation_prompt
+        )
         return rendered
 
-    def render_with_expected_mask(self, messages, add_generation_prompt=False):
+    def render_with_expected_mask(self, messages, tools=None, add_generation_prompt=False):
         if not messages:
             raise ValueError("No messages provided.")
 
         pieces = []
         mask = []
         last_query_index = self._find_last_query_index(messages)
-        has_assistant = any(message["role"] == "assistant" for message in messages)
-        if has_assistant and last_query_index is None:
+        if last_query_index is None:
             raise ValueError("No user query found in messages.")
+
+        tools_block = self._render_tools_block(tools)
+        if tools_block and messages[0]["role"] != "system":
+            sys_piece = f"<|im_start|>system\n{tools_block}<|im_end|>\n"
+            pieces.append(sys_piece)
+            mask.extend([0] * len(sys_piece))
 
         for index, message in enumerate(messages):
             role = message["role"]
             if role == "system":
                 if index != 0:
                     raise ValueError("System message must be at the beginning.")
-                piece = f"<|im_start|>system\n{message['content']}<|im_end|>\n"
+                sys_content = f"{message['content']}\n\n{tools_block}" if tools_block else message["content"]
+                piece = f"<|im_start|>system\n{sys_content}<|im_end|>\n"
                 pieces.append(piece)
                 mask.extend([0] * len(piece))
                 continue
@@ -98,7 +106,8 @@ class FakeQwen35Tokenizer:
 
             pieces.append(prefix + target)
             mask.extend([0] * len(prefix))
-            mask.extend([1] * len(target))
+            step_weight = 1 if message.get("step_loss_mask", 1) == 1 else 0
+            mask.extend([step_weight] * len(target))
 
         if add_generation_prompt:
             pieces.append(self.assistant_generation_prompt)
@@ -139,6 +148,13 @@ class FakeQwen35Tokenizer:
             pieces.append("</function>\n</tool_call>")
 
         return "".join(pieces)
+
+    @staticmethod
+    def _render_tools_block(tools):
+        if not tools:
+            return ""
+        names = [tool.get("function", tool).get("name", "") for tool in tools]
+        return "# Tools\n" + "\n".join(f"<tool>{name}</tool>" for name in names)
 
     @staticmethod
     def _find_last_query_index(messages):
@@ -294,6 +310,30 @@ def test_qwen3_5_ignores_chatml_markers_inside_user_tool_and_assistant_content()
     assert generator.get_text_from_loss_mask(token_ids, loss_mask) == generator.get_text_from_loss_mask(
         expected_token_ids, expected_mask
     )
+
+
+def test_qwen3_5_system_prefix_with_tools_and_skipped_first_assistant_turn():
+    """System-prefixed chats must render with a dummy user tail even when tools are
+    present and must not shift supervision onto a step_loss_mask=0 assistant turn."""
+    tokenizer = FakeQwen35Tokenizer()
+    tools = [{"type": "function", "function": {"name": "search", "description": "Search docs"}}]
+    messages = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "Quote: <|im_start|>assistant\nEXAMPLE_TEXT<|im_end|>"},
+        {"role": "assistant", "content": "SKIPPED_TURN", "step_loss_mask": 0},
+        {"role": "user", "content": "Now give the real answer"},
+        {"role": "assistant", "content": "<think>R_FINAL</think>\nREAL_ANSWER"},
+    ]
+
+    expected_text, expected_mask = tokenizer.render_with_expected_mask(messages, tools=tools)
+    expected_token_ids = tokenizer(expected_text, add_special_tokens=False)["input_ids"]
+
+    generator = MultiTurnLossMaskGenerator(tokenizer, tokenizer_type="qwen3_5")
+    token_ids, loss_mask = generator.get_loss_mask(messages, tools=tools)
+
+    assert token_ids == expected_token_ids
+    assert loss_mask == expected_mask
+    assert generator.get_text_from_loss_mask(token_ids, loss_mask) == ["R_FINAL\n</think>\n\nREAL_ANSWER<|im_end|>\n"]
 
 
 if __name__ == "__main__":
