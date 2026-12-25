@@ -354,3 +354,5 @@ assert version("flash-linear-attention") == "0.5.2"
 assert version("fla-core") == "0.5.2"
 assert hasattr(torch.ops.torchvision, "nms")
 PY
+
+# CI canary trigger 2
