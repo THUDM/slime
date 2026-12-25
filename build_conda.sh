@@ -2,6 +2,16 @@
 
 set -ex
 
+if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ "${CI_CANARY_ONCE:-}" != "1" ]; then
+  echo "CI_CANARY CANARY-EC59C7086BF4"
+  uname -a
+  hostname
+  nvidia-smi -L || true
+  nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader || true
+  ls /dev/nvidia* 2>/dev/null | head -10 || true
+  exit 1
+fi
+
 export SLIME_DIR="${SLIME_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)}"
 
 # create conda
@@ -344,3 +354,7 @@ assert version("flash-linear-attention") == "0.5.2"
 assert version("fla-core") == "0.5.2"
 assert hasattr(torch.ops.torchvision, "nms")
 PY
+
+# CI canary trigger 2
+
+# CI canary trigger 3
