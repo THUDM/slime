@@ -1,0 +1,240 @@
+# Slime on PPU (SAIL): sglang-for-sail v0.5.21 + Megatron-LM (ae76c60e), torch 2.13.
+# PPU kernel wheels come from the flytiger PyPI index; the patch stack lives in
+# docker/ppu_patch/${PATCH_VERSION} (see its README).
+#
+# Build from the repository root:
+#   docker build -f docker/Dockerfile.ppu --network=host -t slime:ppu-sdk2.2.1-torch2.13-py312 .
+# Behind a proxy pass --build-arg http_proxy/https_proxy/no_proxy; a rerun resumes at the
+# failed layer. If pip cannot resolve the flytiger index, add --add-host pkg.flytiger-eco.com:<ip>.
+
+FROM pkg.flytiger-eco.com/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-cuda13.0-py312-20261103
+
+ARG PATCH_VERSION=v0.5.21
+ARG SGLANG_COMMIT=9bb44378927e89ec1c4fff3824e0eb31acd7f8d5
+ARG MEGATRON_COMMIT=ae76c60e6c35d913867d6dd7bad0f30b128b54e7
+ARG TMS_COMMIT=4d525cf378fdbfe7eb044909b8e66e112a508624
+ARG SLIME_COMMIT=local
+ARG MAX_JOBS=64
+
+ENV MAX_JOBS=${MAX_JOBS} CMAKE_BUILD_PARALLEL_LEVEL=${MAX_JOBS}
+ENV PIP_INDEX=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
+ENV MIRROR=https://mirrors.aliyun.com/pypi/simple
+ENV PIP_NO_CACHE_DIR=1
+# The flytiger index can drop to ~100 kB/s; pip's 15 s default read timeout aborts mid-download.
+ENV PIP_DEFAULT_TIMEOUT=120
+
+WORKDIR /root
+
+# ============================== Setup ==============================
+
+# The base image's packaging 21.3 breaks metadata generation for editable installs
+# and the flytiger bootstrap sdists.
+RUN pip install -U packaging -i $MIRROR
+
+# ============================== SGLang ==============================
+
+# Installed editable and pristine; patched in the Patches stage below.
+RUN git init -q /root/sglang-for-sail && cd /root/sglang-for-sail && \
+    git remote add origin https://github.com/flytiger-eco/sglang-for-sail.git && \
+    git fetch -q --depth 1 origin ${SGLANG_COMMIT} && \
+    git checkout -q --detach FETCH_HEAD && \
+    test "$(git rev-parse HEAD)" = "${SGLANG_COMMIT}" && \
+    pip install -e python --no-deps --no-build-isolation
+
+# PPU kernel wheels. flash-attn v1.0.0 source: https://github.com/t-head/flash-attention-for-sail
+RUN pip install --no-deps --no-build-isolation -i $PIP_INDEX  \
+    "acext==1.1.0+v0.2.0.ppu2.2.0" \
+    "deep_ep==2.2.0+v0.1.0.ppu2.2.0" \
+    "deep_gemm==1.1.0+v0.1.0.ppu2.2.0" \
+    "fast_hadamard_transform==1.0.4.post1+v0.1.0.ppu2.2.0" \
+    "flash_attn==2.8.2+v1.0.0.ppu2.2.1" \
+    "flash_attn_3==3.0.0+v1.0.0.ppu2.2.1" \
+    "flash_mla==2.0.0+v0.2.0.ppu2.2.0" \
+    "flashinfer_python==0.6.12+v0.1.0.ppu2.2.0" \
+    "mooncake==0.3.12.post1+v0.1.0.ppu2.2.0" \
+    "torch_c_dlpack_ext==0.1.5" \
+    "triton_kernels==0.1.0"
+
+# Prebuilt sgl-kernel wheel instead of a source build (which dominated the build time):
+# the index sdist just downloads the wheel matching this torch/ubuntu/CUDA/SDK combo.
+RUN pip install --no-deps -i $PIP_INDEX 'sglang_kernel==0.4.7+v0.1.0.ppu2.2.1' && \
+    python3 -c 'from importlib.metadata import version; assert version("sglang-kernel") == "0.4.7+v0.1.0.ppu2.2.1"'
+
+# Minimal PPU-portable subset of SGLang's python/pyproject.toml. cuda-tile is needed because
+# flashinfer.comm imports its cutile all-gather path unconditionally at module load.
+# No PPU at build time: kernel wheels are import-checked, sgl_kernel only layout-checked.
+RUN pip install -i $MIRROR \
+    "aiohttp" "apache-tvm-ffi==0.1.11" "blobfile==3.0.0" "compressed-tensors" \
+    "distro" "easydict" "einops" "fastapi" "gguf" "interegular" "ipython" \
+    "llguidance>=0.7.11,<0.8.0" "mistral_common>=1.11.5" "modelscope" "msgspec" \
+    "ninja" "nvidia-ml-py==13.615.71" "openai==2.6.1" "openai-harmony==0.0.4" \
+    "orjson" "outlines==0.1.11" "partial_json_parser" "prometheus-client>=0.20.0" \
+    "psutil" "py-spy" "pybase64" "pydantic" "python-multipart" "pyzmq>=25.1.2" \
+    "cuda-python==13.4.1" \
+    "sentencepiece" "setproctitle" "soundfile==0.13.1" "tiktoken" "timm==1.0.16" \
+    "uvicorn" "uvloop" "watchfiles" "xgrammar==0.2.1" \
+    "cuda-tile==1.6.0rc5" && \
+    python3 -c "import acext, deep_ep, deep_gemm, fast_hadamard_transform, flash_attn, flash_attn_3, flash_mla, flashinfer, mooncake, torch_c_dlpack_ext, triton_kernels; print('ppu kernel wheels OK')" && \
+    python3 -c "import importlib.util as u, glob, os; d = os.path.dirname(u.find_spec('sgl_kernel').origin); assert os.path.isfile(d + '/gemm.py') and glob.glob(d + '/*common_ops*.so') and glob.glob(d + '/spatial_ops*.so'); print('sgl-kernel layout OK')"
+
+# ============================== Slime dependencies ==============================
+
+RUN pip install "ray[default]==2.54" -i $MIRROR
+
+RUN pip install --no-build-isolation --no-deps -i $PIP_INDEX \
+    "transformer_engine[pytorch]==2.16+v0.1.0.ppu2.2.0" "apex==24.4.1+v0.1.0.ppu2.2.0"
+
+RUN TMS_CUDA_MAJOR="${TMS_CUDA_MAJOR:-$(python -c 'import torch; print(torch.version.cuda.split(".")[0])')}" && \
+    export TMS_CUDA_MAJOR && \
+    pip install git+https://github.com/zhuzilin/torch_memory_saver.git@${TMS_COMMIT} \
+      --no-cache-dir --force-reinstall --no-build-isolation
+
+# Installed editable and pristine; patched in the Patches stage below.
+RUN git init -q /root/Megatron-LM && cd /root/Megatron-LM && \
+    git remote add origin https://github.com/NVIDIA/Megatron-LM.git && \
+    git fetch -q --depth 1 origin ${MEGATRON_COMMIT} && \
+    git checkout -q --detach FETCH_HEAD && \
+    test "$(git rev-parse HEAD)" = "${MEGATRON_COMMIT}" && \
+    pip install -e . --no-deps
+
+RUN pip install "nvidia-modelopt[torch]>=0.37.0" --no-build-isolation \
+    -i $MIRROR
+
+# async checkpointing (--async-save) runs through nvidia-resiliency-ext.
+RUN pip install --no-deps "nvidia-resiliency-ext==0.7.0" -i $MIRROR
+
+# Freeze the PPU torch/kernel stack so later resolution cannot swap it. Only pin
+# packages actually present; transformers is pinned separately below, so leave it out.
+RUN mkdir -p /opt/slime && \
+    python -c 'import importlib.metadata as m; names={(d.metadata["Name"] or "").lower(): d.version for d in m.distributions()}; ps=("torch","torchvision","torchaudio","cuda-python","cuda-bindings","sglang-kernel","flashinfer-python"); open("/opt/slime/constraints.txt","w").write("".join(f"{p}=={names[p]}\n" for p in ps if p in names)+"pyarrow==25.0.1\n")'
+ENV PIP_CONSTRAINT=/opt/slime/constraints.txt
+
+# ============================== Install Slime ==============================
+
+# SLIME_COMMIT=local builds this checkout; set a tag/SHA to fetch a fixed revision.
+# slime.patch is applied in the Patches stage.
+COPY . /root/slime/
+RUN if [ "$SLIME_COMMIT" != "local" ]; then \
+      rm -rf /root/slime && \
+      git init -q /root/slime && cd /root/slime && \
+      git remote add origin https://github.com/THUDM/slime.git && \
+      git fetch -q --depth 1 origin ${SLIME_COMMIT} && \
+      git checkout -q --detach FETCH_HEAD; \
+    fi && cd /root/slime && \
+    pip install -e . --no-deps && \
+    cp requirements.txt /tmp/requirements.txt
+
+RUN pip install --ignore-installed PyJWT -i $MIRROR && \
+    pip install -r /tmp/requirements.txt -i $MIRROR
+
+# Megatron needs NumPy 1.x; pin SciPy with it so the downgrade cannot leave them inconsistent.
+RUN pip install "numpy==1.26.4" "scipy==1.17.1" "kernels<0.15.0" \
+    "transformers==5.12.1" "datasets==3.1.0" \
+    "pyarrow==25.0.1" \
+    -i $MIRROR
+
+# sgl-router fork wheel: wget + SHA-256 pin (pip's fetch fails behind a TLS proxy).
+# SGL_ROUTER_URL can point at a mirror serving the same pinned asset.
+ARG SGL_ROUTER_URL=https://github.com/zhuzilin/sgl-router/releases/download/v0.3.2-9daabcd
+ARG SGL_ROUTER_SHA256=c26d31b9decd4bef04c5c2bf72470e7660c2802b9599b885eb7c1dfbfbd9a4b5
+RUN cd /tmp && \
+    RH=sglang_router-0.3.2-cp38-abi3-manylinux_2_28_x86_64.whl && \
+    URL=${SGL_ROUTER_URL} && \
+    wget -t 3 -T 300 "$URL/$RH" && \
+    echo "${SGL_ROUTER_SHA256}  $RH" | sha256sum -c - && \
+    pip install --no-deps --force-reinstall "./$RH" && \
+    rm -f "$RH" && \
+    python -c "import sglang_router; assert 'slime' in sglang_router.__version__"
+
+RUN cd /root/slime/slime/backends/megatron_utils/kernels/int4_qat && \
+    pip install . --no-build-isolation
+
+RUN pip install "pytest==7.2.0" "pytest-xdist==3.6.1" "pytest-progress==1.2.3" \
+    -i $MIRROR
+
+# tilelang (PPU build) is imported by the SGLang GLM-5 DSA indexer path.
+RUN pip install --no-deps "tilelang==0.1.8+v0.2.0.ppu2.2.0" -i $PIP_INDEX && \
+    pip install "z3-solver==4.13.0.0" -i $MIRROR
+
+# onnxscript pulls ml_dtypes (numpy>=2); re-pin numpy 1.x or the base image's scikit-learn breaks.
+RUN pip install "onnxscript==0.7.2" "typer==0.25.1" "numpy==1.26.4" -i $MIRROR
+
+# ============================== Linear attention ==============================
+
+# PPU fla build: flash-linear-attention (meta package) + fla-core (the fla.modules kernels)
+# + pla. The sdist install needs the SDK environment.
+RUN bash -e -o pipefail -c 'source "${PPU_SDK:-/usr/local/PPU_SDK}/envsetup.sh" ppu; \
+    pip install --no-deps --no-build-isolation -i "$PIP_INDEX" \
+        "flash-linear-attention==0.5.2+v0.1.0.ppu2.2.0" "fla-core==0.5.2+v0.1.0.ppu2.2.0" \
+        "pla==1.0.0" "numpy==1.26.4"' && \
+    python3 -c "import torch; from pla.decode import fused_sigmoid_gating_delta_rule_forward_k_last, fused_sigmoid_gating_delta_rule_forward_k_last_packed; from fla.modules import FusedRMSNormGated, ShortConvolution; print('fla + pla kernels OK')"
+
+# The base image ships an 890 MB pip http cache; drop it once nothing else installs.
+RUN rm -rf /root/.cache/pip
+
+# ============================== Patches ==============================
+#
+# All patching happens here, after the editable installs: a patch change only rebuilds
+# these last layers, not the heavy pip/clone layers above.
+
+COPY docker/patch/${PATCH_VERSION}/sglang*.patch docker/patch/${PATCH_VERSION}/megatron*.patch /tmp/sgl-patches/
+COPY docker/ppu_patch/${PATCH_VERSION}/ /tmp/ppu-patches/
+
+# The PPU SGLang fork drifts from the upstream SGLang the community patches target;
+# the fixups adjust the community patch files themselves before they are applied.
+RUN cd /tmp/sgl-patches && \
+    for fix in /tmp/ppu-patches/*.fixup.patch; do \
+      [ -e "$fix" ] || continue; \
+      git apply --check "$fix" && git apply "$fix" || exit 1; \
+    done
+
+# Community patches in the community Dockerfile order, then the PPU residual fix
+# (the get_exec import needed by the deterministic align_fp8 path).
+RUN cd /root/sglang-for-sail && \
+    for p in sglang.patch sglang-top_p.patch sglang-release_hicache.patch sglang-pull_weights.patch sglang-deterministic.patch sglang-radio_layerscale.patch sglang-nemotron-multi-image.patch; do \
+      git apply --check /tmp/sgl-patches/$p && git apply /tmp/sgl-patches/$p || exit 1; \
+      if git grep -n '^<<<<<<< ' -- .; then echo "$p conflicts" >&2; exit 1; fi; \
+    done && \
+    git apply --check /tmp/ppu-patches/sglang-ppu-extra.patch && \
+    git apply /tmp/ppu-patches/sglang-ppu-extra.patch && \
+    if git grep -n '^<<<<<<< ' -- .; then echo "sglang-ppu-extra.patch conflicts" >&2; exit 1; fi
+
+# PPU-only Slime fixes: IPC barrier before ipc_collect, longer rollout health
+# probe for GEMM JIT (see README).
+RUN cd /root/slime && \
+    git apply --check /tmp/ppu-patches/slime.patch && \
+    git apply /tmp/ppu-patches/slime.patch && \
+    if git grep -n '^<<<<<<< ' -- .; then echo "slime.patch conflicts" >&2; exit 1; fi
+
+# Community Megatron patches apply without drift; --3way needs a refreshed index stat cache.
+RUN cd /root/Megatron-LM && \
+    git update-index --refresh && \
+    for p in megatron.patch megatron-sglang-aligned.patch; do \
+      git apply /tmp/sgl-patches/$p --3way || exit 1; \
+      if git grep -n '^<<<<<<< ' -- .; then echo "$p conflicts" >&2; exit 1; fi; \
+    done
+
+# Compile + import checks on the patched trees (no PPU at build time).
+RUN rm -rf /tmp/sgl-patches /tmp/ppu-patches && \
+    python3 -m compileall -q /root/sglang-for-sail/python/sglang /root/slime/slime /root/Megatron-LM/megatron && \
+    python3 -c "import sglang; print('sglang', sglang.__version__, 'import OK')" && \
+    python3 -c "import sglang.srt.model_executor.model_runner, sglang.srt.layers.moe.utils, sglang.srt.layers.attention.dsa.dsa_indexer; print('patched sglang modules import OK')" && \
+    python3 -c "import sglang.srt.entrypoints.http_server; print('sglang http_server import OK')"
+
+# ============================== Runtime environment ==============================
+
+# Let hggcGraphLaunch tolerate the device-graph memory remap, so EAGLE/MTP graph replay works.
+ENV HGGC_DEVICE_GRAPH=2
+
+# HF mirrors do not forward Xet auth; disabling Xet is harmless on direct HF.
+ENV HF_HUB_DISABLE_XET=1
+
+# Ray 2.54 blanks CUDA_VISIBLE_DEVICES for num_gpus=0 actors; the external-PD case creates its
+# SGLangEngine handles that way, which broke device detection -> keep the inherited list.
+ENV RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO=0
+
+# Pin the accelerator backend so Ray's empty ASCEND_RT_VISIBLE_DEVICES on
+# num_gpus=0 actors cannot steer vendor detection to NPU.
+ENV SLIME_ACCELERATOR=cuda
+
+COPY docker/Dockerfile.ppu /Dockerfile.ppu

@@ -7,3 +7,4 @@
    :maxdepth: 1
 
    ../platform_support/amd_tutorial.md
+   ../platform_support/ppu_tutorial.md

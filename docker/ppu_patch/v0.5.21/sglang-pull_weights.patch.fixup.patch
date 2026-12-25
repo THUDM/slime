@@ -1,0 +1,47 @@
+--- a/sglang-pull_weights.patch
++++ b/sglang-pull_weights.patch
+@@ -2,7 +2,7 @@
+ index 3d07bc8a..7665e2a8 100644
+ --- a/python/sglang/srt/arg_groups/field_order.py
+ +++ b/python/sglang/srt/arg_groups/field_order.py
+-@@ -446,6 +446,7 @@ POSITIONAL_FIELD_ORDER = (
++@@ -448,6 +448,7 @@ POSITIONAL_FIELD_ORDER = (
+      "sm_group_num",
+      "startup_weight_load_mode",
+      "custom_weight_loader",
+@@ -60,7 +60,7 @@
+ index 1fac82ef..293b0259 100644
+ --- a/python/sglang/srt/managers/io_struct.py
+ +++ b/python/sglang/srt/managers/io_struct.py
+-@@ -2172,6 +2172,22 @@ class CheckWeightsReqOutput(BaseReq, kw_only=True):
++@@ -2153,6 +2153,22 @@ class CheckWeightsReqOutput(BaseReq, kw_only=True):
+      payload: Optional[List[ChecksumInfo]] = None
+ 
+ 
+@@ -95,7 +95,7 @@
+      ReleaseMemoryOccupationReqInput,
+      RemoveExternalCorpusReqInput,
+      RemoveExternalCorpusReqOutput,
+-@@ -1800,6 +1801,10 @@ class Scheduler(
++@@ -1788,6 +1789,10 @@ class Scheduler(
+                      CheckWeightsReqInput,
+                      self.weight_updater.check_weights,
+                  ),
+@@ -119,7 +119,7 @@
+      ReleaseMemoryOccupationReqInput,
+      ReleaseMemoryOccupationReqOutput,
+      ResumeMemoryOccupationReqInput,
+-@@ -443,6 +445,39 @@ class SchedulerWeightUpdaterManager:
++@@ -400,6 +402,39 @@ class SchedulerWeightUpdaterManager:
+ 
+          return ResumeMemoryOccupationReqOutput()
+ 
+@@ -163,7 +163,7 @@
+ index 2490ccb3..adf48712 100644
+ --- a/python/sglang/srt/managers/tokenizer_control_mixin.py
+ +++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
+-@@ -62,6 +62,8 @@ from sglang.srt.managers.io_struct import (
++@@ -58,6 +58,8 @@ from sglang.srt.managers.io_struct import (
+      ProfileReq,
+      ProfileReqOutput,
+      ProfileReqType,

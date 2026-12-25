@@ -54,6 +54,19 @@ Publishing is a separate action: `cd docker && just release` builds and pushes
 `<version>-cu130`, `latest-cu130`, and `latest`. `just release-cu13` remains an
 alias. The version comes from `docker/version.txt`.
 
+## PPU (SAIL)
+
+`docker/Dockerfile.ppu` builds a Zhenwu PPU (M890P / 810E) image on the SAIL SDK,
+keeping the official software stack with the flytiger SGLang-on-PPU build and
+prebuilt PPU wheels:
+
+```bash
+docker build -f docker/Dockerfile.ppu --network=host -t slime:ppu-sdk2.2.1-torch2.13-py312 .
+```
+
+See the [PPU tutorial](../docs/en/platform_support/ppu_tutorial.md) for running, and
+the [patch stack README](ppu_patch/v0.5.21/README.md) for the adaptation patches.
+
 ## CUDA 13 on older drivers
 
 The image includes `cuda-compat-13-0` (580.178.04). At container startup, Slime
