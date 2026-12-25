@@ -31,16 +31,9 @@ class AppHandle:
     runner: web.AppRunner
 
     def stop(self) -> None:
-        async def _shutdown() -> None:
-            await self.runner.cleanup()
-
-        try:
-            fut = asyncio.run_coroutine_threadsafe(_shutdown(), self.loop)
-            fut.result(timeout=10)
-        except Exception:
-            pass
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.thread.join(timeout=5)
+        if not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(timeout=15)
 
 
 def run_app_in_thread(
@@ -56,43 +49,45 @@ def run_app_in_thread(
 
     ``runner_kwargs`` is forwarded to ``web.AppRunner`` (e.g. pass
     ``{"handler_cancellation": True}`` to make a client disconnect cancel
-    the in-flight handler coroutine).
+    the in-flight handler coroutine). A startup timeout raises ``TimeoutError``
+    and signals the worker to cancel setup and release its resources.
     """
+    runner = web.AppRunner(app, **(runner_kwargs or {}))
+    loop = asyncio.new_event_loop()
     started = threading.Event()
-    err_box: list[BaseException] = []
-    box: dict[str, Any] = {}
+
+    async def _start() -> int:
+        await runner.setup()
+        site = web.TCPSite(runner, host, port)
+        await site.start()
+        for sock in site._server.sockets:  # type: ignore[attr-defined]
+            return sock.getsockname()[1]
+        return port
+
+    startup = loop.create_task(_start())
+    startup.add_done_callback(lambda _: started.set())
 
     def _run() -> None:
-        loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            runner = web.AppRunner(app, **(runner_kwargs or {}))
-            loop.run_until_complete(runner.setup())
-            site = web.TCPSite(runner, host, port)
-            loop.run_until_complete(site.start())
-            actual_port = port
-            for sock in site._server.sockets:  # type: ignore[attr-defined]
-                actual_port = sock.getsockname()[1]
-                break
-            box["loop"] = loop
-            box["runner"] = runner
-            box["port"] = actual_port
-            started.set()
             loop.run_forever()
-        except BaseException as e:  # pragma: no cover
-            err_box.append(e)
-            started.set()
-            raise
+        finally:
+            # A timeout may race with a successful bind. Drain setup before
+            # cleaning up the runner so a late listener cannot outlive it.
+            try:
+                startup.cancel()
+                loop.run_until_complete(asyncio.gather(startup, return_exceptions=True))
+                loop.run_until_complete(runner.cleanup())
+            finally:
+                loop.close()
 
     thread = threading.Thread(target=_run, name=thread_name, daemon=True)
     thread.start()
-    started.wait(timeout=start_timeout_sec)
-    if err_box:
-        raise err_box[0]
-    return AppHandle(
-        host=host,
-        port=int(box["port"]),
-        thread=thread,
-        loop=box["loop"],
-        runner=box["runner"],
-    )
+    try:
+        if not started.wait(timeout=start_timeout_sec):
+            raise TimeoutError(f"{thread_name} did not start within {start_timeout_sec}s")
+        actual_port = startup.result()
+    except BaseException:
+        loop.call_soon_threadsafe(loop.stop)
+        raise
+    return AppHandle(host=host, port=actual_port, thread=thread, loop=loop, runner=runner)

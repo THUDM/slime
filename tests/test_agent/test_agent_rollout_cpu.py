@@ -30,6 +30,7 @@ import dataclasses
 import importlib.util
 import json
 import sys
+import threading
 import types
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,6 +38,7 @@ from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
+from aiohttp import web
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -484,6 +486,35 @@ async def _codex_agent(env: dict, *, n_turns: int = 2) -> int:
     return 0
 
 
+def test_adapter_startup_timeout_cancels_setup_and_cleans_up():
+    app = web.Application()
+    cleaned = threading.Event()
+
+    async def resource(_app):
+        yield
+        cleaned.set()
+
+    async def stall(_app):
+        await asyncio.Event().wait()
+
+    app.cleanup_ctx.append(resource)
+    app.on_startup.append(stall)
+    with pytest.raises(TimeoutError, match="test-slow-adapter"):
+        run_app_in_thread(app, host="127.0.0.1", thread_name="test-slow-adapter", start_timeout_sec=0.5)
+    assert cleaned.wait(timeout=5)
+
+
+def test_adapter_propagates_startup_errors():
+    app = web.Application()
+
+    async def fail(_app):
+        raise RuntimeError("adapter setup failed")
+
+    app.on_startup.append(fail)
+    with pytest.raises(RuntimeError, match="adapter setup failed"):
+        run_app_in_thread(app, host="127.0.0.1")
+
+
 def test_codex_openai_rollout_closes_loop(monkeypatch):
     """CodexHarness drives an in-thread OpenAIAdapter through a FakeSandbox; the
     loop produces trained samples just like the production Anthropic path."""
@@ -514,6 +545,8 @@ def test_codex_openai_rollout_closes_loop(monkeypatch):
         finally:
             handle.stop()
 
+        assert not handle.thread.is_alive()
+        assert handle.loop.is_closed()
         assert rc == 0
         assert samples
         for s in samples:
