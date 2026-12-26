@@ -58,6 +58,7 @@ def test_reference_log_probs_use_full_vocab_while_actor_replays_top_p(monkeypatc
     )
     namespace = {
         "timer": lambda _name: nullcontext(),
+        "report_peak_memory": lambda _name: nullcontext(),
         "forward_only": fake_forward_only,
         "get_log_probs_and_entropy": get_log_probs_and_entropy,
     }

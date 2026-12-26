@@ -21,7 +21,7 @@ from slime.ray.train_actor import TrainRayActor
 from slime.utils import accelerator
 from slime.utils.data import process_rollout_data
 from slime.utils.distributed_utils import get_gloo_group
-from slime.utils.memory_utils import clear_memory, print_memory, reset_cuda_stack_size
+from slime.utils.memory_utils import clear_memory, print_memory, report_peak_memory, reset_cuda_stack_size
 from slime.utils.misc import Box
 from slime.utils.model_config import load_hf_config
 from slime.utils.reloadable_process_group import (
@@ -386,7 +386,7 @@ class MegatronTrainRayActor(TrainRayActor):
         store_prefix: str = "",
         use_rollout_top_p_replay: bool = True,
     ) -> dict[str, list[torch.Tensor]]:
-        with timer(f"{store_prefix}log_probs"):
+        with timer(f"{store_prefix}log_probs"), report_peak_memory(f"{store_prefix}log_probs"):
             return forward_only(
                 get_log_probs_and_entropy,
                 self.args,
@@ -552,7 +552,7 @@ class MegatronTrainRayActor(TrainRayActor):
             capture_log_probs = self.args.save_debug_train_data is not None and "log_probs" not in rollout_data
             if capture_log_probs:
                 enable_log_prob_capture()
-            with timer("actor_train"):
+            with timer("actor_train"), report_peak_memory("actor_train"):
                 train(
                     rollout_id,
                     self.model,
