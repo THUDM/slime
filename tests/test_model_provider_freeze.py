@@ -269,13 +269,37 @@ def test_frozen_embedding_keeps_recomputed_layers_trainable(monkeypatch, recompu
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("only_train", [None, ["final_layernorm"]])
-def test_no_recompute_hook_without_need(monkeypatch, only_train):
-    """Nothing frozen, or no trainable layer: a hook would only add a backward pass."""
+def test_recompute_accepts_decoder_input_from_inference_mode(monkeypatch):
     model_provider = _load_model_provider(monkeypatch)
     model = _RecomputedModel("full")
     args = types.SimpleNamespace(
-        only_train_params_name_list=only_train, freeze_params_name_list=None, freeze_indexer=False
+        only_train_params_name_list=None, freeze_params_name_list=["embedding"], freeze_indexer=False
+    )
+    model_provider.freeze_model_params(model, args)
+    with torch.inference_mode():
+        hidden_states = model.embedding(torch.tensor([[1, 2, 3]]))
+
+    model.decoder(hidden_states=hidden_states)[..., 0].square().sum().backward()
+
+    assert all(param.grad is not None for param in model.decoder.parameters())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "recompute_granularity, freeze, only_train",
+    [
+        ("full", None, None),
+        ("full", None, ["final_layernorm"]),
+        (None, ["embedding"], None),
+        ("selective", ["embedding"], None),
+    ],
+)
+def test_no_recompute_hook_without_need(monkeypatch, recompute_granularity, freeze, only_train):
+    """Nothing frozen, no trainable layer, or no full recomputation: the decoder input stays as it is."""
+    model_provider = _load_model_provider(monkeypatch)
+    model = _RecomputedModel(recompute_granularity)
+    args = types.SimpleNamespace(
+        only_train_params_name_list=only_train, freeze_params_name_list=freeze, freeze_indexer=False
     )
 
     model_provider.freeze_model_params(model, args)
@@ -284,10 +308,22 @@ def test_no_recompute_hook_without_need(monkeypatch, only_train):
 
 
 @pytest.mark.unit
-def test_freeze_accepts_custom_decoder_without_config(monkeypatch):
+@pytest.mark.parametrize("custom", ["no config", "layers in a list", "not a module"])
+def test_freeze_accepts_custom_decoder(monkeypatch, custom):
     model_provider = _load_model_provider(monkeypatch)
-    model = _RecomputedModel(None)
-    del model.decoder.config
+    model = _RecomputedModel("full")
+    if custom == "no config":
+        del model.decoder.config
+    elif custom == "not a module":
+        decoder = model.decoder
+        del model.decoder
+        model.decoder = types.SimpleNamespace(
+            config=decoder.config, layers=decoder.layers, _forward_pre_hooks=decoder._forward_pre_hooks
+        )
+    else:
+        layers = list(model.decoder.layers)
+        del model.decoder.layers
+        model.decoder.layers = layers
     args = types.SimpleNamespace(
         only_train_params_name_list=None, freeze_params_name_list=["embedding"], freeze_indexer=False
     )
@@ -295,6 +331,7 @@ def test_freeze_accepts_custom_decoder_without_config(monkeypatch):
     model_provider.freeze_model_params(model, args)
 
     assert not model.embedding.weight.requires_grad
+    assert not model.decoder._forward_pre_hooks
 
 
 if __name__ == "__main__":
