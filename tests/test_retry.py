@@ -140,3 +140,7 @@ def test_engine_init_failure_is_not_retried(monkeypatch):
     with pytest.raises(Permanent):
         retry.wait_for_engine_init([object()], [])
     get.assert_called_once()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))
