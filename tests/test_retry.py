@@ -99,3 +99,44 @@ def test_success_on_first_attempt_calls_thunk_once():
 
     assert retry_with_backoff(thunk, should_retry=_retry_transient, what="test") == "ok"
     assert calls["n"] == 1
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_lost_init_reply_requires_fresh_confirmation_from_every_rank(monkeypatch, confirmed):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    engines = [Mock(), Mock()]
+    for engine in engines:
+        engine.is_initialized.remote.side_effect = [object(), object()]
+    server = SimpleNamespace(all_engines=engines)
+    handles = [object(), object()]
+    get = Mock(side_effect=[Transient("lost init"), Transient("still unavailable"), [True, confirmed]])
+    monkeypatch.setitem(
+        sys.modules, "ray", SimpleNamespace(get=get, exceptions=SimpleNamespace(ActorUnavailableError=Transient))
+    )
+    if confirmed:
+        retry.wait_for_engine_init(handles, [server])
+    else:
+        with pytest.raises(Transient, match="lost init"):
+            retry.wait_for_engine_init(handles, [server])
+    assert get.call_args_list[0].args[0] is handles
+    assert get.call_args_list[1].args[0] != get.call_args_list[2].args[0]
+    for engine in engines:
+        engine.init.remote.assert_not_called()
+        assert engine.is_initialized.remote.call_count == 2
+
+
+def test_engine_init_failure_is_not_retried(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    get = Mock(side_effect=Permanent("bad configuration"))
+    monkeypatch.setitem(
+        sys.modules, "ray", SimpleNamespace(get=get, exceptions=SimpleNamespace(ActorUnavailableError=Transient))
+    )
+    with pytest.raises(Permanent):
+        retry.wait_for_engine_init([object()], [])
+    get.assert_called_once()

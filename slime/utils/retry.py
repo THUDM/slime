@@ -29,7 +29,7 @@ def retry_with_backoff(
     """Run ``thunk`` with bounded retries, gated by ``should_retry``.
 
     ``thunk`` must be safe to re-invoke on a retried failure — wrap an
-    idempotent operation (e.g. a ``ray.get`` on already-submitted object refs),
+    idempotent operation (e.g. a fresh, read-only status query),
     not a non-idempotent side effect.
 
     ``should_retry(exc)`` decides whether a raised ``Exception`` is retryable;
@@ -51,3 +51,25 @@ def retry_with_backoff(
             )
             time.sleep(backoff)
     raise AssertionError("retry_with_backoff exhausted without return or raise")  # unreachable
+
+
+def wait_for_engine_init(handles, servers):
+    """Recover a lost init response only when every actor confirms completion."""
+    import ray
+
+    try:
+        ray.get(handles)
+    except ray.exceptions.ActorUnavailableError:
+        # Re-reading a failed ObjectRef can only return the same failure.
+        # Replaying init may launch a second worker. Probe the same actors
+        # through fresh, read-only RPCs instead, including non-node-0 ranks.
+        engines = [engine for server in servers for engine in server.all_engines if engine is not None]
+        if len(engines) < len(handles):
+            raise
+        ready = retry_with_backoff(
+            lambda: ray.get([engine.is_initialized.remote() for engine in engines]),
+            should_retry=lambda exc: isinstance(exc, ray.exceptions.ActorUnavailableError),
+            what="rollout engine startup confirmation",
+        )
+        if len(ready) != len(engines) or not all(ready):
+            raise
