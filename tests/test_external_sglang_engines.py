@@ -15,7 +15,7 @@ from slime.backends.sglang_utils.external import (
     discover_external_engines,
     start_external_rollout_servers,
 )
-from slime.utils.http_utils import get_rollout_num_engines
+from slime.utils.http_utils import bearer_auth_headers, get_rollout_num_engines, router_generation_headers
 
 NUM_GPUS = 0
 
@@ -175,6 +175,19 @@ def test_apply_external_engine_info_preserves_router_pd_flag(monkeypatch):
     assert args.router_pd_disaggregation is True
     assert args.rollout_num_gpus == 2
     assert args.rollout_num_engines == 1
+
+
+def test_router_generation_headers_keep_worker_key_separate():
+    args = Namespace(sglang_api_key="worker-secret")
+    assert bearer_auth_headers(None) == bearer_auth_headers("") == {}
+    assert router_generation_headers(args, "abc") is None
+    args.router_policy = "consistent_hashing"
+    assert router_generation_headers(args, "abc") == {"X-SMG-Routing-Key": "abc"}
+    args.router_api_key = "router-secret"
+    assert router_generation_headers(args, "abc") == {
+        "Authorization": "Bearer router-secret",
+        "X-SMG-Routing-Key": "abc",
+    }
 
 
 def test_discover_external_engines_sends_bearer_auth(monkeypatch):
