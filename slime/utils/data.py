@@ -4,6 +4,8 @@ import logging
 import os
 import random
 import re
+import sys
+from collections import deque
 
 import numpy as np
 import ray
@@ -60,18 +62,34 @@ def read_file(path):
         raise ValueError(f"Unsupported file format: {path}. Supported formats are .jsonl and .parquet.")
 
     if row_slice is not None:
-
         logger.info("read_file path=%s applying slice row_slice=%s", path, row_slice)
-        if (row_slice.start or 0) < 0 or (row_slice.stop or 0) < 0:
-            # islice forbids negative indices, but the @[...] syntax accepts
-            # them (e.g. "@[-100:]" = the last 100 rows). Resolving a negative
-            # bound needs the total row count, so materialize for this case and
-            # keep the streaming islice for plain non-negative slices.
-            reader = iter(list(reader)[row_slice])
-        else:
-            reader = itertools.islice(reader, row_slice.start, row_slice.stop, row_slice.step)
+        reader = _slice_rows(reader, row_slice)
 
     yield from reader
+
+
+def _slice_rows(rows, row_slice: slice):
+    start = row_slice.start or 0
+    stop = row_slice.stop
+    if start < 0:
+        # The result starts at the head of the retained tail. An absolute stop
+        # (e.g. @[-5:8]) still needs the length of the original dataset.
+        tail = deque(maxlen=min(-start, sys.maxsize))
+        count = 0
+        for row in rows:
+            tail.append(row)
+            count += 1
+        first, last, _ = row_slice.indices(count)
+        yield from itertools.islice(tail, max(0, last - first))
+    elif stop is not None and stop < 0:
+        # For @[start:-N], a row is safe to emit once N more rows follow it.
+        pending = deque()
+        for row in itertools.islice(rows, min(start, sys.maxsize), None):
+            pending.append(row)
+            if len(pending) > -stop:
+                yield pending.popleft()
+    else:
+        yield from itertools.islice(rows, start, stop, row_slice.step)
 
 
 def _parse_generalized_path(s: str):
