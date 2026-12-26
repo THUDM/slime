@@ -34,6 +34,9 @@ from slime.utils.types import Sample
 
 __all__ = ["TurnRecord"]
 
+# Pooled per-app SGLang client, created on the app event loop by cleanup_ctx.
+SGLANG_CLIENT_KEY = web.AppKey("sglang_client", aiohttp.ClientSession)
+
 
 @dataclasses.dataclass
 class PromptPrefix:
@@ -234,6 +237,8 @@ class BaseAdapter:
         # per-sid turn cap: return 429 to kill the run once exceeded
         self.max_turns_per_sid: int | None = max_turns_per_sid
         self._sid_turn_count: dict[str, int] = {}
+
+        self.app.cleanup_ctx.append(_sglang_client_ctx)
 
         self.app.router.add_get("/healthz", _health)
         self.app.router.add_get("/v1/models", _health)
@@ -521,6 +526,18 @@ def _sampling_params(session: Any, body: dict, *, max_token_keys: tuple[str, ...
     return sp
 
 
+async def _sglang_client_ctx(app: web.Application):
+    connector = aiohttp.TCPConnector(limit=0, ttl_dns_cache=300, keepalive_timeout=60)
+    timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
+    app[SGLANG_CLIENT_KEY] = aiohttp.ClientSession(
+        timeout=timeout, connector=connector, cookie_jar=aiohttp.DummyCookieJar()
+    )
+    try:
+        yield
+    finally:
+        await app[SGLANG_CLIENT_KEY].close()
+
+
 async def call_sglang_generate(
     prompt_ids: list[int],
     session: Any,
@@ -576,7 +593,9 @@ async def call_sglang_generate(
     partial_rollout = getattr(adapter.rollout_args, "partial_rollout", False)
     finish = "length"
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as sess:
+        # Standalone adapters may run without aiohttp application startup.
+        pooled = adapter.app.get(SGLANG_CLIENT_KEY)
+        async with nullcontext(pooled) if pooled is not None else aiohttp.ClientSession(timeout=timeout) as sess:
             while captured.response_length < max_new_tokens:
                 rid = uuid.uuid4().hex
                 payload = {
@@ -607,21 +626,32 @@ async def call_sglang_generate(
                     else nullcontext()
                 )
                 with request_trace as span:
-                    async with sess.post(f"{sglang_url}/generate", json=payload, headers=headers) as r:
-                        if span is not None:
-                            span.set("http_status", r.status)
-                        if r.status >= 400:
-                            text = await r.text()
+                    for attempt in range(2):
+                        try:
+                            async with sess.post(f"{sglang_url}/generate", json=payload, headers=headers) as r:
+                                if span is not None:
+                                    span.set("http_status", r.status)
+                                if r.status >= 400:
+                                    text = await r.text()
+                                    logger.warning(
+                                        "[%s] sid=%s rid=%s sglang upstream %d: %.200s",
+                                        adapter.log_prefix,
+                                        session_id,
+                                        rid,
+                                        r.status,
+                                        text,
+                                    )
+                                    raise RuntimeError(f"sglang upstream {r.status}: {text[:400]}")
+                                data = await r.json(content_type=None)
+                            break
+                        except aiohttp.ClientConnectorError:
+                            # Only retry failed connection setup. The same rid and
+                            # payload must be retained for this continuation.
+                            if attempt:
+                                raise
                             logger.warning(
-                                "[%s] sid=%s rid=%s sglang upstream %d: %.200s",
-                                adapter.log_prefix,
-                                session_id,
-                                rid,
-                                r.status,
-                                text,
+                                "[%s] sid=%s rid=%s retrying connection", adapter.log_prefix, session_id, rid
                             )
-                            raise RuntimeError(f"sglang upstream {r.status}: {text[:400]}")
-                        data = await r.json(content_type=None)
                     if span is not None:
                         span.update(build_sglang_meta_trace_attrs(data.get("meta_info") or {}))
                 meta = data.get("meta_info") or {}
