@@ -247,7 +247,7 @@ def test_grade_answer_rejects_sympy_string_reparse_payload(monkeypatch):
                 parts.append(expr + ".__\u217eo\u217d__[" + str(doc.index(ch)) + "]")
                 break
         else:
-            raise AssertionError("no docstring has %r" % ch)
+            raise AssertionError(f"no docstring has {ch!r}")
     payload = "(1).\u217e\u2170ff(" + "+".join(parts) + ")"
     answer = "Final answer: \\boxed{" + payload + "}"
 
