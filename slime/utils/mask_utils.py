@@ -177,7 +177,7 @@ class MultiTurnLossMaskGenerator:
                 return_dict=False,
             )
 
-        def _render_group_piece(group: list[dict], start_idx: int) -> str | None:
+        def _render_group_piece(group: list[dict], start_idx: int, cursor: int) -> str | None:
             role = group[0]["role"]
             try:
                 if start_idx == 0 and role == "system":
@@ -192,13 +192,14 @@ class MultiTurnLossMaskGenerator:
                 anchor_text = _render_text(anchor)
                 if role == "assistant" and start_idx <= last_query_index:
                     tail_with_anchor = _render_text(anchor + [dummy_user])
-                    if not tail_with_anchor.startswith(anchor_text):
-                        return None
-                    tail_text = tail_with_anchor[len(anchor_text) :]
-                    full = _render_text(anchor + group + [dummy_user])
-                    if not full.startswith(anchor_text) or not full.endswith(tail_text):
-                        return None
-                    return full[len(anchor_text) : len(full) - len(tail_text)]
+                    if tail_with_anchor.startswith(anchor_text):
+                        tail_text = tail_with_anchor[len(anchor_text) :]
+                        full = _render_text(anchor + group + [dummy_user])
+                        if full.startswith(anchor_text) and full.endswith(tail_text):
+                            # A user-wrapped tool response does not start a new query in Qwen3.5.
+                            historical = full[len(anchor_text) : len(full) - len(tail_text)]
+                            if rendered_text.startswith(historical, cursor):
+                                return historical
 
                 full = _render_text(anchor + group)
                 if not full.startswith(anchor_text):
@@ -220,7 +221,7 @@ class MultiTurnLossMaskGenerator:
                 group_end = i + 1
                 group = [message]
 
-            piece = _render_group_piece(group, i)
+            piece = _render_group_piece(group, i, cursor)
             if piece is not None and rendered_text.startswith(piece, cursor):
                 span_start = cursor
                 span_end = cursor + len(piece)

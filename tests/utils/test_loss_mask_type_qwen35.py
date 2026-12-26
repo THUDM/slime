@@ -93,7 +93,7 @@ class FakeQwen35Tokenizer:
             if role != "assistant":
                 raise NotImplementedError(f"Unsupported role in test tokenizer: {role}")
 
-            reasoning, answer = self._split_assistant_content(message["content"])
+            reasoning, answer = self._split_assistant_content(message)
             if index > last_query_index:
                 prefix = "<|im_start|>assistant\n<think>\n"
                 target = f"{reasoning}\n</think>\n\n{answer}"
@@ -116,7 +116,10 @@ class FakeQwen35Tokenizer:
         return "".join(pieces), mask
 
     @staticmethod
-    def _split_assistant_content(content):
+    def _split_assistant_content(message):
+        content = message["content"]
+        if message.get("reasoning_content"):
+            return message["reasoning_content"], content
         if "</think>" not in content:
             return "", content
         reasoning = content.split("</think>")[0].split("<think>")[-1].strip("\n")
@@ -161,6 +164,11 @@ class FakeQwen35Tokenizer:
         last_query_index = None
         for index, message in enumerate(messages):
             if message["role"] == "user":
+                content = message.get("content")
+                if isinstance(content, str):
+                    stripped = content.strip()
+                    if stripped.startswith("<tool_response>") and stripped.endswith("</tool_response>"):
+                        continue
                 last_query_index = index
         return last_query_index
 
@@ -334,6 +342,48 @@ def test_qwen3_5_system_prefix_with_tools_and_skipped_first_assistant_turn():
     assert token_ids == expected_token_ids
     assert loss_mask == expected_mask
     assert generator.get_text_from_loss_mask(token_ids, loss_mask) == ["R_FINAL\n</think>\n\nREAL_ANSWER<|im_end|>\n"]
+
+
+def test_qwen3_5_user_wrapped_tool_response_matches_tool_role_with_embedded_im_end():
+    """User-wrapped <tool_response> does not start a new query in Qwen3.5, so the
+    preceding assistant turn keeps its <think> block and must match the tool-role
+    form even when assistant content contains a literal <|im_end|>."""
+    tokenizer = FakeQwen35Tokenizer()
+    generator = MultiTurnLossMaskGenerator(tokenizer, tokenizer_type="qwen3_5")
+
+    user_wrapped_messages = [
+        {"role": "user", "content": "Q"},
+        {"role": "assistant", "content": "before <|im_end|> AFTER_MARKER", "reasoning_content": "PLAN"},
+        {"role": "user", "content": "<tool_response>\nRESULT\n</tool_response>"},
+        {"role": "assistant", "content": "FINAL", "reasoning_content": "REASON"},
+    ]
+    tool_role_messages = [
+        {"role": "user", "content": "Q"},
+        {"role": "assistant", "content": "before <|im_end|> AFTER_MARKER", "reasoning_content": "PLAN"},
+        {"role": "tool", "content": "RESULT"},
+        {"role": "assistant", "content": "FINAL", "reasoning_content": "REASON"},
+    ]
+
+    uw_tokens, uw_mask = generator.get_loss_mask(user_wrapped_messages)
+    tr_tokens, tr_mask = generator.get_loss_mask(tool_role_messages)
+
+    assert uw_tokens == tr_tokens
+    assert uw_mask == tr_mask
+    assert generator.get_text_from_loss_mask(uw_tokens, uw_mask) == [
+        "PLAN\n</think>\n\nbefore <|im_end|> AFTER_MARKER<|im_end|>\n",
+        "REASON\n</think>\n\nFINAL<|im_end|>\n",
+    ]
+
+    # Also verify skipped first assistant turn (step_loss_mask=0) matches across both forms.
+    uw_skipped = [dict(m, step_loss_mask=0) if idx == 1 else m for idx, m in enumerate(user_wrapped_messages)]
+    tr_skipped = [dict(m, step_loss_mask=0) if idx == 1 else m for idx, m in enumerate(tool_role_messages)]
+    uw_s_tokens, uw_s_mask = generator.get_loss_mask(uw_skipped)
+    tr_s_tokens, tr_s_mask = generator.get_loss_mask(tr_skipped)
+    assert uw_s_tokens == tr_s_tokens
+    assert uw_s_mask == tr_s_mask
+    assert generator.get_text_from_loss_mask(uw_s_tokens, uw_s_mask) == [
+        "REASON\n</think>\n\nFINAL<|im_end|>\n",
+    ]
 
 
 if __name__ == "__main__":
