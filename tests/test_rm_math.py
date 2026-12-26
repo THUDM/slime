@@ -16,10 +16,14 @@ holds.
 
 from __future__ import annotations
 
+import os
+
 import pytest
+import sympy
 
 from slime.rollout.rm_hub.math_utils import (
     _strip_string,
+    _sympy_parse,
     extract_answer,
     extract_boxed_answer,
     grade_answer_mathd,
@@ -200,6 +204,55 @@ def test_grade_answer_mathd_rejects_different():
 def test_grade_answer_sympy_equivalent_expressions():
     """Symbolically equal expressions should compare equal under sympy."""
     assert grade_answer_sympy("x+1", "1+x") is True
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "(1).diff('x')",
+        "(1).\u217e\u2170ff('x')",
+        "__import__('os')",
+        "1 .real",
+    ],
+)
+def test_sympy_parse_rejects_python_only_syntax(expr):
+    """``parse_expr`` must only see a restricted math alphabet; quotes,
+    non-ASCII identifier lookalikes and attribute access are rejected
+    before sympy can evaluate them."""
+    with pytest.raises(ValueError, match="expression not allowed"):
+        _sympy_parse(expr)
+
+
+@pytest.mark.unit
+def test_sympy_parse_accepts_plain_math():
+    assert _sympy_parse("sqrt(2)+1") == 1 + sympy.sqrt(2)
+    assert _sympy_parse("2**3") == 8
+
+
+@pytest.mark.unit
+def test_grade_answer_rejects_sympy_string_reparse_payload(monkeypatch):
+    """Regression for #2759: a docstring-assembled string passed to
+    ``(1).diff(...)`` must not be re-parsed with sympy's default globals
+    (which bring ``__builtins__`` back and run arbitrary Python)."""
+    calls = []
+    monkeypatch.setattr(os, "system", lambda cmd: calls.append(cmd) or 0)
+    src = "__import__('os').system('echo x>slime_poc.txt')"
+    pools = [("''", ""), ("oo", sympy.oo), ("(1)", sympy.Integer(1))]
+    parts = []
+    for ch in src:
+        for expr, obj in pools:
+            doc = obj.__doc__ or ""
+            if ch in doc:
+                parts.append(expr + ".__\u217eo\u217d__[" + str(doc.index(ch)) + "]")
+                break
+        else:
+            raise AssertionError(f"no docstring has {ch!r}")
+    payload = "(1).\u217e\u2170ff(" + "+".join(parts) + ")"
+    answer = "Final answer: \\boxed{" + payload + "}"
+
+    assert grade_answer_verl(answer, r"\frac{1}{2}") is False
+    assert calls == []
 
 
 @pytest.mark.unit
