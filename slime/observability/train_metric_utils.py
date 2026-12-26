@@ -7,7 +7,7 @@ import torch
 import torch.distributed as dist
 
 from slime.observability import logging_utils
-from slime.observability.metric_utils import compute_pass_rate, compute_rollout_step
+from slime.observability.metric_utils import compute_pass_rate, compute_pass_rate_by_group_index, compute_rollout_step
 from slime.observability.timer import Timer
 from slime.utils.flops_utils import calculate_fwd_flops
 from slime.utils.types import RolloutBatch
@@ -164,6 +164,7 @@ def log_rollout_data(
             "multimodal_train_inputs",
             "loss_masks",
             "sample_indices",
+            "group_indices",
             "rollout_ids",
             "rollout_mask_sums",
             "rollout_topk_token_ids",
@@ -350,11 +351,15 @@ def log_passrate(rollout_id: int, args: Namespace, rollout_data: RolloutBatch) -
     log_dict = {}
     for key, value in rollout_data.items():
         if key == "raw_reward":
-            log_dict |= compute_pass_rate(
-                flat_rewards=value,
-                group_size=args.n_samples_per_prompt,
-                num_groups=args.rollout_batch_size,
-            )
+            group_ids = rollout_data.get("group_indices")
+            if group_ids is not None and all(gid is not None for gid in group_ids):
+                log_dict |= compute_pass_rate_by_group_index(value, group_ids, args.n_samples_per_prompt)
+            else:
+                log_dict |= compute_pass_rate(
+                    flat_rewards=value,
+                    group_size=args.n_samples_per_prompt,
+                    num_groups=args.rollout_batch_size,
+                )
     gather_log_data("passrate", args, rollout_id, log_dict)
 
 

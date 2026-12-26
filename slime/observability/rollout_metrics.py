@@ -8,6 +8,7 @@ from slime.data.tensor import TensorRef
 from slime.observability import logging_utils
 from slime.observability.metric_utils import (
     compute_pass_rate,
+    compute_pass_rate_by_group_index,
     compute_rollout_step,
     compute_statistics,
     dict_add_prefix,
@@ -253,13 +254,20 @@ def log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any] 
             truncated = data[key]["truncated"]
             log_dict[f"eval/{key}-truncated_ratio"] = sum(truncated) / len(truncated)
         if args.log_passrate:
-            log_dict |= dict_add_prefix(
-                compute_pass_rate(
-                    flat_rewards=rewards,
-                    group_size=args.n_samples_per_eval_prompt,
-                ),
-                f"eval/{key}-",
-            )
+            group_ids = [sample.group_index for sample in samples] if samples else None
+            if group_ids is not None and all(gid is not None for gid in group_ids):
+                group_size = next(
+                    (
+                        cfg.n_samples_per_eval_prompt
+                        for cfg in getattr(args, "eval_datasets", None) or []
+                        if cfg.name == key
+                    ),
+                    args.n_samples_per_eval_prompt,
+                )
+                passrate = compute_pass_rate_by_group_index(rewards, group_ids, group_size)
+            else:
+                passrate = compute_pass_rate(flat_rewards=rewards, group_size=args.n_samples_per_eval_prompt)
+            log_dict |= dict_add_prefix(passrate, f"eval/{key}-")
 
     logger.info(f"eval {rollout_id}: {log_dict}")
 
