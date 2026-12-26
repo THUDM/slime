@@ -1211,6 +1211,10 @@ jobs:
             },
             {
               "num_gpus": 0,
+              "test_file": "test_retry.py"
+            },
+            {
+              "num_gpus": 0,
               "test_file": "test_reloadable_process_group_memory_check.py"
             },
             {
