@@ -26,6 +26,7 @@ checkpoint required. The code under test stays real; only these edges are faked:
 from __future__ import annotations
 
 import re
+import shlex
 from collections.abc import Awaitable, Callable
 
 from aiohttp import web
@@ -304,7 +305,9 @@ def _done_path_from_launch(cmd: str) -> str | None:
     """Recover the exit-code marker path from a ``setsid bash {launcher}`` command
     so the subsequent poll matches. ``sandbox.exec_and_wait`` names the launcher
     ``/tmp/.{tag}.sh`` and its sibling marker ``/tmp/.{tag}.done``."""
-    m = re.search(r"setsid bash (\S+)\.sh\b", cmd)
+    m = re.search(r"setsid bash (\S+)", cmd)
     if m:
-        return f"{m.group(1)}.done"
+        launcher = shlex.split(m.group(1))[0]
+        if launcher.endswith(".sh"):
+            return f"{launcher[:-3]}.done"
     return None

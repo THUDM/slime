@@ -125,8 +125,13 @@ async def exec_and_wait(
     done_file = f"/tmp/.{tag}.done"
     launcher = f"/tmp/.{tag}.sh"
     lock_dir = f"/tmp/.{tag}.spawned"
-    prefix = f"cd {workdir}\nexport HOME=/home/{user}\n" if workdir else ""
-    launcher_body = f"#!/bin/bash\n{prefix}{cmd}\necho $? > {done_file}\n"
+    q_out_file = shlex.quote(out_file)
+    q_done_file = shlex.quote(done_file)
+    q_launcher = shlex.quote(launcher)
+    q_lock_dir = shlex.quote(lock_dir)
+    home_dir = shlex.quote(f"/home/{user}")
+    prefix = f"cd {shlex.quote(workdir)}\nexport HOME={home_dir}\n" if workdir else ""
+    launcher_body = f"#!/bin/bash\n{prefix}{cmd}\necho $? > {q_done_file}\n"
     await sb.write_file(launcher, launcher_body, user=user)
 
     # Clear the previous invocation's state in its own idempotent RPC, *before*
@@ -137,16 +142,16 @@ async def exec_and_wait(
     # read the previous run's stale exit-code marker. Callers must not overlap
     # two exec_and_wait calls with the same tag.
     await sb.exec(
-        f"rm -rf {lock_dir}; rm -f {out_file} {done_file}",
+        f"rm -rf {q_lock_dir}; rm -f {q_out_file} {q_done_file}",
         user=user,
         timeout=30,
         check=True,
         idempotent=True,
     )
     await sb.exec(
-        f"chmod +x {launcher}; "
-        f"mkdir {lock_dir} 2>/dev/null || exit 0; "
-        f"setsid bash {launcher} < /dev/null > {out_file} 2>&1 &",
+        f"chmod +x {q_launcher}; "
+        f"mkdir {q_lock_dir} 2>/dev/null || exit 0; "
+        f"setsid bash {q_launcher} < /dev/null > {q_out_file} 2>&1 &",
         user=user,
         env=env,
         timeout=30,
@@ -158,7 +163,7 @@ async def exec_and_wait(
         return exit_code, ""
     if want_output:
         return exit_code, await sb.read_file(out_file, user=user)
-    _, tail, _ = await sb.exec(f"tail -c 512 {out_file} 2>/dev/null", user=user, timeout=15, check=False)
+    _, tail, _ = await sb.exec(f"tail -c 512 {q_out_file} 2>/dev/null", user=user, timeout=15, check=False)
     return exit_code, tail or ""
 
 
