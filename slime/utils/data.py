@@ -236,7 +236,7 @@ class Dataset:
 
             metadata = data.get(metadata_key) or {}
             tools = None
-            if tool_key is not None and tool_key in data:
+            if tool_key is not None and data.get(tool_key) is not None:
                 tools = data[tool_key]
                 if isinstance(tools, str):
                     tools = json.loads(tools)
