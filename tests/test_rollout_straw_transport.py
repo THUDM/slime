@@ -364,9 +364,9 @@ def test_fully_async_stores_groups_while_collecting_the_batch(args, monkeypatch)
 
 
 @pytest.mark.parametrize("all_samples_hook", [False, True])
-@pytest.mark.parametrize("dynamic_filter", [False, True])
+@pytest.mark.parametrize("dynamic_filter,refill", [(False, 2), (True, 3), (True, 1)])
 def test_synchronous_rollout_stores_during_generation_and_preserves_legacy_hook(
-    args, monkeypatch, all_samples_hook, dynamic_filter
+    args, monkeypatch, all_samples_hook, dynamic_filter, refill
 ):
     import asyncio
 
@@ -374,7 +374,7 @@ def test_synchronous_rollout_stores_during_generation_and_preserves_legacy_hook(
 
     args.rollout_batch_size = 2
     args.n_samples_per_prompt = 1
-    args.over_sampling_batch_size = 3 if dynamic_filter else 2
+    args.over_sampling_batch_size = refill
     args.dynamic_sampling_filter_path = "test.dynamic_filter" if dynamic_filter else None
     args.reward_key = None
     args.rollout_all_samples_process_path = "test.all_samples" if all_samples_hook else None
@@ -392,11 +392,12 @@ def test_synchronous_rollout_stores_during_generation_and_preserves_legacy_hook(
                 assert saved[0].load()[0].index == 2
             return [Sample(index=index, prompt="p", response="r", reward=index)]
 
+        indices = iter((2, 0, 1) if dynamic_filter else (2, 1))
+
         def submit(groups):
+            assert len(groups) == refill
             state.remaining_batch_size += len(groups)
-            state.pendings.update(
-                asyncio.create_task(generate(index)) for index in ((2, 0, 1) if dynamic_filter else (2, 1))
-            )
+            state.pendings.update(asyncio.create_task(generate(next(indices))) for _ in groups)
 
         def pack(group, *a, **kwargs):
             ref = pack_rollout_group(group, *a, **kwargs)
