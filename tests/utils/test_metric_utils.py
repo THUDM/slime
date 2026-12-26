@@ -7,7 +7,7 @@ exactly ``group_size``, and feed that rectangle to the existing helper.
 
 import pytest
 
-from slime.utils.metric_utils import compute_pass_rate, compute_pass_rate_by_group_index
+from slime.observability.metric_utils import compute_pass_rate, compute_pass_rate_by_group_index
 
 NUM_GPUS = 0
 
