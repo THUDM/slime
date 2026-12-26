@@ -17,6 +17,8 @@ class RolloutFnTrainOutput:
     metrics: dict[str, Any] = None
     on_accepted: Callable[[], None] | None = field(default=None, repr=False, compare=False)
     sample_refs: list[list[DiskPayloadRef]] | None = field(default=None, repr=False, compare=False)
+    # Native rollouts finalize before packing groups or publishing dispositions.
+    sample_filter_applied: bool = field(default=False, repr=False, compare=False)
 
 
 @dataclass
@@ -40,12 +42,26 @@ def call_rollout_fn(fn, *args, evaluation: bool, **kwargs):
         if isinstance(output, dict):
             return RolloutFnEvalOutput(data=output)
     else:
+        if isinstance(output, (list, DiskPayloadRef)):
+            output = RolloutFnTrainOutput(samples=output)
         if isinstance(output, RolloutFnTrainOutput):
             if not isinstance(output.samples, (list, DiskPayloadRef)):
                 raise TypeError("Training output must contain Samples or a supported rollout reference")
+            config = args[0] if args else kwargs.get("args")
+            path = getattr(config, "rollout_sample_filter_path", None)
+            # A filter may change membership. Never invalidate a published manifest
+            # or change the correspondence between samples and their backing refs.
+            if (
+                path is not None
+                and isinstance(output.samples, list)
+                and output.sample_refs is None
+                and not output.sample_filter_applied
+            ):
+                from slime.utils.misc import load_function
+
+                load_function(path)(config, output.samples)
+                output.sample_filter_applied = True
             return output
-        if isinstance(output, (list, DiskPayloadRef)):
-            return RolloutFnTrainOutput(samples=output)
     raise TypeError(f"Unsupported rollout output: {type(output).__name__}")
 
 
@@ -92,7 +108,9 @@ def finalize_rollout_groups(args, rollout_id, groups, metrics=None, *, controlle
             rollout_id,
         )
         ray.get(controller.record_dispositions.remote(decision.manifest))
-    return RolloutFnTrainOutput(samples=samples, metrics=metrics)
+    return RolloutFnTrainOutput(
+        samples=samples, metrics=metrics, sample_filter_applied=args.rollout_sample_filter_path is not None
+    )
 
 
 def iter_samples(value):
