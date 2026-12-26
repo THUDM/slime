@@ -26,7 +26,7 @@ def test_off_policy_is_function_clips_weight_and_passes_masks_through():
     rollout = cur - torch.tensor([2.0, 0.5, 1.0]).log()
     pg_loss = torch.tensor([1.0, 1.0, 1.0])
     loss_masks = [torch.ones(3)]
-    args = Namespace(tis_clip_low=0.8, tis_clip=2.0)
+    args = Namespace(use_tis=True, tis_clip_low=0.8, tis_clip=2.0)
 
     out_loss, out_masks, metrics = off_policy_is_function(
         args, pg_loss=pg_loss, cur_log_probs=[cur], rollout_log_probs=[rollout], loss_masks=loss_masks
@@ -44,7 +44,7 @@ def test_off_policy_is_stop_gradient_on_weights_with_reinforce_base():
     advantages = torch.tensor([2.0, -1.0, 0.5, 1.5])
     rollout = torch.tensor([-0.5, -0.2, -0.9, -0.3])
     log_probs = torch.tensor([-0.1, -0.4, -0.3, -0.8], requires_grad=True)
-    args = Namespace(tis_clip_low=0.8, tis_clip=1.2)
+    args = Namespace(use_tis=True, tis_clip_low=0.8, tis_clip=1.2)
 
     pg_loss = -advantages * log_probs
     pg_loss, _, _ = off_policy_is_function(
@@ -65,13 +65,26 @@ def test_off_policy_is_default_tis_low_is_single_sided():
     cur = torch.tensor([0.0, 0.0])
     rollout = cur - torch.tensor([10.0, 0.01]).log()  # ratios 10.0 (high) and ~0.01 (very low)
     pg_loss = torch.tensor([1.0, 1.0])
-    args = Namespace(tis_clip_low=0.0, tis_clip=5.0)
+    args = Namespace(use_tis=True, tis_clip_low=0.0, tis_clip=5.0)
 
     _, _, metrics = off_policy_is_function(
         args, pg_loss=pg_loss, cur_log_probs=[cur], rollout_log_probs=[rollout], loss_masks=[torch.ones(2)]
     )
 
     assert torch.allclose(metrics["tis_clipfrac"], torch.tensor([1.0, 0.0]))
+
+
+def test_metrics_only_does_not_change_policy_loss():
+    loss = torch.tensor([1.0], requires_grad=True)
+    result, _, metrics = off_policy_is_function(
+        Namespace(use_tis=False, tis_clip_low=0.0, tis_clip=2.0),
+        pg_loss=loss,
+        cur_log_probs=[torch.tensor([-1.0])],
+        rollout_log_probs=[torch.tensor([-2.0])],
+        loss_masks=[torch.ones(1)],
+    )
+    assert result is loss
+    assert metrics["tis_clipfrac"].item() == 1.0
 
 
 def test_policy_loss_function_forwards_cur_log_probs_to_tis_hooks():
@@ -91,7 +104,7 @@ def test_policy_loss_function_forwards_cur_log_probs_to_tis_hooks():
 
 
 def test_off_policy_is_function_ignores_extra_tis_kwargs():
-    args = Namespace(tis_clip_low=0.0, tis_clip=2.0)
+    args = Namespace(use_tis=True, tis_clip_low=0.0, tis_clip=2.0)
     pg_loss = torch.tensor([1.0])
     cur = torch.tensor([0.0])
     rollout = torch.tensor([0.0])
