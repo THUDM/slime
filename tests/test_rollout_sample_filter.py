@@ -89,3 +89,7 @@ def test_preserves_backing_refs(monkeypatch):
     output = RolloutFnTrainOutput(samples=[_group(0)], sample_refs=[[object(), object()]])
     assert call_rollout_fn(lambda *a, **kw: output, args, 1, None, evaluation=False) is output
     assert args.filter_calls == []
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))
