@@ -68,7 +68,7 @@ class _Engine:
 @pytest.fixture
 def rollout(monkeypatch):
     _ensure_import_stubs()
-    import slime.ray.rollout as rollout_mod
+    import slime.backends.sglang_utils.engine_group as rollout_mod
 
     def get(refs):
         if isinstance(refs, _Ref):
@@ -116,6 +116,7 @@ def test_offload_acks_pause_and_flush_before_any_release(rollout):
     flush_calls = _indices(log, "call", "flush_cache")
     release_calls = _indices(log, "call", "release_memory_occupation")
     assert len(pause_calls) == len(flush_calls) == len(release_calls) == 3
+    assert all(log[i][3] == {"for_offload": True} for i in pause_calls)
     assert max(_indices(log, "ack", "pause_generation")) < min(flush_calls)
     assert max(_indices(log, "ack", "flush_cache")) < min(release_calls)
     assert sorted(results) == [
@@ -147,6 +148,7 @@ def test_onload_kv_resumes_generation_after_kv_restore(rollout):
     resume_calls = _indices(log, "call", "resume_memory_occupation")
     continue_calls = _indices(log, "call", "continue_generation")
     assert len(resume_calls) == len(continue_calls) == 2
+    assert all(log[i][3] == {"after_offload": True} for i in continue_calls)
     assert max(_indices(log, "ack", "resume_memory_occupation")) < min(continue_calls)
     assert all(log[i][3] == {"tags": ["kv_cache", "cuda_graph"]} for i in resume_calls)
     assert results == ["e0:resume_memory_occupation", "e1:resume_memory_occupation"]
