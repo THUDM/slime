@@ -1,0 +1,42 @@
+--- a/sglang.patch
++++ b/sglang.patch
+@@ -458,7 +458,7 @@
+  import contextlib
+  import logging
+ +import os
+- from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, Union
++ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+ 
+  import torch
+ @@ -150,6 +151,7 @@ DUAL_STREAM_TOKEN_THRESHOLD = 1024 if _is_cuda else 0
+@@ -500,9 +500,9 @@
+          return weights.unsqueeze(-1) * q_scale * self.softmax_scale
+ 
+      @torch.compile(dynamic=True)
+-@@ -593,6 +605,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+-
+-         return False
++@@ -943,6 +955,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
++             )
++         raise NotImplementedError
+ 
+ +    def _maybe_repeat_query_heads(self, query: torch.Tensor) -> torch.Tensor:
+ +        if query.shape[1] < 32:
+@@ -521,14 +521,14 @@
+              q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
+              with torch.cuda.stream(self.alt_stream):
+                  self._store_index_k_cache(
+-@@ -1765,6 +1784,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
++@@ -2539,6 +2558,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+                  enable_dual_stream,
+                  forward_batch=forward_batch,
+              )
+ +            query = self._maybe_repeat_query_heads(query)
+ 
+-             if enable_dual_stream:
+-                 current_stream = torch.cuda.current_stream()
++             if self.use_fp4:
++                 # MXFP4 path: Q goes through downcast_to_mxfp4_indexer producing
+ diff --git a/python/sglang/srt/layers/attention/dsa/dsa_prefill_cuda_graph.py b/python/sglang/srt/layers/attention/dsa/dsa_prefill_cuda_graph.py
+ index 92a661a1..0f689fc6 100644
+ --- a/python/sglang/srt/layers/attention/dsa/dsa_prefill_cuda_graph.py
