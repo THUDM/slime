@@ -320,6 +320,43 @@ def get_model_provider_func(args, role="actor"):
     return wrap_model_provider_with_freeze(_get_model_provider_func(args, role), args)
 
 
+def _require_input_grad(module, args, kwargs):
+    """Forward pre-hook: give the decoder an input that needs a gradient (GPTModel passes it by keyword)."""
+    hidden_states = kwargs.get("hidden_states")
+    if (
+        module.training
+        and torch.is_grad_enabled()
+        and torch.is_tensor(hidden_states)
+        and hidden_states.is_floating_point()
+        and not hidden_states.requires_grad
+    ):
+        # A tensor made in inference mode cannot require a gradient, its clone can.
+        hidden_states = hidden_states.clone() if hidden_states.is_inference() else hidden_states.detach()
+        kwargs["hidden_states"] = hidden_states.requires_grad_(True)
+    return args, kwargs
+
+
+def enable_recompute_input_grad(model: GPTModel):
+    """Keep fully recomputed layers trainable when the parameters in front of them are frozen.
+
+    Megatron's activation checkpoint is re-entrant: when no tensor input of a checkpointed group of layers needs a
+    gradient, its output is cut off from the autograd graph and the group gets no gradient. This happens when the
+    embeddings are frozen. Selective recomputation is left alone: a checkpointed MLP returns its bias parameter,
+    which must not become part of the graph when it is frozen.
+    """
+    # VLM wrappers keep the decoder in an inner ``language_model``.
+    language_model = getattr(model, "language_model", None)
+    decoder = getattr(model if language_model is None else language_model, "decoder", None)
+    layers = getattr(decoder, "layers", None)
+    config = getattr(decoder, "config", None)
+    if not isinstance(decoder, torch.nn.Module) or not isinstance(layers, torch.nn.ModuleList):
+        return
+    if getattr(config, "recompute_granularity", None) != "full":
+        return
+    if any(param.requires_grad for param in layers.parameters()):
+        decoder.register_forward_pre_hook(_require_input_grad, with_kwargs=True)
+
+
 def freeze_model_params(model: GPTModel, args: argparse.Namespace):
     if getattr(args, "only_train_params_name_list", None):
         for name, param in model.named_parameters():
@@ -354,3 +391,6 @@ def freeze_model_params(model: GPTModel, args: argparse.Namespace):
         # Some pipeline stages may legitimately own no indexer weights, so an
         # empty local tuple is not itself an error.
         model._slime_frozen_indexer_param_names = tuple(frozen_indexer_params)
+
+    if any(not param.requires_grad for param in model.parameters()):
+        enable_recompute_input_grad(model)
