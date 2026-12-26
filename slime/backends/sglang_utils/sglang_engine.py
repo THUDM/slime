@@ -146,6 +146,7 @@ class SGLangEngine(RayActor):
         self.sglang_overrides = sglang_overrides or {}
         self.num_gpus_per_engine = num_gpus_per_engine
         self._weight_update_groups = set()
+        self._paused_for_offload = False
 
     def init(
         self,
@@ -492,18 +493,22 @@ class SGLangEngine(RayActor):
             payload,
         )
 
-    def pause_generation(self, mode: str = "abort"):
-        if self.node_rank != 0:
+    def pause_generation(self, mode: str = "abort", *, for_offload: bool = False):
+        if self.node_rank != 0 or self._paused_for_offload:
             return
         response = requests.post(f"http://{self.server_host}:{self.server_port}/pause_generation", json={"mode": mode})
         response.raise_for_status()
+        self._paused_for_offload = for_offload
         return response
 
-    def continue_generation(self):
-        if self.node_rank != 0:
+    def continue_generation(self, *, after_offload: bool = False):
+        # A weight update between onload_weights and onload_kv must not
+        # reopen admission before the KV cache has been restored.
+        if self.node_rank != 0 or self._paused_for_offload != after_offload:
             return
         response = requests.post(f"http://{self.server_host}:{self.server_port}/continue_generation", json={})
         response.raise_for_status()
+        self._paused_for_offload = False
         return response
 
     def post_process_weights(
