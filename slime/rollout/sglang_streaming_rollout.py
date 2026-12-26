@@ -94,9 +94,7 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
     if not sample.tokens:
         sample.tokens = prompt_ids
 
-    headers = None
-    if sample.session_id and getattr(args, "router_policy", None) == "consistent_hashing":
-        headers = {"X-SMG-Routing-Key": sample.session_id}
+    headers = http_utils.router_generation_headers(args, sample.session_id)
 
     # Preserve the pre-call state so both stream formats also work when
     # resuming a partial rollout. A terminal full top-p snapshot may replay

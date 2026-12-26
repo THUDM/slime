@@ -14,6 +14,18 @@ logger = logging.getLogger(__name__)
 SLIME_HOST_IP_ENV = "SLIME_HOST_IP"
 
 
+def bearer_auth_headers(api_key: str | None) -> dict[str, str]:
+    """Only attach authorization when the destination has a configured key."""
+    return {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
+
+def router_generation_headers(args, session_id: str | None) -> dict[str, str] | None:
+    headers = bearer_auth_headers(getattr(args, "router_api_key", None))
+    if session_id and getattr(args, "router_policy", None) == "consistent_hashing":
+        headers["X-SMG-Routing-Key"] = session_id
+    return headers or None
+
+
 def find_available_port(base_port: int):
     port = base_port + random.randint(100, 1000)
     while True:
