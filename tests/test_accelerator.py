@@ -103,7 +103,7 @@ def peak_memory_module(monkeypatch):
         supports=lambda capability: capability == "peak_memory",
         accelerator_module=lambda: module,
     )
-    monkeypatch.setattr(accelerator, "get_accelerator", lambda: backend)
+    monkeypatch.setattr(accelerator, "initialize_accelerator", lambda: backend)
     monkeypatch.setattr(memory_utils.dist, "get_rank", lambda: 3)
     return module
 
@@ -131,14 +131,18 @@ def test_peak_memory_report_runs_when_body_raises(peak_memory_module, caplog):
 
 
 @pytest.mark.unit
-def test_peak_memory_report_skips_unsupported_accelerator(monkeypatch, caplog):
-    backend = SimpleNamespace(supports=lambda _capability: False)
-    monkeypatch.setattr(accelerator, "get_accelerator", lambda: backend)
+@pytest.mark.parametrize(
+    "backend", [None, SimpleNamespace(supports=lambda _capability: False)], ids=["cpu", "unsupported"]
+)
+def test_peak_memory_report_skips_unsupported_accelerator(monkeypatch, caplog, backend):
+    monkeypatch.setattr(accelerator, "initialize_accelerator", lambda: backend)
 
     with caplog.at_level(logging.INFO, logger="slime.utils.memory_utils"):
+        body = Mock()
         with memory_utils.report_peak_memory("actor_train"):
-            pass
+            body()
 
+    body.assert_called_once_with()
     assert "Peak-Memory" not in caplog.text
 
 

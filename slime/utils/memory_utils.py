@@ -77,8 +77,8 @@ def report_peak_memory(phase: str):
 
     Scopes must not nest: the reset on entry discards an outer scope's peak.
     """
-    backend = accelerator.get_accelerator()
-    if not backend.supports("peak_memory"):
+    backend = accelerator.initialize_accelerator()
+    if backend is None or not backend.supports("peak_memory"):
         yield
         return
 
