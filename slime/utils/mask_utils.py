@@ -137,6 +137,38 @@ class MultiTurnLossMaskGenerator:
 
         return all_token_ids, all_loss_masks
 
+    @staticmethod
+    def _skip_non_assistant_turn(rendered_text: str, cursor: int, group: list[dict], end_marker: str) -> int:
+        """Advance ``cursor`` past a non-assistant turn (or a grouped run of ``tool`` turns).
+
+        The turn's message content is consumed verbatim, so any literal role
+        delimiters embedded in user/tool content (e.g. a dataset that quotes a chat
+        template) are treated as content rather than mistaken for a real turn
+        boundary. Only the turn's closing ``<|im_end|>`` that follows the content can
+        end the turn.
+        """
+        # Skip the leading ``<|im_start|>{role}`` header line first, so a content that
+        # is equal to a role word (e.g. "user") is not matched inside the header.
+        newline = rendered_text.find("\n", cursor)
+        if newline != -1:
+            cursor = newline + 1
+
+        for message in group:
+            content = message.get("content", "")
+            if not isinstance(content, str) or not content:
+                continue
+            pos = rendered_text.find(content, cursor)
+            if pos != -1:
+                cursor = pos + len(content)
+
+        end_pos = rendered_text.find(end_marker, cursor)
+        if end_pos < 0:
+            return len(rendered_text)
+        cursor = end_pos + len(end_marker)
+        if cursor < len(rendered_text) and rendered_text[cursor] == "\n":
+            cursor += 1
+        return cursor
+
     def gen_multi_turn_loss_mask_qwen3_5(
         self, messages: list[dict], tools: list[dict] = None
     ) -> tuple[list[int], list[int]]:
@@ -166,8 +198,26 @@ class MultiTurnLossMaskGenerator:
         char_mask = [0] * len(rendered_text)
         cursor = 0
 
-        for message in messages:
+        # Walk every turn in order, advancing the cursor turn by turn. Non-assistant
+        # turns are skipped by consuming their verbatim content, so delimiter-like text
+        # inside user/tool content cannot be mistaken for an assistant turn boundary
+        # (see issue #2729). Assistant turns are then anchored at the next header from
+        # the cursor, which is guaranteed to be a real turn boundary.
+        i = 0
+        num_messages = len(messages)
+        while i < num_messages:
+            message = messages[i]
+
             if message["role"] != "assistant":
+                if message["role"] == "tool":
+                    # Qwen templates wrap consecutive tool responses in one user turn.
+                    group_end = i + 1
+                    while group_end < num_messages and messages[group_end]["role"] == "tool":
+                        group_end += 1
+                else:
+                    group_end = i + 1
+                cursor = self._skip_non_assistant_turn(rendered_text, cursor, messages[i:group_end], end_marker)
+                i = group_end
                 continue
 
             header_pos = rendered_text.find(assistant_header, cursor)
@@ -183,6 +233,7 @@ class MultiTurnLossMaskGenerator:
             if span_end < len(rendered_text) and rendered_text[span_end] == "\n":
                 span_end += 1
             cursor = span_end
+            i += 1
 
             if message.get("step_loss_mask", 1) != 1:
                 continue
