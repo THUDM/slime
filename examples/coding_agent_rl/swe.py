@@ -214,7 +214,7 @@ async def apply_before_repo_set_cmd(sb: Sandbox, workdir: str, swepro: dict) -> 
     before = swepro.get("before_repo_set_cmd")
     if not before:
         return
-    payload = f"set -e\ncd {workdir}\n{before}\n"
+    payload = f"set -e\ncd {shlex.quote(workdir)}\n{before}\n"
     await sb.exec(
         "mkdir -p /workspace/swepro_setup && chown agent:agent /workspace/swepro_setup", user="root", check=True
     )
@@ -232,7 +232,9 @@ async def apply_pre_commands(sb: Sandbox, workdir: str, pre: list[str] | str) ->
     else:
         body = "\n".join(c for c in (pre or []) if c)
     await sb.write_file(_PRE, "set -e\n" + body, user="agent")
-    await sb.exec(f"chmod 755 {_PRE} && cd {workdir} && bash {_PRE}", user="agent", check=False, timeout=600)
+    await sb.exec(
+        f"chmod 755 {_PRE} && cd {shlex.quote(workdir)} && bash {_PRE}", user="agent", check=False, timeout=600
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -372,7 +374,7 @@ async def _run_swepro(ev: Sandbox, workdir: str, swepro: dict, timeout: int) -> 
     stderr_f = f"{_SWEPRO_DIR}/stderr.log"
     result_f = f"{_SWEPRO_DIR}/result.json"
     await ev.exec(
-        f"cd {workdir} && bash {_SWEPRO_DIR}/run_script.sh {json.dumps(test_arg)} > {stdout_f} 2> {stderr_f} || true",
+        f"cd {shlex.quote(workdir)} && bash {_SWEPRO_DIR}/run_script.sh {json.dumps(test_arg)} > {stdout_f} 2> {stderr_f} || true",
         user="agent",
         check=False,
         timeout=timeout,
@@ -423,7 +425,7 @@ async def _run_f2p_script(ev: Sandbox, workdir: str, script: str, timeout: int) 
     # `sys.exit(pytest.main([...]))`; write it verbatim (no shell quoting) and
     # let python's exit code carry the pass/fail signal.
     await ev.write_file(_F2P, script, user="agent")
-    ec, _, _ = await ev.exec(f"cd {workdir} && python {_F2P}", user="agent", check=False, timeout=timeout)
+    ec, _, _ = await ev.exec(f"cd {shlex.quote(workdir)} && python {_F2P}", user="agent", check=False, timeout=timeout)
     return 1.0 if ec == 0 else 0.0
 
 
@@ -442,7 +444,7 @@ async def _apply_model_patch(ev: Sandbox, workdir: str) -> bool:
     own (no source change -> tests still fail)."""
     ladder = " || ".join(f"{cmd} /tmp/patch.diff" for cmd in _GIT_APPLY_CMDS)
     cmd = (
-        f"cd {workdir} && git config --global --add safe.directory {workdir} "
+        f"cd {shlex.quote(workdir)} && git config --global --add safe.directory {shlex.quote(workdir)} "
         f"&& if [ -s /tmp/patch.diff ]; then {ladder}; fi"
     )
     ec, _, _ = await ev.exec(cmd, user="root", check=False, timeout=120)

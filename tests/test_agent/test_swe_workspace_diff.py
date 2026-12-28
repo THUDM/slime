@@ -1,6 +1,7 @@
 """Agent patches must exclude image-shipped changes and retain all agent edits."""
 
 import asyncio
+import os
 import shlex
 import shutil
 import subprocess
@@ -29,6 +30,9 @@ class LocalShell:
 
     async def write_file(self, path, content, **kwargs):
         Path(path).write_text(content)
+
+    async def read_file(self, path, **kwargs):
+        return Path(path).read_text()
 
 
 def git(repo, *args):
@@ -115,6 +119,55 @@ def test_large_grading_command_avoids_exec_argument_limit(tmp_path, monkeypatch,
     reward = asyncio.run(swe._run_eval_cmd(LocalShell(), str(repo), command, 30))
     assert reward == (1.0 if exit_code == 0 else 0.0)
     assert (repo / "result.txt").read_text() == payload
+
+
+def test_eval_commands_quote_workdir_with_spaces(tmp_path, monkeypatch):
+    workdir = tmp_path / "repo with spaces"
+    workdir.mkdir()
+    monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}:{os.environ['PATH']}")
+    shell = LocalShell()
+
+    class RecordingShell:
+        def __init__(self):
+            self.files = {}
+
+        async def write_file(self, path, content, **kwargs):
+            self.files[path] = content
+
+        async def exec(self, command, **kwargs):
+            return 0, "", ""
+
+    recording = RecordingShell()
+    asyncio.run(swe.apply_before_repo_set_cmd(recording, str(workdir), {"before_repo_set_cmd": "touch before-marker"}))
+    payload = recording.files["/workspace/swepro_setup/before.sh"]
+    assert shlex.quote(str(workdir)) in payload
+    asyncio.run(shell.exec(payload))
+    assert (workdir / "before-marker").exists()
+
+    monkeypatch.setattr(swe, "_PRE", str(tmp_path / "pre.sh"))
+    asyncio.run(swe.apply_pre_commands(shell, str(workdir), ["touch pre-marker"]))
+    assert (workdir / "pre-marker").exists()
+
+    swepro_dir = tmp_path / "swepro_eval"
+    swepro_dir.mkdir()
+    (swepro_dir / "run_script.sh").write_text("touch swepro-marker\n")
+    (swepro_dir / "parser.py").write_text(
+        "import json, sys\nopen(sys.argv[3], 'w').write(json.dumps({'tests': [{'name': 't', 'status': 'PASSED'}]}))\n"
+    )
+    monkeypatch.setattr(swe, "_SWEPRO_DIR", str(swepro_dir))
+    reward = asyncio.run(swe._run_swepro(shell, str(workdir), {"fail_to_pass": ["t"]}, 30))
+    assert reward == 1.0
+    assert (workdir / "swepro-marker").exists()
+
+    monkeypatch.setattr(swe, "_F2P", str(tmp_path / "f2p.py"))
+    reward = asyncio.run(swe._run_f2p_script(shell, str(workdir), "import sys\nsys.exit(0)\n", 30))
+    assert reward == 1.0
+
+    gitconfig = tmp_path / "gitconfig"
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+    monkeypatch.setattr(swe, "_GIT_APPLY_CMDS", ("true",))
+    assert asyncio.run(swe._apply_model_patch(shell, str(workdir)))
+    assert str(workdir) in gitconfig.read_text()
 
 
 if __name__ == "__main__":
