@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import ast
+from contextlib import nullcontext
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
@@ -47,11 +51,30 @@ def _run_pp_group_reload_worker(rank: int, world_size: int, rendezvous_path: str
     ]
     pp_group = groups[4]
 
+    # Retaining the groups must preserve both the underlying handles and the memory guard.
+    resident = rpg.ProcessGroupOffload(enabled=False)
+    world = dist.group.WORLD
+    handles = [group.group for group in groups]
+    with pytest.MonkeyPatch.context() as patch:
+        cleared = []
+        patch.setattr(rpg, "available_memory", lambda: {"free_GB": 1})
+        patch.setattr(rpg, "clear_memory", lambda: cleared.append(True))
+        for _ in range(2):
+            resident.sleep()
+            resident.wake_up()
+            assert dist.group.WORLD is world
+            assert all(group.group is handle for group, handle in zip(groups, handles, strict=True))
+            value = torch.tensor(rank + 1)
+            dist.all_reduce(value, group=pp_group)
+            assert value.item() == sum(range(1, world_size + 1))
+        assert cleared == [True, True]
+
+    offload = rpg.ProcessGroupOffload(enabled=True)
     for generation in range(2):
-        rpg.destroy_process_groups()
+        offload.sleep()
         assert all(group.group is None for group in groups)
 
-        rpg.reload_process_groups()
+        offload.wake_up()
         assert all(group.group is not None for group in groups)
 
         # Keep this NUM_GPUS=0 regression independent of CUDA-specific memory
@@ -259,6 +282,86 @@ def test_unregistered_world_preserves_subgroup_only_behavior(monkeypatch):
     rpg.reload_process_groups()
 
     assert events == ["destroy_subgroups", "reload_subgroups"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("offload_groups", [False, True])
+@pytest.mark.parametrize("pp_size", [1, 2, 4])
+@pytest.mark.parametrize("use_critic", [False, True])
+def test_offload_group_lifecycle_keeps_tensor_offload_and_weight_sync(
+    monkeypatch, offload_groups, pp_size, use_critic
+):
+    # Run the actor methods without importing the GPU-only Megatron and memory saver stack.
+    source = Path(__file__).resolve().parents[1] / "slime/backends/megatron_utils/actor.py"
+    actor = next(
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "MegatronTrainRayActor"
+    )
+    methods = [
+        node
+        for node in actor.body
+        if isinstance(node, ast.FunctionDef) and node.name in {"sleep", "wake_up", "update_weights"}
+    ]
+    events = []
+    monkeypatch.setattr(rpg, "destroy_process_groups", lambda: events.append("destroy"))
+    monkeypatch.setattr(rpg, "reload_process_groups", lambda: events.append("reload"))
+    env = dict(
+        timer=lambda fn: fn,
+        print_memory=lambda *args: None,
+        clear_memory=lambda **kwargs: None,
+        reset_cuda_stack_size=lambda: None,
+        mpu=SimpleNamespace(get_pipeline_model_parallel_world_size=lambda: pp_size),
+        accelerator=SimpleNamespace(current_device=lambda: 0),
+        get_gloo_group=lambda: "gloo",
+        dist=SimpleNamespace(
+            get_rank=lambda: 1,
+            barrier=lambda **kw: events.append("connected" if kw.get("group") == "gloo" else "prime"),
+        ),
+        ray=SimpleNamespace(get=lambda ref: ref),
+        torch_memory_saver=SimpleNamespace(
+            pause=lambda: events.append("pause"), resume=lambda: events.append("resume"), disable=nullcontext
+        ),
+    )
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"), env)
+    args = SimpleNamespace(
+        offload_train=True,
+        offload_train_process_groups=offload_groups,
+        use_critic=use_critic,
+        colocate=False,
+        debug_train_only=False,
+        debug_rollout_only=False,
+        rollout_external=True,
+        use_fault_tolerance=False,
+    )
+    engines = SimpleNamespace(remote=lambda: ([object()], None, 0, None, None, None))
+    trainer = SimpleNamespace(
+        role="actor",
+        args=args,
+        _process_groups=rpg.ProcessGroupOffload(enabled=offload_groups),
+        _switch_model=lambda tag: None,
+        rollout_manager=SimpleNamespace(get_updatable_engines_and_lock=engines),
+        weight_updater=SimpleNamespace(
+            update_weights=lambda: events.append("sync"),
+            connect_rollout_engines=lambda *a, **kw: events.append("connect"),
+            disconnect_rollout_engines=lambda: events.append("disconnect"),
+        ),
+    )
+
+    trainer.sleep = lambda: env["sleep"](trainer)
+    trainer.wake_up = lambda: env["wake_up"](trainer)
+    trainer.sleep()
+    env["update_weights"](trainer)
+    trainer.wake_up()
+
+    destroy = ["destroy"] if offload_groups else []
+    reload = ["reload"] if offload_groups else []
+    sleep = (["disconnect"] if use_critic else []) + destroy + ["pause"]
+    wake = ["resume"] + reload + (["prime"] if pp_size > 2 else [])
+    if use_critic:
+        assert events == sleep + wake + ["connect", "connected", "sync"] + sleep + wake
+    else:
+        assert events == sleep + reload + ["sync"] + destroy + wake
 
 
 if __name__ == "__main__":
