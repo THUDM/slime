@@ -301,6 +301,59 @@ def test_openai_chat_completions_nonstream_records_token_segments():
 # ===========================================================================
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("finish", ["stop", "length"])
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+def test_tool_response_reports_token_limit(protocol, finish, stream):
+    async def run_case():
+        raw = "<tool_call><function=lookup></function></tool_call>"
+        if finish == "length":
+            raw += "<tool_call><function=lookup>"
+        async with FakeSGLangServer([[(-0.1, 301)]], finish_reason=finish) as sglang:
+            tokenizer = FakeTokenizer(outputs={(301,): raw})
+            if protocol == "anthropic":
+                adapter = anthropic.AnthropicAdapter(tokenizer=tokenizer, sglang_url=sglang.url)
+                route = "/v1/messages"
+                tools = [{"name": "lookup", "input_schema": {"type": "object"}}]
+            else:
+                adapter = openai.OpenAIAdapter(tokenizer=tokenizer, sglang_url=sglang.url)
+                route = "/v1/chat/completions"
+                tools = [{"type": "function", "function": {"name": "lookup"}}]
+            adapter.open_session("budget")
+            async with TestClient(TestServer(adapter.app)) as client:
+                response = await client.post(
+                    route,
+                    headers={"Authorization": "Bearer budget"},
+                    json={
+                        "model": "m",
+                        "max_tokens": 1,
+                        "messages": [{"role": "user", "content": "look up the item"}],
+                        "stream": stream,
+                        "tools": tools,
+                    },
+                )
+                assert response.status == 200
+                if stream:
+                    events = _parse_sse(await response.text())
+                    if protocol == "anthropic":
+                        reason = next(data["delta"]["stop_reason"] for name, data in events if name == "message_delta")
+                    else:
+                        chunks = [data for _, data in events if isinstance(data, dict)]
+                        reason = chunks[-1]["choices"][0]["finish_reason"]
+                else:
+                    data = await response.json()
+                    reason = data["stop_reason"] if protocol == "anthropic" else data["choices"][0]["finish_reason"]
+            samples = await _drain(adapter, "budget")
+
+        assert samples[0].metadata["truncated"] == (finish == "length")
+        if protocol == "anthropic":
+            assert reason == ("max_tokens" if finish == "length" else "tool_use")
+        else:
+            assert reason == ("length" if finish == "length" else "tool_calls")
+
+    asyncio.run(run_case())
+
+
 def test_anthropic_messages_streams_blocks():
     async def run_case():
         async with FakeSGLangServer([[(-0.1, 301)]]) as sglang:
