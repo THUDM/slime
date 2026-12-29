@@ -13,27 +13,32 @@ from slime.utils.routed_experts import RoutedExpertsMicrobatch, RoutedExpertsMic
 NUM_GPUS = 0
 
 
-def _reference_pad_routed_experts(experts: torch.Tensor, pad: int, num_experts: int) -> torch.Tensor:
+def _reference_pad_with_mask(experts: torch.Tensor, mask: torch.Tensor, pad: int) -> tuple[torch.Tensor, torch.Tensor]:
     if pad == 0:
-        return experts
+        return experts, mask
     _, num_layers, topk = experts.shape
-    values = (torch.arange(pad * num_layers * topk, dtype=torch.int64) % num_experts).to(experts.dtype)
-    pad_experts = values.reshape((pad, num_layers, topk))
-    return torch.cat([experts, pad_experts], dim=0)
+    pad_rows = torch.zeros((pad, num_layers, topk), dtype=experts.dtype)
+    pad_mask = torch.ones(pad, dtype=torch.bool)
+    return torch.cat([experts, pad_rows], dim=0), torch.cat([mask, pad_mask], dim=0)
 
 
-def _reference_slice_routed_experts_with_cp(experts: torch.Tensor, cp_size: int, cp_rank: int, num_experts: int):
+def _reference_slice_routed_experts_with_cp(
+    experts: torch.Tensor, mask: torch.Tensor, cp_size: int, cp_rank: int
+) -> tuple[torch.Tensor, torch.Tensor]:
     if cp_size == 1:
-        return experts
+        return experts, mask
 
     token_len = len(experts)
     chunk_size = (token_len + 2 * cp_size - 1) // (2 * cp_size)
     pad = 2 * cp_size * chunk_size - token_len
-    experts = _reference_pad_routed_experts(experts, pad, num_experts)
+    experts, mask = _reference_pad_with_mask(experts, mask, pad)
 
     start_1, end_1 = chunk_size * cp_rank, chunk_size * (cp_rank + 1)
     start_2, end_2 = chunk_size * (2 * cp_size - cp_rank - 1), chunk_size * (2 * cp_size - cp_rank)
-    return torch.cat([experts[start_1:end_1], experts[start_2:end_2]], dim=0)
+    return (
+        torch.cat([experts[start_1:end_1], experts[start_2:end_2]], dim=0),
+        torch.cat([mask[start_1:end_1], mask[start_2:end_2]], dim=0),
+    )
 
 
 def _reference_prepare_routed_experts(
@@ -48,24 +53,40 @@ def _reference_prepare_routed_experts(
     cp_rank: int,
     tp_size: int,
     tp_rank: int,
+    ep_size: int = 1,
 ) -> torch.Tensor:
-    padded_experts = [_reference_pad_routed_experts(experts, 1, num_experts) for experts in rollout_routed_experts]
+    padded = [
+        _reference_pad_with_mask(experts, torch.zeros(len(experts), dtype=torch.bool), 1)
+        for experts in rollout_routed_experts
+    ]
     pad_size = tp_size * data_pad_size_multiplier
 
     if allgather_cp:
-        routed_experts = torch.cat(padded_experts, dim=0)
+        routed_experts = torch.cat([e for e, _ in padded], dim=0)
+        pad_mask = torch.cat([m for _, m in padded], dim=0)
         global_pad_size = cp_size * pad_size
         pad = (global_pad_size - routed_experts.size(0) % global_pad_size) % global_pad_size
-        routed_experts = _reference_pad_routed_experts(routed_experts, pad, num_experts)
-        routed_experts = routed_experts.chunk(cp_size, dim=0)[cp_rank]
+        routed_experts, pad_mask = _reference_pad_with_mask(routed_experts, pad_mask, pad)
+        routed_experts = routed_experts.chunk(cp_size, dim=0)[cp_rank].clone()
+        pad_mask = pad_mask.chunk(cp_size, dim=0)[cp_rank]
     else:
-        routed_experts = [
-            _reference_slice_routed_experts_with_cp(experts, cp_size, cp_rank, num_experts)
-            for experts in padded_experts
-        ]
-        routed_experts = torch.cat(routed_experts, dim=0)
+        sliced = [_reference_slice_routed_experts_with_cp(e, m, cp_size, cp_rank) for e, m in padded]
+        routed_experts = torch.cat([e for e, _ in sliced], dim=0)
+        pad_mask = torch.cat([m for _, m in sliced], dim=0)
         pad = (pad_size - routed_experts.size(0) % pad_size) % pad_size
-        routed_experts = _reference_pad_routed_experts(routed_experts, pad, num_experts)
+        routed_experts, pad_mask = _reference_pad_with_mask(routed_experts, pad_mask, pad)
+
+    padding_rows = pad_mask.nonzero().flatten()
+    if padding_rows.numel():
+        _, num_layers, topk = routed_experts.shape
+        experts_per_rank = num_experts // ep_size
+        pad_ordinal = torch.arange(padding_rows.numel(), dtype=torch.int64).reshape((-1, 1, 1))
+        layer = torch.arange(num_layers, dtype=torch.int64).reshape((1, num_layers, 1))
+        column = torch.arange(topk, dtype=torch.int64).reshape((1, 1, topk))
+        assignment = (pad_ordinal + layer * ep_size) * topk + column
+        expert_rank = assignment.remainder(ep_size)
+        local_expert = assignment.div(ep_size, rounding_mode="floor").remainder(experts_per_rank)
+        routed_experts[padding_rows] = (expert_rank * experts_per_rank + local_expert).to(routed_experts.dtype)
 
     if sequence_parallel:
         seqlen = routed_experts.size(0)
