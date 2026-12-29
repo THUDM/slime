@@ -10,17 +10,20 @@ from ...sglang import quant_weight_ue8m0, should_deepgemm_weight_requant_ue8m0, 
 def quantize_params_fp8(args, megatron_name, converted_named_params, quantization_config, transform_ue8m0=True):
     assert quantization_config["quant_method"] == "fp8"
     fmt = quantization_config.get("fmt", "e4m3")
-    assert fmt == "e4m3", f"Unsupported FP8 format: {fmt}"
+    # "float8_e4m3fn" (the torch dtype name, used e.g. by the official MiniMax-M2.x checkpoints) and "e4m3fn"
+    # denote the same E4M3 format as "e4m3".
+    assert fmt in ("e4m3", "e4m3fn", "float8_e4m3fn"), f"Unsupported FP8 format: {fmt}"
     assert quantization_config["activation_scheme"] == "dynamic"
     weight_block_size = quantization_config.get("weight_block_size", None)
     force_ue8m0_scale = getattr(args, "force_fp8_ue8m0_scale", False)
 
-    decoder_layers_pattern = r"module\.module\.decoder\.layers\.(\d+)\.(.+)"
+    # VLM wrappers (e.g. qwen3_5_vl, glm5_next) keep the GPT model under `language_model.`.
+    decoder_layers_pattern = r"module\.module\.(?:language_model\.)?decoder\.layers\.(\d+)\.(.+)"
     match = re.match(decoder_layers_pattern, megatron_name)
 
     if not match:
         # check mtp layers
-        mtp_layer_pattern = r"module\.module\.mtp\.layers\.(\d+)\.(.+)"
+        mtp_layer_pattern = r"module\.module\.(?:language_model\.)?mtp\.layers\.(\d+)\.(.+)"
         match = re.match(mtp_layer_pattern, megatron_name)
         if not match:
             return converted_named_params
@@ -79,6 +82,25 @@ def quantize_params_fp8(args, megatron_name, converted_named_params, quantizatio
 
             return quantize_named_params
 
+    # Megatron-native Qwen3.5 GDN (--qwen-gdn-implementation megatron): the fused in_proj is split into
+    # in_proj_qkv / in_proj_z (FP8 in block-quantised checkpoints) and in_proj_b / in_proj_a (kept BF16).
+    if rest == "self_attention.in_proj.weight":
+        quantize_named_params = []
+        for converted_name, param in converted_named_params:
+            if converted_name.endswith((".linear_attn.in_proj_qkv.weight", ".linear_attn.in_proj_z.weight")):
+                quantize_named_params.extend(
+                    _quantize_param(
+                        converted_name,
+                        param,
+                        weight_block_size,
+                        transform_ue8m0,
+                        force_ue8m0_scale=force_ue8m0_scale,
+                    )
+                )
+            else:
+                quantize_named_params.append((converted_name, param))
+        return quantize_named_params
+
     if rest in [
         "self_attention.linear_proj.weight",
         "self_attention.linear_qkv.weight",
@@ -97,6 +119,10 @@ def quantize_params_fp8(args, megatron_name, converted_named_params, quantizatio
         "self_attention.linear_attn.in_proj_qkv.weight",
         "self_attention.linear_attn.in_proj_z.weight",
         "self_attention.linear_attn.out_proj.weight",
+        # Qwen3-Next GDN
+        "self_attention.linear_attn.in_proj_qkvz.weight",
+        # Megatron-native Qwen3.5 GDN
+        "self_attention.out_proj.weight",
     ]:
         quantize_named_params = []
         for converted_name, param in converted_named_params:
