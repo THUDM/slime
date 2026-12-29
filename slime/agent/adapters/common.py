@@ -21,11 +21,13 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
+from functools import partial
 from typing import Any
 
 import aiohttp
 from aiohttp import web
 
+from slime.agent.adapters.tokenizer_worker import TokenizerWorker
 from slime.agent.parsing import parse_model_output
 from slime.agent.trajectory import REPLAY_FIELDS, TrajectoryManager, TurnRecord
 from slime.observability.trace_utils import TraceHandle, bind_trace_carrier, build_sglang_meta_trace_attrs, trace_span
@@ -222,6 +224,9 @@ class BaseAdapter:
         self.inflight: dict[str, set[asyncio.Task]] = {}
         self.closed: set[str] = set()
         self.app = web.Application(client_max_size=64 * 1024 * 1024)
+        self._tokenizer_worker = TokenizerWorker()
+        self.app.on_shutdown.append(self._tokenizer_worker.shutdown)
+        self.app.on_cleanup.append(self._tokenizer_worker.cleanup)
 
         # one manager shared across all sids; per-sid trees live inside it.
         # fork_threshold_tokens left None means the manager uses its own default.
@@ -299,6 +304,9 @@ class BaseAdapter:
             return
 
         async def _drain() -> None:
+            # Cancel pre-generation requests on the adapter loop. Already
+            # generating turns retain their normal grace period to flush.
+            self._tokenizer_worker.cancel(tasks)
             _, pending = await asyncio.wait(tasks, timeout=wait_timeout)
             for task in pending:
                 task.cancel()
@@ -397,6 +405,8 @@ class BaseAdapter:
         if sid in self.closed:  # session drained; refuse stragglers
             self.logger.debug("[%s] sid=%s request after session closed", self.log_prefix, sid)
             return web.Response(status=503, text="session closed")
+        # Reject overload before creating a session or charging its turn cap.
+        self._tokenizer_worker.check_available()
         capped = self._check_turn_cap(sid)
         if capped is not None:
             return capped
@@ -411,15 +421,21 @@ class BaseAdapter:
             # rollout trace explicitly rather than relying on contextvars.
             with trace_span(s.trace, "agent_model_turn", record_error=False) if s.trace else nullcontext():
                 target = bind_trace_carrier(s.trace.carrier) if s.trace else None
-                with trace_span(target, "agent_tokenize", record_error=False) if target else nullcontext():
+                with trace_span(target, "agent_tokenize", record_error=False) if target else nullcontext() as span:
                     translated, tools_schema = self._translate(body)
-                    prompt_ids = _session_prompt_ids(
-                        translated,
-                        tok,
-                        tools=tools_schema,
-                        session=s,
+                    # Completed prefixes are append-only. Copying the list keeps
+                    # later turns out of this render without copying token arrays.
+                    snapshot = Session(
+                        prompt_prefixes=s.prompt_prefixes.copy(),
+                        apply_chat_template_kwargs=copy.deepcopy(s.apply_chat_template_kwargs),
+                    )
+                    prompt_ids = await self._tokenizer_worker.render(
+                        partial(_session_prompt_ids, translated, tok, tools=tools_schema, session=snapshot),
+                        span=span,
                     )
 
+                if sid in self.closed:
+                    return web.Response(status=503, text="session closed")
                 turn = await call_sglang_generate(prompt_ids, s, body, adapter=self, session_id=sid)
 
             raw_output = tok.decode(turn.output_ids, skip_special_tokens=False) if turn.output_ids else ""
