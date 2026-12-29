@@ -207,3 +207,38 @@ def build_dp_schedule(
                 micro_batch_indices[r].append(list(range(local_start, local_start + len(mbs_locals))))
 
     return partitions, micro_batch_indices, num_microbatches, global_batch_sizes
+
+
+def count_loss_rollouts_per_step(
+    rollout_indices: list[int],
+    rollout_mask_sums: list[int],
+    *,
+    global_batch_size: int,
+) -> list[int]:
+    """Count, per training step, the rollouts that still have a loss token.
+
+    Uses the same rollout grouping and step split as :func:`build_dp_schedule`.
+    A rollout whose samples all have an all-zero loss mask (for example every
+    sample has ``remove_sample=True``) adds nothing to the per-rollout-mean
+    loss, so it must not count in that loss's divisor either.
+
+    Args:
+        rollout_indices: rollout id for each sample (``samples[i].index``).
+        rollout_mask_sums: loss-mask total of each sample's whole rollout, as
+            built by ``BatchBuilder`` (the same value on every sibling sample).
+        global_batch_size: number of rollouts per training step.
+
+    Returns:
+        ``loss_batch_sizes[s]`` = rollouts of step ``s`` with a nonzero loss
+        mask, ``<= global_batch_size``.
+    """
+    rollout_has_loss: dict[int, bool] = {}
+    for rid, mask_sum in zip(rollout_indices, rollout_mask_sums, strict=True):
+        rollout_has_loss[rid] = rollout_has_loss.get(rid, False) or bool(mask_sum > 0)
+    rollout_ids = list(rollout_has_loss)
+    num_steps = len(rollout_ids) // global_batch_size
+    loss_batch_sizes: list[int] = []
+    for step_i in range(num_steps):
+        step_rollouts = rollout_ids[step_i * global_batch_size : (step_i + 1) * global_batch_size]
+        loss_batch_sizes.append(sum(rollout_has_loss[rid] for rid in step_rollouts))
+    return loss_batch_sizes
