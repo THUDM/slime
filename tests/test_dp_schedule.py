@@ -322,5 +322,14 @@ def test_rejects_when_fewer_rollouts_than_gbs():
         build_dp_schedule(args, tp, [3] * 6, global_batch_size=4, rollout_indices=[0, 0, 1, 1, 2, 2])
 
 
+@pytest.mark.unit
+def test_static_path_rejects_ragged_micro_batches_when_step_size_not_divisible():
+    """dp_size=2, mbs=3, gbs=5 produces [[0,1,2], [3,4]] whose len(step_mbs)==dp_size but is ragged."""
+    args = make_args(micro_batch_size=3, use_dynamic_batch_size=False)
+    tp = make_tp(dp_size=2)
+    with pytest.raises(AssertionError, match="static path: step_size"):
+        build_dp_schedule(args, tp, [10] * 5, global_batch_size=5, rollout_indices=list(range(5)))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
