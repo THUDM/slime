@@ -12,6 +12,10 @@ To enable deterministic training, you need to first uninstall the flash attentio
   --deterministic-mode
 ```
 
+> 在 **H100** 上用 SGLang 0.5.21 和 FlashInfer 0.6.18 运行 **Qwen2.5-1.5B-Instruct** 时，请将上面包含 `flashinfer` 的一行替换为 `--sglang-attention-backend fa3`，并保留两个确定性选项。
+> 据 [#2609](https://github.com/THUDM/slime/issues/2609) 的测试结果，FlashInfer 在预填充时可能将部分有效行的注意力输出置零，导致 rollout 的对数概率出现偏差，但程序不会报错。
+> SGLang 的 `fa3` 后端使用 `sgl_kernel.flash_attn`，所以请按上面的步骤卸载 `flash_attn_3`。
+
 And set the following environment variables:
 
 ```bash
