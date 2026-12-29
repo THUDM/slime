@@ -20,6 +20,7 @@ from tests.test_agent._fakes import FakeSGLangServer
 
 from slime.agent.adapters.anthropic import AnthropicAdapter
 from slime.agent.adapters.common import PromptPrefix, Session, _render_token_ids, _session_prompt_ids
+from slime.agent.adapters.openai import OpenAIAdapter
 from slime.agent.adapters.responses import ResponsesAdapter
 from slime.agent.parsing import ParsedModelOutput, parse_xml_tool_uses
 from slime.agent.trajectory import TurnRecord
@@ -148,6 +149,47 @@ def test_identical_visible_replies_with_different_reasoning_are_ambiguous(tokeni
     assert _session_prompt_ids(history, tokenizer, tools=None, session=session) == _render_token_ids(
         history, tokenizer, tools=None
     )
+
+
+@pytest.mark.parametrize("change", ["append", "retry", "edit", "tools", "compaction", "sibling"])
+def test_offloaded_http_prompt_matches_synchronous_render(tokenizer, change):
+    async def run():
+        async with FakeSGLangServer([[(-0.1, 101)]]) as upstream:
+            adapter = OpenAIAdapter(tokenizer=tokenizer, sglang_url=upstream.url)
+            adapter.open_session("sid")
+            session = adapter.store["sid"]
+            body = {"user": "sid", "messages": [{"role": "user", "content": "Read."}], "tools": [{"name": "read"}]}
+            messages, tools = adapter._translate(body)
+            root, first = completed_prefix(tokenizer, session, messages, tools)
+            second_prompt = root + [{"role": "tool", "content": "first file"}]
+            history, second = completed_prefix(tokenizer, session, second_prompt, tools)
+            body["messages"] = history + [{"role": "tool", "content": "second file"}]
+            if change == "retry":
+                body["messages"] = second_prompt
+            elif change == "edit":
+                body["messages"][0]["content"] = "Different task."
+            elif change == "tools":
+                body["tools"] = [{"name": "write"}]
+            elif change == "compaction":
+                body["messages"] = [{"role": "user", "content": "Summary."}]
+            elif change == "sibling":
+                body["messages"] = root + [{"role": "tool", "content": "other branch"}]
+
+            messages, tools = adapter._translate(body)
+            expected = _session_prompt_ids(messages, tokenizer, tools=tools, session=session)
+            if change in ("append", "retry", "sibling"):
+                turn = second if change == "append" else first
+                sampled = turn.prompt_ids + turn.output_ids
+                assert expected[: len(sampled)] == sampled
+            else:
+                assert expected == _render_token_ids(messages, tokenizer, tools=tools)
+
+            async with TestClient(TestServer(adapter.app)) as client:
+                response = await client.post("/v1/chat/completions", json=body)
+                assert response.status == 200, await response.text()
+            assert upstream.requests[0]["input_ids"] == expected
+
+    asyncio.run(run())
 
 
 def test_responses_http_roundtrip_trains_original_thinking_and_tools_in_one_sample(tokenizer, scripted_model_parser):
