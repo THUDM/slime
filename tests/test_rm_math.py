@@ -19,6 +19,7 @@ from __future__ import annotations
 import pytest
 
 from slime.rollout.rm_hub.math_utils import (
+    _strip_properly_formatted_commas,
     _strip_string,
     extract_answer,
     extract_boxed_answer,
@@ -228,6 +229,48 @@ def test_grade_answer_verl_returns_false_on_missing_extraction():
 def test_grade_answer_verl_returns_false_on_empty_ground_truth():
     """Empty / falsy ground truth → False at the top guard."""
     assert grade_answer_verl(r"\boxed{42}", "") is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("1,234", "1234"),
+        ("1,234,567", "1234567"),
+        ("1,234,567,890", "1234567890"),
+        ("12,345,678,901", "12345678901"),
+        ("1,234,567,890,123", "1234567890123"),
+        ("1,234,567,890.5", "1234567890.5"),
+        ("(1,234,567,890, 9,876,543,210)", "(1234567890, 9876543210)"),
+        ("(1,2,3)", "(1,2,3)"),
+        ("12,34", "12,34"),
+        ("3,4", "3,4"),
+        ("1,2345", "1,2345"),
+    ],
+)
+def test_strip_properly_formatted_commas(raw, expected):
+    """Strip all thousands-separator commas without consuming adjacent commas
+    or altering tuple/non-thousands commas."""
+    assert _strip_properly_formatted_commas(raw) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "reply,label,expected",
+    [
+        ("1,234,567", "1234567", True),
+        ("1,234,567,890", "1234567890", True),
+        ("$1,234,567,890$", "1234567890", True),
+        ("12,345,678,901", "12345678901", True),
+        ("1,234,567,890,123", "1234567890123", True),
+        ("1234567890", "1,234,567,890", True),
+        ("1,234,567,891", "1234567890", False),
+    ],
+)
+def test_grade_answer_verl_large_numbers_with_thousands_commas(reply, label, expected):
+    """Numbers with three or more thousands commas must grade identically to
+    their comma-free equivalents (both directions)."""
+    assert grade_answer_verl(f"The answer is \\boxed{{{reply}}}.", label) is expected
 
 
 if __name__ == "__main__":
