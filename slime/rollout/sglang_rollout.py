@@ -604,7 +604,11 @@ async def generate_rollout_async(
                 for group in data
             ]
             data = await publish_rollout_async(data, args, rollout_id)
-        output = RolloutFnTrainOutput(samples=data, metrics=metric_gatherer.collect())
+        output = RolloutFnTrainOutput(
+            samples=data,
+            metrics=metric_gatherer.collect(),
+            sample_filter_applied=args.rollout_sample_filter_path is not None,
+        )
     elif args.rollout_sample_filter_path is not None:
         # Preserve the calling thread/context of custom batch hooks.
         output = finalize_rollout_groups(args, rollout_id, data, metric_gatherer.collect(), controller=controller)
