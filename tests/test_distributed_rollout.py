@@ -1167,6 +1167,24 @@ def test_worker_resume_restores_slots_while_an_old_group_is_still_running():
     asyncio.run(exercise())
 
 
+def test_next_observes_the_producer_it_waited_for():
+    from slime.rollout.fully_async_distributed import _GenerationActor
+
+    async def exercise():
+        worker = _GenerationActor.__new__(_GenerationActor)
+        worker.outputs = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        worker.producer = loop.create_future()
+        worker.producer.set_result(None)
+        # Resume replaces the drained producer while _next is suspended in wait().
+        replacement = loop.create_future()
+        loop.call_soon(setattr, worker, "producer", replacement)
+        assert await worker._next() is None
+        assert worker.producer is replacement and not replacement.done()
+
+    asyncio.run(exercise())
+
+
 def test_worker_resume_preserves_a_queued_result_after_the_pool_drains():
     from slime.rollout.fully_async_distributed import _GenerationActor
 
@@ -2416,6 +2434,50 @@ def test_admission_pause_acknowledges_workers_without_waiting_for_responses(
     assert not scheduler.pending and not scheduler.running_workers
     scheduler.resume()
     assert len(scheduler.generate(1, prefetch=2).samples) == 1
+
+
+@pytest.mark.parametrize("pause_again", [False, True])
+def test_late_drain_reply_does_not_stop_a_resumed_worker(scheduler_factory, pause_again):
+    scheduler, submitted, _ = scheduler_factory(1, [1])
+    actor = scheduler.workers[0].actor
+    drained, produced = threading.Event(), threading.Event()
+    release = Future()
+    original_next = actor._next
+    generate = actor._generate_group
+
+    async def delay_first_drain():
+        result = await original_next()
+        if result is None and not drained.is_set():
+            drained.set()
+            await asyncio.wrap_future(release)
+        return result
+
+    async def report_generation(*args):
+        result = await generate(*args)
+        if drained.is_set():
+            produced.set()
+        return result
+
+    actor._next = delay_first_drain
+    actor._generate_group = report_generation
+    first = scheduler.generate(0, prefetch=0)
+    scheduler.pause(drain=False)
+    try:
+        assert drained.wait(5)
+        scheduler.resume()  # Same rollout ID; only the producer changed.
+        with scheduler.condition:
+            assert scheduler.condition.wait_for(lambda: scheduler.configurations[0] == (False, 0), timeout=5)
+        assert produced.wait(5)
+        if pause_again:
+            scheduler.pause(drain=False)
+    finally:
+        release.set_result(None)
+
+    with scheduler.condition:
+        assert scheduler.condition.wait_for(lambda: not scheduler.pending, timeout=5)
+    scheduler.pause()
+    groups = first.samples + [group for group, _ in scheduler.state_dict()["ready"]]
+    assert [group[0].index for group in groups] == list(range(len(submitted)))
 
 
 def test_queue_fetch_finishing_after_pause_preserves_group_without_new_generation(
