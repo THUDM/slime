@@ -137,6 +137,22 @@ def test_reward_full_text_label_resolves_to_letter_via_choices():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "choices,label",
+    [
+        (["5", "-5"], "-5"),
+        (["-5", "5"], "5"),
+        (["CO", "Co"], " Co "),
+    ],
+)
+def test_exact_choice_text_wins_over_an_earlier_normalized_match(choices, label):
+    metadata = {"choices": choices}
+    assert compute_gpqa_reward("Answer: B", label, metadata) == 1.0
+    assert compute_gpqa_reward("Answer: A", label, metadata) == 0.0
+    assert metadata["correct_answer"] == choices[1]
+
+
+@pytest.mark.unit
 def test_reward_text_match_fallback_when_no_letter_extracted():
     """No letter pattern, but the response contains the answer text — the
     fallback at gpqa.py:122-124 matches normalized text containment."""
