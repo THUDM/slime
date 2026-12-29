@@ -1,6 +1,15 @@
 # CREMA / KL 中心化实现计划
 
-调研基准：当前仓库 HEAD `d07f0eb`；论文 [CREMA](https://arxiv.org/pdf/2612.40955)，v1（2026-12-24）。本文是实施计划，尚未实现或测试。
+调研基准：当前仓库 HEAD `d07f0eb`；论文 [CREMA](https://arxiv.org/pdf/2612.40955)，v1（2026-12-24）。本文保留原始实施计划，当前进度和检查点见下方记录。
+
+## 进度与回退检查点（2026-12-29）
+
+- 实现检查点：`db899439562f63fb51003c9b823922f7451c9a09`（提交标题 `Add centered local KL ablation`）；此前基础版本为 `d07f0eb`。需要回退或对照时，使用此完整提交号定位已保存的代码、测试、文档和本计划。
+- 已实现：默认关闭的 `--use-centered-local-kl` 无 baseline 消融，复用 `--kl-loss-coef`，将 detached 的 `A - λ(log Q(a)-log P(a))` 同时用于 sampled score 与 score-centering correction。按开关加载固定 reference；拒绝独立 KL loss、reward KL、TIS、routing replay、非零 entropy、非单位 temperature、top-p 截断和 reference 硬更新。
+- CPU：WSL 环境 `/mnt/d/conda_envs/aii` 中，`tests/test_score_centering.py` 的 150 项分批通过：83 项通过后遇到缺少 `straw` 而停止；随后 118 项非磁盘相关用例通过，剩余 23 项磁盘相关用例使用临时目录中的 `straw-queue 0.1.8` 通过。之前通过的 9 项非磁盘分布式用例加上后两批覆盖全部 150 项。临时依赖位于 `/tmp/slime-centered-kl-test-deps`，并非 conda 环境持久安装。
+- GPU：单张 RTX 5060 Laptop 8 GB；直接调用生产 policy loss 的合成数据 CUDA smoke 中，FP32/BF16、λ=0/0.37 的梯度均与独立 dense oracle 一致；合成线性模型使用固定 reference logprob 连续运行 4 次 Adam 更新，loss 与梯度有限。两次 GPU smoke 为临时脚本，非已提交的自动化测试。
+- 尚未验证：真实 Megatron + SGLang 端到端训练、真实 reference forward 与 rollout 连接、新增局部 KL 路径的多 GPU/CP 训练、学习效果和吞吐。仓库现有 GPU smoke 要求两张 GPU，当前环境只有一张且缺少 Megatron、对应模型和数据；现有 smoke 也未启用新开关。
+- 尚未实现：逐 prefix 的 KL baseline、EMA reference、局部 KL 的 top-p 支持。当前组件不能称为完整 CREMA；现有多随机种子收益实验是评估学习效果的建议，并非已确认的 PR 提交硬性要求。
 
 ## 目标与边界
 
