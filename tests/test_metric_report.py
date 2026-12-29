@@ -36,6 +36,58 @@ from slime.observability.train_metric_utils import (  # noqa: E402
 NUM_GPUS = 0
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("partitions", [[range(4)], [[0, 1], [2, 3]], [[0], [1, 2, 3]]])
+def test_multi_turn_report_matches_global_rollout(monkeypatch, partitions):
+    from argparse import Namespace
+
+    from megatron.core import mpu
+
+    from slime.observability import train_metric_utils as metrics
+
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_rank", lambda: 0, raising=False)
+    monkeypatch.setattr(mpu, "is_pipeline_last_stage", lambda: True, raising=False)
+    monkeypatch.setattr(mpu, "get_data_parallel_world_size", lambda **_: len(partitions), raising=False)
+    monkeypatch.setattr(mpu, "get_data_parallel_src_rank", lambda **_: 0, raising=False)
+    monkeypatch.setattr(mpu, "get_data_parallel_group_gloo", lambda **_: None, raising=False)
+    monkeypatch.setattr(metrics, "compute_rollout_step", lambda *_: 0)
+    reported = {}
+    monkeypatch.setattr(metrics.logging_utils, "log", lambda args, values, **_: reported.update(values))
+
+    contributions = []
+
+    def gather_object(value, output, **_):
+        if output is None:
+            contributions.insert(0, value)
+        else:
+            output[:] = [value, *contributions]
+
+    monkeypatch.setattr(metrics.dist, "gather_object", gather_object)
+    masks = [torch.tensor([1]), torch.tensor([1, 0]), torch.tensor([1, 1, 0, 1]), torch.tensor([1] * 7)]
+    rounds = [1, 1, 5, 3]
+    for rank, indices in reversed(list(enumerate(partitions))):
+        monkeypatch.setattr(metrics.dist, "get_rank", lambda rank=rank: rank)
+        metrics.log_multi_turn_data(
+            0,
+            Namespace(rollout_max_response_len=4),
+            {"loss_masks": [masks[i] for i in indices], "round_number": [rounds[i] for i in indices]},
+        )
+
+    assert reported == {
+        "multi_turn/raw_response_length/response_length_mean": 3.5,
+        "multi_turn/raw_response_length/response_length_max": 7,
+        "multi_turn/raw_response_length/response_length_min": 1,
+        "multi_turn/raw_response_length/response_length_clip_ratio": 0.5,
+        "multi_turn/wo_obs_response_length/response_length_mean": 3,
+        "multi_turn/wo_obs_response_length/response_length_max": 7,
+        "multi_turn/wo_obs_response_length/response_length_min": 1,
+        "multi_turn/multi_turn_metric/round_number_mean": 2.5,
+        "multi_turn/multi_turn_metric/round_number_max": 5,
+        "multi_turn/multi_turn_metric/round_number_min": 1,
+        "rollout/step": 0,
+    }
+
+
 def test_truncation_fraction_is_reported_once_for_all_rollout_sources(monkeypatch):
     from types import SimpleNamespace
 
