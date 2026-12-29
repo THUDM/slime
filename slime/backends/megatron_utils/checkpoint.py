@@ -96,11 +96,36 @@ logger = logging.getLogger(__name__)
 __all__ = ["save_checkpoint"]
 
 
-def _load_supports_restore_training_state():
+def _megatron_load_policy(args, optimizer) -> dict:
+    """Keyword arguments that make Megatron's ``load_checkpoint`` follow ``args`` for this load.
+
+    slime decides each load through ``args``: ``MegatronTrainRayActor.load_other_checkpoint`` swaps
+    ``load`` / ``no_load_optim`` / ``no_load_rng`` / ``finetune`` / ``ckpt_step`` for the reference model, the
+    OPD teacher and disk weight updates, and stateless Adam turns off optimizer loading. Megatron core 0.22
+    (NVIDIA/Megatron-LM#8558) no longer reads these from ``args``: unless they are passed as keywords it takes
+    them from the run config built in ``initialize.init``, i.e. the actor's startup ``--load``, so those loads
+    would silently read the actor's checkpoint. Older Megatron reads ``args`` itself and only takes
+    ``restore_training_state`` (ae76c60e6), so each keyword is passed only where the signature has it.
+    """
     try:
-        return "restore_training_state" in inspect.signature(_load_checkpoint_megatron).parameters
+        parameters = inspect.signature(_load_checkpoint_megatron).parameters
     except (TypeError, ValueError):
-        return False
+        return {}
+    policy = {}
+    if "restore_training_state" in parameters:
+        # Optimizer, scheduler and data progress are restored only for a load that has an optimizer.
+        policy["restore_training_state"] = optimizer is not None
+    if "load_dir" in parameters:
+        policy.update(
+            load_dir=args.load,
+            finetune=args.finetune,
+            load_optim=not args.no_load_optim,
+            load_rng=not args.no_load_rng,
+            # Passed even when None: None lets the directory's tracker pick the iteration, while an omitted
+            # ckpt_step would apply the actor's --ckpt-step from the run config to a reference / teacher load.
+            ckpt_step=getattr(args, "ckpt_step", None),
+        )
+    return {key: value for key, value in policy.items() if key in parameters}
 
 
 def _async_writer_class(async_strategy):
@@ -170,8 +195,7 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
             opt_param_scheduler=opt_param_scheduler,
             checkpointing_context=checkpointing_context,
             skip_load_to_model_and_opt=False,
-            # Megatron ae76c60e6 only restores optimizer / scheduler / data progress on request.
-            **({"restore_training_state": optimizer is not None} if _load_supports_restore_training_state() else {}),
+            **_megatron_load_policy(args, optimizer),
         )
         if getattr(args, "ckpt_step", None) is not None and not args.finetune and result[0] != args.ckpt_step:
             raise ValueError(
