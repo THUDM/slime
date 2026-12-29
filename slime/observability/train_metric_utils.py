@@ -33,7 +33,7 @@ def reduce_train_step_metrics(
            CP-inflated by ``cp_size`` because every CP rank computes the same
            num_tokens off the FULL (not chunked) masks; the
            ``cp_factor = cp_size`` multiplier cancels that inflation, leaving
-           the genuine per-token average.
+           the genuine per-token average. A globally empty step uses divisor 1.
          - per-rollout-mean: divisor = constant ``step_global_batch_size`` from
            the rollout side, never all-reduced, so no CP inflation to cancel
            and ``cp_factor = 1``.
@@ -51,7 +51,7 @@ def reduce_train_step_metrics(
     values = values.tolist()
 
     if calculate_per_token_loss:
-        num_samples_or_tokens = values[0]
+        num_samples_or_tokens = max(values[0], 1)
         cp_factor = cp_size
     else:
         num_samples_or_tokens = step_global_batch_size
