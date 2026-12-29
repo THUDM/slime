@@ -46,7 +46,9 @@ def start_epd_server_groups(
         group = placement.create(group_config, router_ip, router_port)
         handles, port_cursors = group.start_engines(port_cursors)
         if handles:
-            ray.get(handles)
+            from slime.utils.retry import wait_for_engine_init
+
+            wait_for_engine_init(handles, [group])
         urls = ray.get([engine.get_url.remote() for engine in group.engines])
         encoder_urls.extend(url for url in urls if url is not None)
         server_groups.append(group)

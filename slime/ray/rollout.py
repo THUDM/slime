@@ -131,7 +131,9 @@ class RolloutManager:
         logger.info(f"import {self.args.eval_function_path} as eval_generate_rollout function.")
 
         if rollout_init_handles:
-            ray.get(rollout_init_handles)
+            from slime.utils.retry import wait_for_engine_init
+
+            wait_for_engine_init(rollout_init_handles, self.servers.values())
 
         init_tracking(args, primary=False)
         self.rollout_engine_lock = (

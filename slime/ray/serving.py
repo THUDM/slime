@@ -67,7 +67,9 @@ class ServingCluster:
                 self.router_processes = [
                     process for process in multiprocessing.active_children() if process.pid not in existing_children
                 ]
-            ray.get(handles)
+            from slime.utils.retry import wait_for_engine_init
+
+            wait_for_engine_init(handles, self.servers.values())
             self.lock = Lock.options(num_cpus=0, num_gpus=0).remote()
         except BaseException:
             try:
