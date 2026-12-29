@@ -13,12 +13,13 @@ text-only prompt before any prompt carrying an image.
 
 from __future__ import annotations
 
+import json
 import sys
 import types
 
 import pytest
 
-from slime.utils.data import filter_long_prompt
+from slime.utils.data import Dataset, filter_long_prompt
 from slime.utils.types import Sample
 
 
@@ -110,6 +111,33 @@ def test_no_processor_path_still_preserves_order():
     kept = filter_long_prompt(samples, _Tokenizer(), None, max_length=100)
 
     assert [s.prompt for s in kept] == ["p0:5", "p2:5"]
+
+
+@pytest.mark.unit
+def test_dataset_filters_mixed_rows_with_nullable_tools(tmp_path):
+    tools = [{"type": "function", "function": {"name": "lookup"}}]
+    rows = [
+        {"text": "p0:5", "tools": tools},
+        {"text": "p1:5", "tools": None},
+        {"text": "p2:5"},
+        {"text": "p3:5", "tools": []},
+        {"text": "p4:500", "tools": json.dumps(tools)},
+    ]
+    path = tmp_path / "prompts.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    template_tools = []
+
+    class ChatTokenizer(_Tokenizer):
+        def apply_chat_template(self, messages, *, tools, **kwargs):
+            template_tools.append(tools)
+            return messages[0]["content"]
+
+    dataset = Dataset(str(path), ChatTokenizer(), None, max_length=100, tool_key="tools", apply_chat_template=True)
+
+    assert template_tools == [tools, None, None, [], tools]
+    assert [s.prompt for s in dataset] == ["p0:5", "p1:5", "p2:5", "p3:5"]
+    assert [s.metadata for s in dataset] == [{"tools": tools}, {}, {}, {"tools": []}]
 
 
 if __name__ == "__main__":
