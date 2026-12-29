@@ -25,6 +25,19 @@ During the development of slime, it is often necessary to check if the model's p
 2.  **Second Training Step**
     1.  For integrated training and inference, check if the second step can be loaded correctly and whether it results in an Out of Memory (OOM) error.
 
+### Comparing rollout and training entropy
+
+When the actor recomputes rollout-batch entropy with `--use-rollout-entropy`,
+`rollout/entropy` averages the response-token values present in that batch,
+including positions with a zero `loss_mask`. The policy-loss forward pass reports
+`train/entropy_loss` using the training reduction, which applies the loss mask.
+
+For one response with token entropies of `[0.2, 2.0, 2.0]` and a mask of
+`[1, 0, 0]`, the rollout average is `1.4` and the masked training average is
+`0.2`. This single-rank example uses identical token entropies on both sides.
+When investigating a real gap, check the token positions, masks, and the
+forward pass used to compute each metric.
+
 ## Separate Debugging for Training and Inference
 
 slime supports debugging the training and inference parts separately, which allows for the following:

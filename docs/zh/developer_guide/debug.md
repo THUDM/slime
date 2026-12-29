@@ -23,6 +23,17 @@
 2. 训练第二步
    1. 对于训推一体，查看是否能正确加载第二步，是否会 OOM；
 
+### 对比 rollout 和训练的熵指标
+
+当 actor 用 `--use-rollout-entropy` 重算 rollout 批次的熵时，`rollout/entropy`
+对批次中的响应 token 熵取均值，包括 `loss_mask` 为 `0` 的位置。
+`train/entropy_loss` 来自策略损失的前向计算，使用训练侧的聚合方式并应用 loss mask。
+
+以单进程中的一条响应为例，三个 token 的熵是 `[0.2, 2.0, 2.0]`，mask 为
+`[1, 0, 0]`。rollout 均值为 `1.4`，应用 mask 后的训练均值为 `0.2`。
+这个例子的两侧使用相同的 token 熵。排查实际差距时，先核对两侧用到的 token 位置、
+mask 和计算指标的前向过程。
+
 ## 训练推理单独 debug
 
 slime 支持将训练部分和推理部分分开进行调试，从而实现：
