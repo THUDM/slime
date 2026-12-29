@@ -34,7 +34,12 @@ from argparse import Namespace
 from typing import Any
 
 from slime.observability.trace_utils import build_sglang_meta_trace_attrs, trace_span
-from slime.rollout.sglang_rollout import GenerateState, _prepare_prompt_ids
+from slime.rollout.sglang_rollout import (
+    GenerateState,
+    _prepare_prompt_ids,
+    _request_routed_experts,
+    _restore_routing_offset,
+)
 from slime.rollout.streaming_utils import SGLangStreamAccumulator
 from slime.utils import http_utils
 from slime.utils.processing_utils import encode_image_for_rollout_engine
@@ -82,7 +87,7 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
         "stream": True,
     }
     if args.use_rollout_routing_replay:
-        payload["return_routed_experts"] = True
+        _request_routed_experts(payload, sample)
 
     images = sample.multimodal_inputs.get("images") if sample.multimodal_inputs else None
     if images:
@@ -136,6 +141,9 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
                         logger.warning("sglang_streaming: skipping non-JSON chunk: %r", data_str[:120])
                         continue
 
+                    meta_info = chunk.get("meta_info") or {}
+                    if meta_info.get("routed_experts") is not None:
+                        _restore_routing_offset(payload, meta_info)
                     update = stream.add(chunk)
                     last_meta_info = update.meta_info
 

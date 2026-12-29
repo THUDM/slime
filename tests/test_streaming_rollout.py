@@ -312,6 +312,82 @@ def test_generate_streaming_handles_encoded_terminal_metadata(monkeypatch, incre
     assert result.rollout_routed_experts.tolist() == [[[101]], [[102]], [[103]]]
 
 
+def _aborted_r3_sample():
+    sample = Sample(prompt="hello", tokens=[1, 2], status=Sample.Status.ABORTED)
+    sample.append_response_tokens(
+        _streaming_args(),
+        tokens=[11, 12],
+        log_probs=[-0.1, -0.2],
+        text="ab",
+        meta_info={"routed_experts": _b64_int32([1, 2, 3])},
+    )
+    return sample
+
+
+@pytest.mark.parametrize("incremental", [True, False], ids=["incremental", "cumulative"])
+@pytest.mark.parametrize("echo_start", [True, False], ids=["echo", "no-echo"])
+def test_streaming_r3_resume_preserves_routes(monkeypatch, incremental, echo_start):
+    args = _streaming_args()
+    args.use_rollout_routing_replay = True
+    args.sglang_incremental_streaming_output = incremental
+    sample = _aborted_r3_sample()
+
+    def stream(method, url, json, headers):
+        # A different policy would route the same prefix to different experts.
+        start = json.get("routed_experts_start_len", 0)
+        routes = {"routed_experts": _b64_int32([7, 7, 7, 7, 8][start:])}
+        if echo_start:
+            routes["routed_experts_start_len"] = start
+        pairs = [[-0.3, 13, None], [-0.4, 14, None]]
+        first = _chunk("c", pairs[:1], 1)
+        last = _chunk(
+            "d" if incremental else "cd",
+            pairs[1:] if incremental else pairs,
+            2,
+            finish_reason={"type": "stop"},
+            **routes,
+        )
+        expected = {"return_routed_experts": True, "input_ids": [1, 2, 11, 12]}
+        return _http_stream(first, last, expected_payload=expected)(method, url, json, headers)
+
+    _patch_streaming(monkeypatch, _generation_state(), stream)
+    monkeypatch.setattr(streaming, "_prepare_prompt_ids", sglang_rollout._prepare_prompt_ids)
+    result = asyncio.run(streaming.generate_streaming(args, sample, {"max_new_tokens": 4}))
+    assert result.materialize_rollout_routed_experts().flatten().tolist() == [1, 2, 3, 7, 8]
+    assert result.status == Sample.Status.COMPLETED
+    assert result.rollout_log_probs == [-0.1, -0.2, -0.3, -0.4]
+    assert result.response == "abcd"
+    assert result.tokens == [1, 2, 11, 12, 13, 14]
+
+
+@pytest.mark.parametrize(
+    "routes, error",
+    [
+        ({"routed_experts_start_len": 0, "routed_experts": _b64_int32([7] * 4)}, "differs from request"),
+        ({"routed_experts": _b64_int32([7] * 4)}, "element count"),
+    ],
+)
+def test_streaming_r3_resume_rejects_full_prefix(monkeypatch, routes, error):
+    args = _streaming_args()
+    args.use_rollout_routing_replay = True
+    sample = _aborted_r3_sample()
+    last = _chunk("c", [[-0.3, 13, None]], 1, finish_reason={"type": "stop"}, **routes)
+    _patch_streaming(monkeypatch, _generation_state(), _http_stream(last))
+    with pytest.raises(ValueError, match=error):
+        asyncio.run(streaming.generate_streaming(args, sample, {"max_new_tokens": 3}))
+    assert sample.materialize_rollout_routed_experts().flatten().tolist() == [1, 2, 3]
+
+
+def test_streaming_r3_resume_rejects_missing_routes_before_request(monkeypatch):
+    args = _streaming_args()
+    args.use_rollout_routing_replay = True
+    sample = _aborted_r3_sample()
+    sample.rollout_routed_experts = None
+    _patch_streaming(monkeypatch, _generation_state(), lambda *a, **kw: pytest.fail("unexpected request"))
+    with pytest.raises(ValueError, match="has 0 routes, expected 3"):
+        asyncio.run(streaming.generate_streaming(args, sample, {"max_new_tokens": 3}))
+
+
 def test_streaming_generator_fails_closed_on_unexpected_eof(monkeypatch):
     stream = _http_stream(_chunk("a", [[-0.1, 11, None]], 1))
     _patch_streaming(monkeypatch, _generation_state(), stream)
