@@ -21,7 +21,7 @@ from slime.observability.rollout_data_utils import (
     validate_rollout_routed_experts_for_replay,
 )
 from slime.utils.data import get_source
-from slime.utils.dp_schedule import build_dp_schedule
+from slime.utils.dp_schedule import build_dp_schedule, compute_padding_plan
 from slime.utils.misc import Box, load_function
 from slime.utils.types import Sample
 
@@ -442,14 +442,115 @@ class BatchBuilder:
 
         return train_data
 
+    def _padding_value(self, key, ref_val):
+        import torch
+
+        if key == "tokens":
+            if isinstance(ref_val, torch.Tensor):
+                return torch.zeros(2, dtype=ref_val.dtype)
+            return [0, 0]
+        if key == "response_lengths":
+            return 1
+        if key == "loss_masks":
+            if isinstance(ref_val, torch.Tensor):
+                return torch.zeros(1, dtype=ref_val.dtype)
+            return [0]
+        if key == "rollout_log_probs":
+            if isinstance(ref_val, torch.Tensor):
+                return torch.zeros(1, dtype=ref_val.dtype)
+            return [0.0] if ref_val is not None else None
+        if key == "multimodal_train_inputs":
+            return None
+        if key == "rollout_routed_experts":
+            if ref_val is None:
+                return None
+            if isinstance(ref_val, torch.Tensor):
+                return torch.zeros((1, *ref_val.shape[1:]), dtype=ref_val.dtype)
+            return None
+        if key in ("rollout_top_p_log_probs", "rollout_topk_token_ids", "rollout_topk_log_probs"):
+            if ref_val is None:
+                return None
+            if isinstance(ref_val, torch.Tensor):
+                return torch.zeros((1, *ref_val.shape[1:]), dtype=ref_val.dtype)
+            return None
+        if key in ("rollout_top_p_token_ids", "rollout_top_p_token_offsets"):
+            if isinstance(ref_val, torch.Tensor):
+                return torch.zeros(1, dtype=ref_val.dtype)
+            return [0]
+        if key == "teacher_log_probs":
+            if isinstance(ref_val, torch.Tensor):
+                return torch.zeros(1, dtype=ref_val.dtype)
+            return [0.0] if ref_val is not None else None
+        if key == "total_lengths":
+            return 2
+        if key == "source_names":
+            return "padding"
+        if key == "prompt":
+            return ""
+        if key in (
+            "rollout_mask_sums",
+            "rollout_ids",
+            "sample_indices",
+            "rewards",
+            "raw_reward",
+            "truncated",
+            "round_number",
+        ):
+            return ref_val
+        return None
+
+    def _append_padding_samples(self, data, specs):
+        """Append zero-loss padding samples planned by dp_schedule."""
+        added = set()
+        keys = list(data.keys())
+        base_rollout_ids = list(data["rollout_ids"])
+        for _step_i, pad, attach_rid in specs:
+            ref_idx = next(i for i, rid in enumerate(base_rollout_ids) if rid == attach_rid)
+            for _ in range(pad):
+                pos = len(data["rollout_ids"])
+                added.add(pos)
+                for key in keys:
+                    vals = data[key]
+                    if vals is None:
+                        continue
+                    vals.append(self._padding_value(key, vals[ref_idx]))
+        return added
+
     def split_by_dp(self, data):
         """Build a schedule over one immutable conversion, without per-rank writes."""
         transport = self.args.rollout_data_transport
+        padding_positions = set()
         if transport == "straw":
             # Scheduling needs lengths and rollout identity only. In particular,
             # replay must not read the full token or R3 payload on the manager.
+            if not isinstance(data, DiskPayloadRef):
+                total_lengths = data.get("total_lengths")
+                if total_lengths is None:
+                    total_lengths = [len(tokens) for tokens in data["tokens"]]
+                specs = compute_padding_plan(
+                    self.args,
+                    self.train_parallel_config,
+                    total_lengths,
+                    global_batch_size=self.args.global_batch_size,
+                    rollout_indices=data["rollout_ids"],
+                )
+                if specs:
+                    padding_positions = self._append_padding_samples(data, specs)
             reference = data if isinstance(data, DiskPayloadRef) else self.publish_converted(data)
             data = reference.load(selection={"total_lengths": None, "rollout_ids": None})
+        else:
+            total_lengths = data.get("total_lengths")
+            if total_lengths is None:
+                total_lengths = [len(tokens) for tokens in data["tokens"]]
+            specs = compute_padding_plan(
+                self.args,
+                self.train_parallel_config,
+                total_lengths,
+                global_batch_size=self.args.global_batch_size,
+                rollout_indices=data["rollout_ids"],
+            )
+            if specs:
+                padding_positions = self._append_padding_samples(data, specs)
         total_lengths = data.get("total_lengths")
         if total_lengths is None:
             total_lengths = [len(tokens) for tokens in data["tokens"]]
@@ -460,6 +561,7 @@ class BatchBuilder:
             total_lengths,
             global_batch_size=self.args.global_batch_size,
             rollout_indices=data["rollout_ids"],
+            padding_sample_positions=padding_positions,
         )
         fields = [
             "tokens",

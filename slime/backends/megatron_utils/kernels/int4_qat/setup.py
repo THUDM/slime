@@ -1,7 +1,8 @@
 import os
+
+import torch
 from setuptools import setup
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
-import torch
 
 # A ROCm PyTorch build makes CUDAExtension hipify the sources and call hipcc,
 # which rejects the nvcc-only flags below. The gfx target is passed through
@@ -37,14 +38,14 @@ setup(
             extra_compile_args={
                 "cxx": [
                     "-O3",
-                    "-std=c++17",
+                    "-std=c++20",
                 ],
                 "nvcc": (
-                    ["-O3", "-std=c++17"]
+                    ["-O3", "-std=c++20"]
                     if IS_ROCM
                     else [
                         "-O3",
-                        "-std=c++17",
+                        "-std=c++20",
                         "--expt-relaxed-constexpr",
                         "-Xcompiler",
                         "-fPIC",

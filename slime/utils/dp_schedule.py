@@ -79,6 +79,71 @@ def _pack_step_into_mbs(
     return [list(range(i, min(i + micro_batch_size, n))) for i in range(0, n, micro_batch_size)]
 
 
+def compute_padding_plan(
+    args: Any,
+    train_parallel_config: dict,
+    total_lengths: list[int],
+    *,
+    global_batch_size: int,
+    rollout_indices: list[int],
+) -> list[tuple[int, int, int]]:
+    """Plan zero-loss padding samples needed to align fan-out steps.
+
+    Fan-out (e.g. compacted coding-agent rollouts) can emit an arbitrary number
+    of samples per step, so packing/splitting may be unable to reach a
+    micro-batch count divisible by ``align_to`` (for example 14 samples with
+    ``dp_size=4`` cannot be split into 16 micro-batches).  This returns
+    ``(step_index, padding_count, attach_rollout_id)`` entries; callers append
+    that many zero-loss padding samples attached to the last rollout of each
+    step before calling :func:`build_dp_schedule` with
+    ``padding_sample_positions``.
+    """
+    dp_size = train_parallel_config["dp_size"]
+    if any(key not in train_parallel_config for key in ("cp_size", "vpp_size", "microbatch_group_size_per_vp_stage")):
+        return []
+    cp_size = train_parallel_config["cp_size"]
+    vpp_size = train_parallel_config["vpp_size"]
+    mb_group = train_parallel_config["microbatch_group_size_per_vp_stage"]
+    align_to = dp_size * (mb_group if vpp_size > 1 else 1)
+    max_per_bin = None
+    if args.use_dynamic_batch_size:
+        assert args.max_tokens_per_gpu is not None
+        max_per_bin = args.max_tokens_per_gpu * cp_size
+
+    rollout_id_to_samples: dict[int, list[int]] = {}
+    for sample_pos, rid in enumerate(rollout_indices):
+        rollout_id_to_samples.setdefault(rid, []).append(sample_pos)
+    rollout_ids = list(rollout_id_to_samples.keys())
+    num_steps = len(rollout_ids) // global_batch_size
+    specs: list[tuple[int, int, int]] = []
+    for step_i in range(num_steps):
+        step_rollouts = rollout_ids[step_i * global_batch_size : (step_i + 1) * global_batch_size]
+        sample_indices = [pos for rid in step_rollouts for pos in rollout_id_to_samples[rid]]
+        step_lengths = [total_lengths[i] for i in sample_indices]
+        step_mbs = _pack_step_into_mbs(
+            step_lengths,
+            args=args,
+            use_dynamic_batch_size=args.use_dynamic_batch_size,
+            max_per_bin=max_per_bin,
+            micro_batch_size=getattr(args, "micro_batch_size", None),
+            balance_by_flops=args.balance_by_flops,
+        )
+        k = len(step_mbs)
+        target_k = max(((k + align_to - 1) // align_to) * align_to, align_to)
+        if target_k == k:
+            continue
+        if args.use_dynamic_batch_size:
+            # Splitting multi-sample bins can reach at most one bin per sample.
+            if target_k <= len(sample_indices):
+                continue
+            pad = target_k - k
+        else:
+            pad = target_k - k
+        if pad:
+            specs.append((step_i, pad, step_rollouts[-1]))
+    return specs
+
+
 def build_dp_schedule(
     args: Any,
     train_parallel_config: dict,
@@ -86,6 +151,7 @@ def build_dp_schedule(
     *,
     global_batch_size: int,
     rollout_indices: list[int],
+    padding_sample_positions: set[int] | None = None,
 ) -> tuple[list[list[int]], list[list[list[int]]], list[int], list[int]]:
     """Compute the per-rank DP partition and micro-batch schedule.
 
@@ -103,6 +169,9 @@ def build_dp_schedule(
             samples don't fit are dropped.
         rollout_indices: rollout id for each sample (``samples[i].index``).
             Samples sharing the same id are kept together in one step.
+        padding_sample_positions: optional global sample positions of zero-loss
+            padding samples appended for DP micro-batch alignment. Padding
+            samples bypass token packing and each occupies its own micro-batch.
 
     Returns:
         ``(partitions, micro_batch_indices, num_microbatches, global_batch_sizes)``.
@@ -155,14 +224,30 @@ def build_dp_schedule(
 
         # 1. Pack samples in this step into mbs with one global pass.
         # ``step_mbs`` indices are LOCAL into ``sample_indices``.
-        step_mbs = _pack_step_into_mbs(
-            step_lengths,
-            args=args,
-            use_dynamic_batch_size=args.use_dynamic_batch_size,
-            max_per_bin=max_per_bin,
-            micro_batch_size=getattr(args, "micro_batch_size", None),
-            balance_by_flops=args.balance_by_flops,
-        )
+        padding_positions = padding_sample_positions or ()
+        pad_local = [i for i, pos in enumerate(sample_indices) if pos in padding_positions]
+        if pad_local:
+            real_local = [i for i, pos in enumerate(sample_indices) if pos not in padding_positions]
+            real_lengths = [step_lengths[i] for i in real_local]
+            real_mbs = _pack_step_into_mbs(
+                real_lengths,
+                args=args,
+                use_dynamic_batch_size=args.use_dynamic_batch_size,
+                max_per_bin=max_per_bin,
+                micro_batch_size=getattr(args, "micro_batch_size", None),
+                balance_by_flops=args.balance_by_flops,
+            )
+            step_mbs = [[real_local[li] for li in mbs] for mbs in real_mbs]
+            step_mbs.extend([[p] for p in pad_local])
+        else:
+            step_mbs = _pack_step_into_mbs(
+                step_lengths,
+                args=args,
+                use_dynamic_batch_size=args.use_dynamic_batch_size,
+                max_per_bin=max_per_bin,
+                micro_batch_size=getattr(args, "micro_batch_size", None),
+                balance_by_flops=args.balance_by_flops,
+            )
 
         # 2. Align mbs count to a multiple of ``align_to``.
         target_K = max(((len(step_mbs) + align_to - 1) // align_to) * align_to, align_to)

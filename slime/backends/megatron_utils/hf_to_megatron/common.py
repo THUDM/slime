@@ -162,12 +162,15 @@ def load_model_hf_weights(
     path: str | Path,
     config,
     get_hf_tensor: Callable[[str, SafetensorReader, object], torch.Tensor],
+    name_filter: Callable[[str], bool] | None = None,
 ) -> None:
     from slime.backends.megatron_utils.update_weight.common import named_params_and_buffers
 
     reader = SafetensorReader(path)
     with torch.no_grad():
         for name, parameter in named_params_and_buffers(args, model):
+            if name_filter is not None and not name_filter(name):
+                continue
             # Router._load_from_state_dict normally restores this buffer to
             # FP32 before copying. Direct HF loading bypasses that hook; a
             # model-wide BF16 cast must not quantize the routing correction.
