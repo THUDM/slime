@@ -92,6 +92,27 @@ def score_centering_request(args, sampling_params):
 
 
 def validate_score_centering_args(args):
+    local_kl = getattr(args, "use_centered_local_kl", False)
+    if local_kl:
+        if not getattr(args, "use_score_centering", False):
+            raise ValueError("--use-centered-local-kl requires --use-score-centering.")
+        if getattr(args, "use_kl_loss", False) or getattr(args, "kl_coef", 0) != 0:
+            raise ValueError("Centered local KL cannot be combined with --use-kl-loss or reward KL (--kl-coef).")
+        coef = getattr(args, "kl_loss_coef", 0)
+        if not math.isfinite(coef) or coef < 0:
+            raise ValueError("--kl-loss-coef must be finite and nonnegative for centered local KL.")
+        if args.rollout_temperature != 1 or args.rollout_top_p != 1:
+            raise ValueError("Centered local KL requires --rollout-temperature 1 and --rollout-top-p 1.")
+        if getattr(args, "use_tis", False):
+            raise ValueError("Centered local KL does not support --use-tis.")
+        if getattr(args, "use_routing_replay", False) or getattr(args, "use_rollout_routing_replay", False):
+            raise ValueError("Centered local KL does not support routing replay.")
+        if getattr(args, "entropy_coef", 0) != 0:
+            raise ValueError("Centered local KL requires --entropy-coef 0.")
+        if not getattr(args, "compute_advantages_and_returns", True):
+            raise ValueError("Centered local KL requires advantage and reference logprob computation.")
+        if getattr(args, "ref_update_interval", None) is not None:
+            raise ValueError("Centered local KL currently requires a fixed reference model.")
     if not getattr(args, "use_score_centering", False):
         return
     get_pg_loss_type(args)

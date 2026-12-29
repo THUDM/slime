@@ -290,6 +290,29 @@ Top-p probabilities stay on CPU with replay IDs/offsets and support partial roll
 
 Sampler heads survive partial-rollout continuation, masked tool tokens, DP partitioning, microbatch selection, TP and both CP layouts. With the R3 spill hook, they share its file lifetime. Logged metrics include `sc_correction`, `sc_sampler_head_mass`, `sc_train_head_mass` and `sc_importance_weight`.
 
+#### Centered local KL without a baseline
+
+For the fixed-reference ablation, add the following to a score-centering launch
+with a valid Megatron reference checkpoint:
+
+```bash
+--use-score-centering --use-centered-local-kl \
+--ref-load /path/to/reference-checkpoint --kl-loss-coef 0.01 \
+--rollout-temperature 1 --rollout-top-p 1
+```
+
+The sampled coefficient is detached as
+`A - kl_loss_coef * (log Q(a|h) - log P(a|h))` and multiplies both the
+sampled score and its score-centering correction. The sampler head uses the
+existing top-k tail approximation. This is the no-baseline ablation, not the
+full CREMA objective: there is no per-prefix KL baseline or EMA reference.
+The reference remains fixed. This mode requires REINFORCE, a zero reward KL
+coefficient, zero entropy coefficient, and does not support TIS, routing
+replay, top-p truncation, or the separate `--use-kl-loss` penalty. The
+`centered_local_kl_delta` and `centered_local_kl_coefficient` metrics report
+masked means of the sampled log-ratio and the detached score coefficient.
+A sampled log-ratio need not be nonnegative and is not a full-vocabulary KL.
+
 ### Advanced Megatron Configuration (--megatron-config-path)
 
 For PPO workflows, you can use `--megatron-config-path` with a YAML file to override Megatron arguments separately for actor and critic. Common use cases include setting a different critic `lr`, or giving actor and critic different `load` / `save` paths.
