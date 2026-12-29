@@ -19,7 +19,7 @@ from slime.backends.sglang_utils.runtime import (
 from slime.backends.sglang_utils.server_control import register_worker, unregister_worker
 from slime.ray.ray_actor import RayActor
 from slime.utils import accelerator
-from slime.utils.http_utils import get_host_info
+from slime.utils.http_utils import bearer_auth_headers, get_host_info
 from slime.utils.model_config import sglang_model_config_overrides
 
 logger = logging.getLogger(__name__)
@@ -111,7 +111,7 @@ def _prepare_server_stdin():
 def _wait_server_healthy(base_url, api_key, is_process_alive):
     headers = {
         "Content-Type": "application/json; charset=utf-8",
-        "Authorization": f"Bearer {api_key}",
+        **bearer_auth_headers(api_key),
     }
 
     with requests.Session() as session:
@@ -200,7 +200,7 @@ class SGLangEngine(RayActor):
             self._init_normal(server_args_dict)
 
     def _init_external(self, expect_server_args, external_engine_need_check_fields):
-        logger.info(f"Use external SGLang engine (rank={self.rank}, expect_server_args={expect_server_args})")
+        logger.info(f"Use external SGLang engine (rank={self.rank})")
 
         def _sanity_check_server_args(actual_server_args, expect_server_args):
             for name in external_engine_need_check_fields:
@@ -210,7 +210,9 @@ class SGLangEngine(RayActor):
                     actual_value == expect_value
                 ), f"{name=} {expect_value=} {actual_value=} {expect_server_args=} {actual_server_args=}"
 
-        actual_server_args = get_server_info(f"http://{self.server_host}:{self.server_port}")
+        actual_server_args = get_server_info(
+            f"http://{self.server_host}:{self.server_port}", api_key=expect_server_args.get("api_key")
+        )
         _sanity_check_server_args(actual_server_args, expect_server_args)
         self._register_to_router(expect_server_args)
 
