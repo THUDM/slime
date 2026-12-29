@@ -44,7 +44,11 @@ async def remote_rm(args, sample: Sample, max_retries: int = 10):
                 resp.raise_for_status()
                 return await resp.json()
         except Exception as e:
-            if attempt + 1 >= max_retries:
+            # Match http_utils._post: only retry 408 and 429 among client errors.
+            permanent_client_error = (
+                isinstance(e, aiohttp.ClientResponseError) and 400 <= e.status < 500 and e.status not in (408, 429)
+            )
+            if permanent_client_error or attempt + 1 >= max_retries:
                 logger.warning(f"remote_rm failed after {attempt + 1} attempts: {e}")
                 raise
             backoff = min(2**attempt, 30) + random.random()
