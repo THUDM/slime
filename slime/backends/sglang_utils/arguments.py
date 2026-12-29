@@ -236,4 +236,15 @@ def sglang_parse_args():
     parser.set_defaults(sglang_tensor_parallel_size=sglang_tp_size)
 
     args, _ = parser.parse_known_args()
+
+    # Record the sglang options whose CLI value differs from its argparse
+    # default. SGLang may recompute some of these server-side (e.g.
+    # max_total_tokens is derived from free memory); the engine startup path
+    # uses this set to surface such overrides instead of silently dropping
+    # the user's value.
+    args.sglang_explicit_cli_args = {
+        action.dest
+        for action in parser._actions
+        if action.dest and hasattr(args, action.dest) and getattr(args, action.dest) != action.default
+    }
     return args
