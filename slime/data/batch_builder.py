@@ -428,7 +428,7 @@ class BatchBuilder:
                 )
             train_data["rollout_routed_experts"] = routed_experts
 
-        if samples[0].train_metadata is not None:
+        if any(sample.train_metadata is not None for sample in samples):
             train_data["metadata"] = [sample.train_metadata for sample in samples]
 
         if any(sample.multimodal_train_inputs is not None for sample in samples):
@@ -479,6 +479,7 @@ class BatchBuilder:
             "rollout_top_p_token_offsets",
             "rollout_top_p_log_probs",
             "rollout_routed_experts",
+            "metadata",
             "source_names",
             "prompt",
             "teacher_log_probs",

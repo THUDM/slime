@@ -1089,6 +1089,11 @@ jobs:
             },
             {
               "num_gpus": 0,
+              "straw": true,
+              "test_file": "test_train_metadata.py"
+            },
+            {
+              "num_gpus": 0,
               "test_file": "test_filter_long_prompt.py"
             },
             {
