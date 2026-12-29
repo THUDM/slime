@@ -59,6 +59,13 @@ def available_memory():
         "used_GB": _byte_to_gb(total - free),
         "allocated_GB": _byte_to_gb(accelerator.memory_allocated(device)),
         "reserved_GB": _byte_to_gb(accelerator.memory_reserved(device)),
+        # Memory held outside the torch caching allocator (NCCL/HCCL
+        # buffers, kernel/communication workspaces, driver/OS
+        # reservations). torch stats under-report device usage by
+        # exactly this amount and empty_cache() cannot reclaim it;
+        # surfacing it turns OOM triage from arithmetic into a
+        # one-glance read.
+        "non_torch_GB": _byte_to_gb(total - free - accelerator.memory_reserved(device)),
         "host_total_GB": _byte_to_gb(vm.total),
         "host_available_GB": _byte_to_gb(vm.available),
         "host_used_GB": _byte_to_gb(vm.used),
