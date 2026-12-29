@@ -834,6 +834,39 @@ def test_2_10_cross_leaf_dedup():
     print("PASS 2.10")
 
 
+def test_realign_does_not_claim_shared_response():
+    """Only a sibling that preserves the sampled response can train it."""
+    u, a = usr_msg("u"), asst_msg("call")
+    prompt = render_prompt([u])
+    response = render_response("call")
+    logprobs = [-0.2, -0.3]
+    for order in (("drift", "clean"), ("clean", "drift")):
+        mgr = TrajectoryManager()
+        sid = "realign-" + order[0]
+        shared = turn(prompt, response, logprobs=logprobs)
+        shared.spec_info.completion_token_num = len(response)
+        shared.prefix_cache_info.total_prompt_tokens = len(prompt)
+        mgr.record_turn(sid, turn=shared, prompt_messages=messages([u]), response_message=a.message)
+        for label in order:
+            history = [u, a, tool_msg(label)]
+            ids = render_prompt(history)
+            if label == "drift":
+                ids = drift_replace(ids, len(prompt))
+            append(mgr, sid, history, label, prompt_ids=ids, logprobs=[-0.4, -0.5])
+
+        samples = get_traj(mgr, sid, base_sample=Sample(index=0, prompt=""), reward=0.5)
+        for label, sample in zip(order, samples, strict=True):
+            gap = sample.response_length - len(response) - 2
+            assert sample.loss_mask == [int(label == "clean")] * len(response) + [0] * gap + [1, 1]
+            if label == "clean":
+                assert sample.tokens[len(prompt) : len(prompt) + len(response)] == response
+                assert sample.rollout_log_probs[: len(response)] == logprobs
+        assert sum(s.spec_info.completion_token_num for s in samples) == len(response)
+        assert sum(s.prefix_cache_info.total_prompt_tokens for s in samples) == len(prompt)
+        _check_invariants(samples)
+        _record(sid, mgr, sid, samples)
+
+
 def test_2_11_routing_only_assistant_filtered():
     """cc replays an assistant the manager never recorded -> mounts routing-only,
     must be filtered out of the strict-prefix walk (no raise)."""
@@ -1357,6 +1390,7 @@ _CASES = [
     test_2_8_fork_reward_split,
     test_2_9_two_leaves_reward_split,
     test_2_10_cross_leaf_dedup,
+    test_realign_does_not_claim_shared_response,
     test_2_11_routing_only_assistant_filtered,
     test_2_12_drop_clears_sid,
     test_3_1_rewrite_merge_absorbs_short,

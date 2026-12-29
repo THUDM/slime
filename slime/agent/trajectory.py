@@ -93,8 +93,8 @@ class MessageNode:
         self.children: list[MessageNode] = []
         self.turn: TurnRecord | None = None  # the generated TurnRecord, else None (routing-only)
         self.turn_index: int | None = None
-        # Shared by sibling leaf paths; the first to reach it trains on it, the rest
-        # re-emit it as loss_mask=0 context -- so each response is trained exactly once.
+        # REALIGN can erase a response's loss after its generation was counted.
+        self.generation_counted: bool = False
         self.response_trained: bool = False
 
     @property
@@ -227,7 +227,7 @@ class _SampleBuilder:
             return DriftKind.REALIGN
         return DriftKind.FORK
 
-    def append_turn(self, turn: TurnRecord, kind: DriftKind, *, trained: bool = True) -> None:
+    def append_turn(self, turn: TurnRecord, kind: DriftKind, *, trained: bool, count_generation: bool) -> None:
         """Append one turn into this SampleBuilder, branching on ``kind``: for REALIGN
         we overwrite the already-saved response span, for CLEAN we just append this
         turn's prompt tail."""
@@ -249,7 +249,7 @@ class _SampleBuilder:
         # replay metadata. Only the loss mask changes on subsequent branches.
         self._append_tokens(turn.output_ids, loss_mask=int(trained), logprobs=turn.output_log_probs)
         self.weight_versions.extend(turn.weight_versions)
-        if trained:
+        if count_generation:
             # Shared prefixes appear in multiple samples as masked context;
             # their generation counters belong to the first branch only.
             self.spec_info.spec_accept_token_num += turn.spec_info.spec_accept_token_num
@@ -557,21 +557,28 @@ class TrajectoryManager:
         Turns flow into the current builder until one can't extend it as an
         exact prefix (re-tokenization drift past what we can drop); that turn
         opens a new builder -- a fork. A generated turn shared by sibling leaves
-        is trained only on the first leaf to claim it; later leaves re-emit it
-        as loss_mask=0 context so the shared prefix isn't double-counted.
+        is trained on the first leaf that preserves its response.
         """
         asst_nodes = [n for n in chain if n.role == "assistant" and n.turn is not None]
 
         builders: list[_SampleBuilder] = []
-        for asst_node in asst_nodes:
-            trained = not asst_node.response_trained
-            asst_node.response_trained = True
-
-            if not builders or (kind := builders[-1].classify_token_drift(asst_node.turn)) is DriftKind.FORK:
+        previous = None
+        for node in asst_nodes:
+            kind = builders[-1].classify_token_drift(node.turn) if builders else DriftKind.FORK
+            # Only the next turn can erase this response. CLEAN and FORK
+            # preserve it, while REALIGN leaves it available to a sibling.
+            if previous is not None and kind is not DriftKind.REALIGN:
+                previous.response_trained = True
+            if kind is DriftKind.FORK:
                 builders.append(_SampleBuilder(self._fork_threshold))
-                builders[-1].append_turn(asst_node.turn, DriftKind.CLEAN, trained=trained)
-            else:
-                builders[-1].append_turn(asst_node.turn, kind, trained=trained)
+                kind = DriftKind.CLEAN
+            builders[-1].append_turn(
+                node.turn, kind, trained=not node.response_trained, count_generation=not node.generation_counted
+            )
+            node.generation_counted = True
+            previous = node
+        if previous is not None:
+            previous.response_trained = True
         return builders
 
     def _chain_to_samples(
