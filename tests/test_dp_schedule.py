@@ -4,11 +4,13 @@ The tests assert the invariants documented at the top of dp_schedule.py against
 a range of static / dynamic / VPP / oversize / balance / uneven scenarios.
 """
 
+import random
 from types import SimpleNamespace
 
 import pytest
 
 from slime.utils.dp_schedule import build_dp_schedule
+from slime.utils.seqlen_balancing import expand_bins_by_splitting
 
 
 NUM_GPUS = 0
@@ -324,3 +326,43 @@ def test_rejects_when_fewer_rollouts_than_gbs():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+def _reference_expand_bins(bins, target_count, lengths):
+    # Pre-optimization algorithm, with its own split so it does not call the patched helper.
+    while len(bins) < target_count:
+        candidates = [(sum(lengths[i] for i in b), idx) for idx, b in enumerate(bins) if len(b) > 1]
+        if not candidates:
+            break
+        _, idx = max(candidates)
+        halves, sums = [[], []], [0, 0]
+        for i in sorted(bins[idx], key=lambda i: -lengths[i]):
+            h = 0 if sums[0] <= sums[1] else 1
+            halves[h].append(i)
+            sums[h] += lengths[i]
+        bins[idx] = halves[0]
+        bins.append(halves[1])
+
+
+@pytest.mark.parametrize("seed", range(200))
+def test_expand_bins_by_splitting_matches_reference(seed):
+    rng = random.Random(seed)
+    n = rng.randint(1, 60)
+    lengths = [rng.choice([0, 1, 7, 7, 64, rng.randint(1, 4096)]) for _ in range(n)]
+    perm = list(range(n))
+    rng.shuffle(perm)
+    bins, k = [], rng.randint(1, max(1, n // 2))
+    for i in range(k):
+        bins.append(perm[i::k])
+    target = rng.randint(1, n + 5)
+    want = [list(b) for b in bins]
+    _reference_expand_bins(want, target, lengths)
+    got = [list(b) for b in bins]
+    expand_bins_by_splitting(got, target, lengths)
+    assert got == want
+
+
+def test_expand_bins_by_splitting_stops_at_singletons():
+    bins = [[0, 1], [2]]
+    expand_bins_by_splitting(bins, 10, [5, 3, 9])
+    assert bins == [[0], [2], [1]]
