@@ -73,12 +73,27 @@ def postprocess(
     return postprocess_kernel
 
 
+def _enable_aggressive_shared_memory_merge() -> bool:
+    try:
+        from packaging.version import Version
+
+        version = Version(getattr(tilelang, "__version__", ""))
+    except (ImportError, TypeError, ValueError):
+        return False
+
+    # TileLang reports 0.0.dev0 when version metadata is unavailable.
+    if version.public == "0.0.dev0":
+        return False
+    # Affected compilers can overwrite Q_shared between loop iterations (tile-ai/tilelang#2199).
+    return version < Version("0.1.9.dev0") or version >= Version("0.1.11")
+
+
 @tilelang.jit(
     out_idx=[-2],
     pass_configs={
         tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
-        tilelang.PassConfigKey.TL_ENABLE_AGGRESSIVE_SHARED_MEMORY_MERGE: True,
+        tilelang.PassConfigKey.TL_ENABLE_AGGRESSIVE_SHARED_MEMORY_MERGE: _enable_aggressive_shared_memory_merge(),
     },
 )
 def bwd(
