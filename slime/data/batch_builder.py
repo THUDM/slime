@@ -282,6 +282,7 @@ class BatchBuilder:
             # we could use key to select the reward.
             "rewards": rewards,
             "raw_reward": raw_rewards,
+            "group_indices": [sample.group_index for sample in samples],
             "truncated": [1 if sample.status == Sample.Status.TRUNCATED else 0 for sample in samples],
             "sample_indices": [sample.index for sample in samples],
             "rollout_ids": rollout_ids,
@@ -506,7 +507,7 @@ class BatchBuilder:
                 selection = {key: partition for key in fields}
                 # Training's pass-rate and load metrics use the global arrays;
                 # all per-sample tensors are selected before storage reads.
-                selection.update(raw_reward=None, total_lengths=None)
+                selection.update(raw_reward=None, group_indices=None, total_lengths=None)
                 value = TrainBatchRef(
                     reference.manifest,
                     reference.root,
@@ -518,7 +519,9 @@ class BatchBuilder:
                 )
             else:
                 value = {key: [data[key][index] for index in partition] for key in fields if key in data}
-                value.update({key: data[key] for key in ("raw_reward", "total_lengths") if key in data})
+                value.update(
+                    {key: data[key] for key in ("raw_reward", "group_indices", "total_lengths") if key in data}
+                )
                 value.update(schedule)
                 tensorize_rollout_data_for_training(value)
             if transport == "nixl":
