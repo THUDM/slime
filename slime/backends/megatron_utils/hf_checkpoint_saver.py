@@ -2,7 +2,9 @@ import json
 import logging
 import math
 import os
+import queue
 import shutil
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -45,8 +47,7 @@ def save_hf_model_to_path(
 
     from slime.utils.model_config import load_hf_config
 
-    from .update_weight.common import named_params_and_buffers
-    from .update_weight.hf_weight_iterator_direct import HfWeightIteratorDirect
+    from .megatron_to_hf.qwen3_5 import Qwen3_5RoutedExpertPacker, should_pack_qwen3_5_routed_experts
 
     is_save_rank = _is_global_rank_zero()
 
@@ -84,14 +85,12 @@ def save_hf_model_to_path(
         dist.broadcast_object_list(payload, src=0)
     model_name, quantization_config = payload[0]
 
-    hf_weight_iterator = HfWeightIteratorDirect(
+    megatron_local_weights, hf_weight_iterator = _create_hf_weight_iterator(
         args=args,
         model=model,
         model_name=model_name,
         quantization_config=quantization_config,
-        transform_ue8m0=False,
     )
-    megatron_local_weights = dict(named_params_and_buffers(args, model))
     num_save_nodes, save_node_rank, is_writer_rank, writer_ranks = _get_node_save_layout(args)
     if is_save_rank:
         logger.info(
@@ -101,32 +100,134 @@ def save_hf_model_to_path(
         )
 
     writer = _SafetensorShardWriter(path, enabled=is_writer_rank)
-    pending_write = None
-
-    for chunk_idx, hf_named_tensors in enumerate(
-        hf_weight_iterator.get_hf_weight_chunks(
-            megatron_local_weights,
-            progress_desc=progress_desc,
-            # Megatron-to-HF conversion is stateful for some parameters.  For
-            # example, q_a_proj and kv_a_proj can land in adjacent chunks but
-            # must be emitted together for SGLang compatibility.  Every node
-            # writer therefore has to observe every chunk so that pairs can
-            # cross chunk boundaries.  Writers still only persist their
-            # modulo-assigned shards below; non-writer ranks skip conversion.
-            should_convert_chunk=lambda _idx: is_writer_rank,
+    # Across node writers, alternate ownership by (layer_idx + offset) % num_save_nodes
+    # so only one node writer allocates and writes each multi-GiB 3D expert tensor.
+    # For num_save_nodes >= 3 each single layer uses two writers, while consecutive
+    # layers rotate evenly across all node writers.
+    expert_packer = (
+        Qwen3_5RoutedExpertPacker(
+            args.num_experts,
+            owns_tensor=lambda layer_idx, fused_name: (
+                (layer_idx + (0 if fused_name == "gate_up_proj" else 1)) % num_save_nodes == save_node_rank
+            ),
         )
-    ):
-        if is_writer_rank and chunk_idx % num_save_nodes == save_node_rank:
-            pending_write = (chunk_idx, hf_named_tensors)
-            hf_named_tensors = None
-        else:
+        if is_writer_rank and should_pack_qwen3_5_routed_experts(args, model_name, quantization_config)
+        else None
+    )
+    pending_write = None
+    local_error: Exception | None = None
+
+    # Completed 3D expert tensors already reside in dedicated CPU buffers, so
+    # serialize them on a bounded background thread while subsequent chunks run
+    # GPU collectives instead of blocking other ranks at the next chunk gather.
+    expert_write_queue: queue.Queue[tuple[int, list[tuple[str, torch.Tensor]]] | None] | None = None
+    expert_write_thread: threading.Thread | None = None
+    expert_write_error: list[Exception] = []
+    if expert_packer is not None:
+        expert_write_queue = queue.Queue(maxsize=2)
+
+        def _drain_expert_shards() -> None:
+            assert expert_write_queue is not None
+            while True:
+                item = expert_write_queue.get()
+                if item is None:
+                    return
+                if expert_write_error:
+                    continue
+                shard_idx, tensors = item
+                try:
+                    writer.write(tensors, shard_idx=shard_idx)
+                except Exception as exc:
+                    expert_write_error.append(exc)
+
+        expert_write_thread = threading.Thread(target=_drain_expert_shards, daemon=True)
+        expert_write_thread.start()
+
+    def _record_local_error(exc: Exception) -> None:
+        nonlocal local_error
+        if local_error is None:
+            local_error = exc
+
+    # Non-expert shards use `chunk_idx * num_save_nodes + save_node_rank`, while
+    # background 3D expert shards reserve an independent slot via `2 * chunk_idx + 1`
+    # so shard indices remain globally unique across chunks and node writers.
+    shard_stride = 2 if expert_packer is not None else 1
+
+    try:
+        for chunk_idx, hf_named_tensors in enumerate(
+            hf_weight_iterator.get_hf_weight_chunks(
+                megatron_local_weights,
+                progress_desc=progress_desc,
+                # Megatron-to-HF conversion is stateful for some parameters.  For
+                # example, q_a_proj and kv_a_proj can land in adjacent chunks but
+                # must be emitted together for SGLang compatibility.  Every node
+                # writer therefore has to observe every chunk so that pairs can
+                # cross chunk boundaries.  Writers still only persist their
+                # modulo-assigned shards below; non-writer ranks skip conversion.
+                should_convert_chunk=lambda _idx: is_writer_rank,
+            )
+        ):
+            if local_error is not None or expert_write_error:
+                del hf_named_tensors
+                continue
+
+            owns_chunk = is_writer_rank and chunk_idx % num_save_nodes == save_node_rank
+            completed_experts: list[tuple[str, torch.Tensor]] = []
+            if expert_packer is not None:
+                try:
+                    packed_tensors = expert_packer.pack(hf_named_tensors)
+                except Exception as exc:
+                    _record_local_error(exc)
+                    del hf_named_tensors
+                    continue
+                hf_named_tensors = []
+                for name, tensor in packed_tensors:
+                    if tensor.ndim == 3 and name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")):
+                        completed_experts.append((name, tensor))
+                    elif owns_chunk:
+                        hf_named_tensors.append((name, tensor))
+            elif not owns_chunk:
+                hf_named_tensors = []
+
+            if completed_experts and expert_write_queue is not None:
+                expert_shard_idx = (2 * chunk_idx + 1) * num_save_nodes + save_node_rank
+                expert_write_queue.put((expert_shard_idx, completed_experts))
+
+            if hf_named_tensors:
+                shard_idx = (shard_stride * chunk_idx) * num_save_nodes + save_node_rank
+                pending_write = (shard_idx, hf_named_tensors)
             del hf_named_tensors
 
-        if (chunk_idx + 1) % num_save_nodes == 0:
-            pending_write = _write_pending_chunk(writer, pending_write)
+            if (chunk_idx + 1) % num_save_nodes == 0:
+                try:
+                    pending_write = _write_pending_chunk(writer, pending_write)
+                except Exception as exc:
+                    _record_local_error(exc)
+                    pending_write = None
 
-    pending_write = _write_pending_chunk(writer, pending_write)
-    _finalize_distributed_shards(path, writer.state())
+        if local_error is None and expert_packer is not None:
+            try:
+                expert_packer.verify_complete()
+            except Exception as exc:
+                _record_local_error(exc)
+        if local_error is None:
+            try:
+                pending_write = _write_pending_chunk(writer, pending_write)
+            except Exception as exc:
+                _record_local_error(exc)
+    finally:
+        if expert_write_queue is not None and expert_write_thread is not None:
+            expert_write_queue.put(None)
+            expert_write_thread.join()
+            if expert_write_error:
+                _record_local_error(expert_write_error[0])
+
+    state = writer.state()
+    if local_error is not None:
+        if not (dist.is_available() and dist.is_initialized()):
+            raise local_error
+        state["error"] = f"{type(local_error).__name__}: {local_error}"
+    _finalize_distributed_shards(path, state)
 
     if is_save_rank:
         logger.info("Successfully saved HuggingFace model to %s", path)
@@ -139,6 +240,7 @@ class _SafetensorShardWriter:
         self.total_size = 0
         self.weight_map: dict[str, str] = {}
         self.shard_files: list[str] = []
+        self._lock = threading.Lock()
 
     def write(self, named_tensors, shard_idx: int) -> None:
         if not self.enabled:
@@ -150,7 +252,7 @@ class _SafetensorShardWriter:
         state_dict = {}
         total_size = 0
         for name, tensor in named_tensors:
-            if name in self.weight_map or name in state_dict:
+            if name in state_dict:
                 raise ValueError(f"Duplicate HF tensor while saving: {name}")
             total_size += tensor.numel() * tensor.element_size()
             state_dict[name] = _tensor_for_safetensors(tensor)
@@ -159,23 +261,34 @@ class _SafetensorShardWriter:
             return
 
         filename = self._next_filename(shard_idx)
+        with self._lock:
+            for name in state_dict:
+                if name in self.weight_map:
+                    raise ValueError(f"Duplicate HF tensor while saving: {name}")
+            if filename in self.shard_files:
+                raise ValueError(f"Duplicate HF shard file while saving: {filename}")
         if (self.path / filename).exists():
             raise ValueError(f"Duplicate HF shard file while saving: {filename}")
 
         save_file(state_dict, self.path / filename, metadata={"format": "pt"})
-        self.shard_files.append(filename)
-        self.total_size += total_size
-        for name in state_dict:
-            self.weight_map[name] = filename
+        with self._lock:
+            for name in state_dict:
+                if name in self.weight_map:
+                    raise ValueError(f"Duplicate HF tensor while saving: {name}")
+            self.shard_files.append(filename)
+            self.total_size += total_size
+            for name in state_dict:
+                self.weight_map[name] = filename
 
     def state(self) -> dict[str, Any]:
         if not self.enabled:
             return {"total_size": 0, "weight_map": {}, "shard_files": []}
-        return {
-            "total_size": self.total_size,
-            "weight_map": dict(self.weight_map),
-            "shard_files": list(self.shard_files),
-        }
+        with self._lock:
+            return {
+                "total_size": self.total_size,
+                "weight_map": dict(self.weight_map),
+                "shard_files": list(self.shard_files),
+            }
 
     def finalize(self) -> None:
         if not self.enabled:
@@ -212,6 +325,26 @@ def _write_pending_chunk(
             selected_accelerator.empty_cache()
 
     return None
+
+
+def _create_hf_weight_iterator(
+    *,
+    args,
+    model,
+    model_name: str,
+    quantization_config: dict[str, Any] | None,
+) -> tuple[dict[str, torch.Tensor], Any]:
+    from .update_weight.common import named_params_and_buffers
+    from .update_weight.hf_weight_iterator_direct import HfWeightIteratorDirect
+
+    hf_weight_iterator = HfWeightIteratorDirect(
+        args=args,
+        model=model,
+        model_name=model_name,
+        quantization_config=quantization_config,
+        transform_ue8m0=False,
+    )
+    return dict(named_params_and_buffers(args, model)), hf_weight_iterator
 
 
 def _finalize_distributed_shards(path: Path, local_state: dict[str, Any]) -> None:
@@ -261,6 +394,8 @@ def _plan_shard_finalization(
     for state in shard_states:
         if not state:
             continue
+        if state.get("error"):
+            raise RuntimeError(f"HF checkpoint save failed on a participating rank: {state['error']}")
 
         total_size += state.get("total_size", 0)
         for filename in state.get("shard_files", []):
