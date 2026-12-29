@@ -112,5 +112,38 @@ def test_spec_fields_still_fall_back_to_args():
     assert datasets[0].temperature == 0.9
 
 
+@pytest.mark.unit
+def test_null_sampling_overrides_fall_through_to_defaults_and_args():
+    datasets = build_eval_dataset_configs(
+        _args(n_samples_per_eval_prompt=2, eval_temperature=0.9, rollout_top_k=32, eval_max_response_len=400),
+        [
+            {"name": "a", "path": "/a.jsonl", "n_samples_per_eval_prompt": None, "temperature": None, "top_p": None},
+            {"name": "b", "path": "/b.jsonl", "temperature": 0.0, "top_k": 1},
+        ],
+        defaults={"n_samples_per_eval_prompt": 4, "temperature": 0.7, "top_k": None, "max_response_len": None},
+    )
+
+    assert datasets[0].n_samples_per_eval_prompt == 4
+    assert datasets[0].temperature == 0.7
+    assert datasets[0].top_k == 32
+    assert datasets[0].top_p == 1.0
+    assert datasets[0].max_response_len == 400
+    assert datasets[1].temperature == 0.0
+    assert datasets[1].top_k == 1
+
+
+@pytest.mark.unit
+def test_null_sample_count_uses_args_without_changing_optional_fields():
+    (dataset,) = build_eval_dataset_configs(
+        _args(n_samples_per_eval_prompt=2),
+        [{"name": "a", "path": "/a.jsonl", "min_eval_samples": None, "rm_type": None}],
+        defaults={"n_samples_per_eval_prompt": None, "min_eval_samples": 10, "rm_type": "deepscaler"},
+    )
+
+    assert dataset.n_samples_per_eval_prompt == 2
+    assert dataset.min_eval_samples is None
+    assert dataset.rm_type is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

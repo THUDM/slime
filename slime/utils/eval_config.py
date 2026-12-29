@@ -255,6 +255,13 @@ def _apply_dataset_field_overrides(
     for field_name, spec in spec_names.items():
         dataset_value = _pick_from_mapping(dataset_cfg, spec["dataset_keys"])
         default_value = _pick_from_mapping(defaults, spec["default_keys"])
+        # The eval loop uses these values directly. A blank YAML key must
+        # not shadow a concrete default or CLI value (e.g. range(None)).
+        if field_name in {"n_samples_per_eval_prompt", "temperature", "top_p", "top_k", "max_response_len"}:
+            if dataset_value is None:
+                dataset_value = _MISSING
+            if default_value is None:
+                default_value = _MISSING
         resolved_value = _first_not_missing(dataset_value, default_value)
         if resolved_value is not _MISSING:
             dataset_cfg[field_name] = resolved_value
