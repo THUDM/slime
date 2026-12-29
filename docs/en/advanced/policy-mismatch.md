@@ -87,6 +87,14 @@ This fixed-prefix identity does not correct the distribution of prefixes. Full-s
 
 Implementation: [`vanilla_tis_function`](https://github.com/THUDM/slime/blob/main/slime/backends/megatron_utils/loss.py), [`importance_weights`](https://github.com/THUDM/slime/blob/main/slime/utils/ppo_utils.py). REINFORCE, including SC, uses detached **current** trainer probabilities in the correction numerator instead of $p_0$.
 
+### Reading the OIS and TIS metrics
+
+On the token-level path, `train/ois` reports the current trainer probability divided by the configured baseline probability. The baseline comes from the old trainer unless `--use-rollout-logprobs` selects the sampler. When no old snapshot is available and the trainer baseline is selected, slime uses the current forward's detached log-probs.
+
+With the default PPO-style GRPO objective and the built-in TIS callback, `train/ois` reports $p_\theta/p_0$ and `train/tis` reports $p_0/q$. This objective disallows combining `--use-rollout-logprobs` with `--use-tis`. With REINFORCE and both flags enabled, both metrics report $p_\theta/q$.
+
+Both metrics aggregate per-token ratios using the loss mask before rejection sampling. `train/tis` logs the raw ratio before clipping. If $p_\theta=0.6$ and $q=0.2$ for one token in the REINFORCE case, both logged ratios are 3. With an upper bound of 2, the loss uses weight 2 and `train/tis_clipfrac` counts the token as clipped.
+
 ## ICE-POP
 
 Original work: [Every Step Evolves: Scaling Reinforcement Learning for Trillion-Scale Thinking Model](https://arxiv.org/abs/2510.18855).
