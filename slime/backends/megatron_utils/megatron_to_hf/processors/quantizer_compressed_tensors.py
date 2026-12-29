@@ -149,10 +149,14 @@ def pack_to_int32(
     if num_bits < 1:
         raise ValueError(f"num_bits must be at least 1, got {num_bits}")
 
-    # Convert to unsigned range for packing, matching quantization offset
+    # Convert to unsigned [0, 2**num_bits - 1] range in int32 before bit-shifting
+    # so out-of-range lanes cannot wrap or carry into adjacent packed elements.
+    max_unsigned = (1 << num_bits) - 1
+    value = value.to(torch.int32)
     if sym:
         offset = 1 << (num_bits - 1)
-        value = (value + offset).to(torch.uint8)
+        value = value + offset
+    value = value.clamp(0, max_unsigned)
     device = value.device
 
     pack_factor = 32 // num_bits
@@ -170,12 +174,12 @@ def pack_to_int32(
     num_groups = padded_cols // pack_factor
 
     # Use int32 here
-    reshaped = value.view(rows, num_groups, pack_factor).to(torch.int32)
+    reshaped = value.reshape(rows, num_groups, pack_factor)
     bit_shifts = torch.arange(pack_factor, device=device, dtype=torch.int32) * num_bits
     packed = (reshaped << bit_shifts).sum(dim=2, dtype=torch.int32)
 
     if packed_dim == 0:
-        packed = packed.transpose(0, 1)
+        packed = packed.transpose(0, 1).contiguous()
 
     return packed
 
@@ -210,11 +214,15 @@ def quantize(
     )
     x = x.unflatten(-1, reshaped_dims)
 
-    scaled = x / scale.unsqueeze(-1)
+    scale_expanded = scale.unsqueeze(-1)
+    nonzero_scale = scale_expanded != 0
+    safe_scale = torch.where(nonzero_scale, scale_expanded, torch.ones_like(scale_expanded))
+    scaled = x / safe_scale
+    scaled = torch.where(nonzero_scale, scaled, torch.zeros_like(scaled))
 
     if zero_point is not None:
         zero_point = zero_point.unsqueeze(-1)
-        scaled += zero_point.to(x.dtype)
+        scaled = scaled + zero_point.to(scaled.dtype)
 
     # clamp and round
     output = round_to_quantized_type_dtype(tensor=scaled, dtype=dtype)
@@ -246,7 +254,7 @@ def pack_layer(weight, group_size, sym=True):
     if not sym:
         zp = zp.view(weight.shape[0], -1)
         zeros = zp.t().contiguous().to(torch.float32)
-        zeros = zeros.to(dtype=torch.int32, device=w.device)
+        zeros = zeros.to(dtype=torch.int32, device=w.device).clamp(0, 15)
         zeros = zeros.reshape(-1, zeros.shape[1] // 8, 8)
         new_order_map = torch.tensor([0, 4, 1, 5, 2, 6, 3, 7], device=zeros.device) * 4
         zeros = zeros << new_order_map
@@ -265,30 +273,44 @@ def pack_layer(weight, group_size, sym=True):
     return packed_weight, scale, packed_zp
 
 
+def _is_ignored_param(name: str, ignore_rules: list[str]) -> bool:
+    module_name = name.removesuffix(".weight") if name.endswith(".weight") else name
+    for rule in ignore_rules:
+        if not rule:
+            continue
+        if rule.startswith("re:"):
+            pattern = rule[3:]
+            if re.match(pattern, name) or re.match(pattern, module_name):
+                return True
+        elif rule.endswith("."):
+            if name.startswith(rule):
+                return True
+        elif name == rule or module_name == rule or name.startswith(f"{rule}."):
+            return True
+    return False
+
+
 def quantize_params_compressed_tensors(converted_named_params, quantization_config):
     w_cfg = quantization_config["config_groups"]["group_0"]["weights"]
     group_size = w_cfg["group_size"]
     is_symmetric = w_cfg["symmetric"]
-    ignore_rules = quantization_config.get("ignore", [])
+    ignore_rules = quantization_config.get("ignore") or []
 
     results = []
 
     for name, param in converted_named_params:
-        is_ignored = any(
-            (r.startswith("re:") and re.match(r[3:], name)) or r == name or name.startswith(r) for r in ignore_rules
-        )
-
-        if is_ignored or not name.endswith(".weight") or param.dim() < 2:
+        if _is_ignored_param(name, ignore_rules) or not name.endswith(".weight") or param.dim() < 2:
             results.append((name, param))
             continue
 
         qw, s, zp = pack_layer(param, group_size, is_symmetric)
-        qweight_name = name.replace(".weight", ".weight_packed")
-        scale_name = name.replace(".weight", ".weight_scale")
-        weight_shape = torch.tensor(param.shape, dtype=torch.int32, device=accelerator.device())
-        weight_shape_name = name.replace(".weight", ".weight_shape")
+        prefix = name.removesuffix(".weight")
+        qweight_name = f"{prefix}.weight_packed"
+        scale_name = f"{prefix}.weight_scale"
+        weight_shape = torch.tensor(param.shape, dtype=torch.int32, device=param.device)
+        weight_shape_name = f"{prefix}.weight_shape"
         if zp is not None:
-            zp_name = name.replace(".weight", ".weight_zero_point")
+            zp_name = f"{prefix}.weight_zero_point"
             results.append((zp_name, zp))
         results.append((qweight_name, qw))
         results.append((scale_name, s))
