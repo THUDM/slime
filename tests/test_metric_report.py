@@ -36,6 +36,61 @@ from slime.observability.train_metric_utils import (  # noqa: E402
 NUM_GPUS = 0
 
 
+def test_reward_categories_are_invariant_to_rollout_segmentation():
+    from types import SimpleNamespace
+
+    from slime.observability.rollout_metrics import compute_metrics_from_samples
+    from slime.utils.types import Sample
+
+    args = SimpleNamespace(advantage_estimator="grpo", reward_key="score", log_reward_category="reason")
+
+    def segment(index, rollout_id, reason):
+        return Sample(
+            group_index=0,
+            index=index,
+            rollout_id=rollout_id,
+            reward={"score": int(reason == "ok"), "reason": reason},
+        )
+
+    success = segment(1, 1, "ok")
+    failure = segment(2, 0, "failed")
+    for samples in ([success, failure], [failure, success, segment(3, 0, "failed"), segment(4, 0, "failed")]):
+        metrics = compute_metrics_from_samples(args, samples)
+        assert metrics["error_cat/failed"] == 0.5
+        assert metrics["error_cat/ok"] == 0.5
+
+
+def test_reward_categories_use_index_fallback_and_keep_anonymous_samples_distinct():
+    from types import SimpleNamespace
+
+    from slime.observability.rollout_metrics import _compute_reward_cat_metrics
+    from slime.utils.types import Sample
+
+    args = SimpleNamespace(log_reward_category="reason")
+    samples = [
+        Sample(index=0, reward={"reason": "a"}),
+        Sample(index=0, reward={"reason": "a"}),
+        Sample(reward={"reason": "b"}),
+        Sample(reward={"reason": "b"}),
+    ]
+    assert _compute_reward_cat_metrics(args, samples) == {"error_cat/a": 1 / 3, "error_cat/b": 2 / 3}
+
+
+def test_reward_categories_preserve_within_rollout_proportions():
+    from types import SimpleNamespace
+
+    from slime.observability.rollout_metrics import _compute_reward_cat_metrics
+    from slime.utils.types import Sample
+
+    args = SimpleNamespace(log_reward_category="reason")
+    samples = [
+        Sample(rollout_id=0, reward={"reason": "a"}),
+        Sample(rollout_id=0, reward={"reason": "b"}),
+        Sample(rollout_id=1, reward={"reason": "a"}),
+    ]
+    assert _compute_reward_cat_metrics(args, samples) == {"error_cat/a": 0.75, "error_cat/b": 0.25}
+
+
 def test_truncation_fraction_is_reported_once_for_all_rollout_sources(monkeypatch):
     from types import SimpleNamespace
 

@@ -1,4 +1,5 @@
 import logging
+from collections import Counter
 from typing import Any
 
 import numpy as np
@@ -232,9 +233,21 @@ def _compute_reward_cat_metrics(args, all_samples: list[Sample]):
     if reward_cat_key is None:
         return {}
 
-    samples_of_reward_cat = group_by(all_samples, lambda s: s.reward[reward_cat_key])
+    # A rollout split by context compaction can repeat the same outcome
+    # across several training segments. Give each rollout one vote.
+    def rollout_key(sample):
+        rid = sample.rollout_id if sample.rollout_id is not None else sample.index
+        return (sample.group_index, rid) if rid is not None else object()
 
-    return {f"error_cat/{reward_cat}": len(s) / len(all_samples) for reward_cat, s in samples_of_reward_cat.items()}
+    rollouts = group_by(all_samples, rollout_key)
+    totals = Counter()
+    for segments in rollouts.values():
+        # If a custom reward labels individual segments, retain their proportions.
+        counts = Counter(s.reward[reward_cat_key] for s in segments)
+        for category, count in counts.items():
+            totals[category] += count / len(segments)
+
+    return {f"error_cat/{category}": total / len(rollouts) for category, total in totals.items()}
 
 
 def log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any] | None = None):
