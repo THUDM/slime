@@ -78,8 +78,7 @@ def generate_rollout(args, rollout_id, data_source, evaluation: bool = False):
         blob = torch.load(path, weights_only=False)
         samples = [Sample.from_dict(s) for s in blob["samples"]]
         # See train-path note: don't overwrite rollout_id.
-        reward_key = args.eval_reward_key or args.reward_key
-        rewards = [s.reward if (not reward_key or s.reward is None) else s.reward[reward_key] for s in samples]
+        rewards = [s.get_reward_value(args, evaluation=True) for s in samples]
         return RolloutFnEvalOutput(
             data={
                 "forge_eval": {

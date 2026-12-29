@@ -10,6 +10,7 @@ from slime.observability.rollout_data_utils import (
     tensorize_rollout_data_for_training,
     validate_rollout_routed_experts_for_replay,
 )
+from slime.rollout import forge_load
 from slime.utils.types import Sample
 
 NUM_GPUS = 0
@@ -117,6 +118,19 @@ def test_save_debug_eval_rollout_data_flattens_datasets(tmp_path):
     saved = torch.load(tmp_path / "rollout_eval_4.pt", weights_only=False)
     assert saved["rollout_id"] == 4
     assert [sample["index"] for sample in saved["samples"]] == [1, 2]
+
+
+@pytest.mark.parametrize("eval_key, expected", [(None, -1.0), ("acc", 0.0)])
+def test_replay_eval_with_dict_and_scalar_rewards(tmp_path, eval_key, expected):
+    path = str(tmp_path / "{rollout_id}.pt")
+    data = {
+        "dapo": {"samples": [Sample(reward={"score": -1.0, "acc": 0.0})]},
+        "gpqa": {"samples": [Sample(reward=1.0), Sample(reward=None)]},
+    }
+    save_debug_rollout_data(path, data, rollout_id=1, evaluation=True)
+    args = SimpleNamespace(load_forge_rollout_data=path, reward_key="score", eval_reward_key=eval_key)
+    result = forge_load.generate_rollout(args, 1, None, evaluation=True)
+    assert result.data["forge_eval"]["rewards"] == [expected, 1.0, 0.0]
 
 
 if __name__ == "__main__":

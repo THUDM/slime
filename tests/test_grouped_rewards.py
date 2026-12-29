@@ -75,6 +75,13 @@ def test_single_rollout_group_has_finite_zero_advantage():
     assert builder(grpo_std_normalization=True)._post_process_rewards(samples)[1] == [0, 0, 0]
 
 
+def test_reward_key_only_selects_from_dict_rewards():
+    samples = [segment(1, 1, {"score": 1.0}), segment(1, 2, 0.0)]
+    assert builder(reward_key="score")._post_process_rewards(samples) == ([1.0, 0.0], [0.5, -0.5])
+    with pytest.raises(KeyError, match="missing"):
+        builder(reward_key="missing")._post_process_rewards(samples)
+
+
 def test_rollout_reward_or_prompt_group_mismatch_is_rejected():
     for samples in (
         [segment(1, 3, 0), segment(1, 3, 1)],
