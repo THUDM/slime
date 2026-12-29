@@ -14,6 +14,7 @@ from slime.utils.misc import load_function
 from slime.utils.ppo_utils import (
     calculate_log_probs_and_entropy,
     calculate_ragged_log_probs,
+    calculate_sparse_replay_log_probs,
     calculate_topk_log_probs,
     compute_approx_kl,
     compute_cispo_loss,
@@ -335,7 +336,7 @@ def _build_shifted_tokens(
 
 
 def _fill_topp_mask_rows(
-    keep: torch.Tensor,
+    keep: torch.Tensor | list[torch.Tensor],
     ids: list[int] | torch.Tensor | TensorRef,
     offsets: list[int],
     response_start: int,
@@ -351,7 +352,8 @@ def _fill_topp_mask_rows(
     # iterating a TensorRef (which only supports contiguous slices).
     base = offsets[response_start]
     ids = ids[base : offsets[end]]
-    keep[local_start : local_start + end - response_start].fill_(False)
+    if isinstance(keep, torch.Tensor):
+        keep[local_start : local_start + end - response_start].fill_(False)
     ids = torch.as_tensor(ids, dtype=torch.long, device="cpu")
     if ids.numel() == 0:
         return
@@ -362,7 +364,10 @@ def _fill_topp_mask_rows(
     in_vocab = (ids >= vocab_start) & (ids < vocab_end)
     rows = rows[in_vocab] + local_start
     columns = ids[in_vocab] - vocab_start
-    keep[rows.to(keep.device), columns.to(keep.device)] = True
+    if isinstance(keep, list):
+        keep.append(rows * (vocab_end - vocab_start) + columns)
+    else:
+        keep[rows.to(keep.device), columns.to(keep.device)] = True
 
 
 def _build_topp_keep_mask(
@@ -374,8 +379,10 @@ def _build_topp_keep_mask(
     total_lengths: list[int],
     response_lengths: list[int],
     allgather_cp: bool,
-) -> torch.Tensor:
-    """Build a ``[T, vocab_local]`` boolean keep-mask aligned to local logits.
+    *,
+    allow_sparse: bool = False,
+) -> torch.Tensor | list[torch.Tensor]:
+    """Build a dense boolean keep-mask or collect flat indices for sparse replay.
 
     For response token ``r`` of a sample, the rollout top-p nucleus is
     ``ids[offsets[r]:offsets[r + 1]]``. Rows without a recorded nucleus stay
@@ -392,7 +399,19 @@ def _build_topp_keep_mask(
         for t in top_p_token_offsets
     ]
 
-    keep = torch.ones((T, vocab_local), dtype=torch.bool, device=device)
+    # Decide before TP filtering so all shards take the same collective path.
+    # Reserve 64 bytes per entry for indices, sorting workspace and FP32 math.
+    # Unrecorded response rows must retain their full-vocabulary normalization.
+    sparse = (
+        allow_sparse
+        and T > 0
+        and len(top_p_token_ids) == len(top_p_token_offsets) == len(response_lengths)
+        and all(
+            len(offsets) == length + 1 for offsets, length in zip(top_p_token_offsets, response_lengths, strict=True)
+        )
+        and 64 * sum(offsets[-1] for offsets in top_p_token_offsets) <= T * vocab_local
+    )
+    keep = [] if sparse else torch.ones((T, vocab_local), dtype=torch.bool, device=device)
 
     if cp_size > 1 and not allgather_cp:
         local_base = 0
@@ -574,7 +593,6 @@ def get_log_probs_and_entropy(
     # --- build full shifted-token target tensor ---
     full_tokens = _build_shifted_tokens(T, device, unconcat_tokens, total_lengths, response_lengths, args.allgather_cp)
 
-    # --- build top-p nucleus keep-mask (logprob only; entropy stays unmasked) ---
     top_p_keep_mask = None
     if top_p_token_ids is not None and top_p_token_offsets is not None:
         top_p_keep_mask = _build_topp_keep_mask(
@@ -586,18 +604,33 @@ def get_log_probs_and_entropy(
             total_lengths,
             response_lengths,
             args.allgather_cp,
+            allow_sparse=logits.is_cuda
+            and not with_entropy_grad
+            and not getattr(args, "deterministic_mode", False)
+            and not torch.are_deterministic_algorithms_enabled(),
         )
 
-    # --- compute on full [T,V] logits at once via calculate_log_probs_and_entropy ---
-    log_prob_full, entropy_full = calculate_log_probs_and_entropy(
-        logits,
-        full_tokens,
-        tp_group,
-        with_entropy=with_entropy,
-        with_entropy_grad=with_entropy_grad,
-        chunk_size=chunk_size,
-        log_prob_keep_mask=top_p_keep_mask,
-    )
+    if isinstance(top_p_keep_mask, list):
+        # Every response row has a recorded support. Scores outside the
+        # response spans are not consumed. Entropy still uses the whole vocab.
+        indices = torch.cat(top_p_keep_mask) if top_p_keep_mask else torch.empty(0, dtype=torch.long, device="cpu")
+        log_prob_full = calculate_sparse_replay_log_probs(logits, full_tokens, indices, tp_group, chunk_size)
+        entropy_full = None
+        if with_entropy:
+            with torch.no_grad():
+                _, entropy_full = calculate_log_probs_and_entropy(
+                    logits, full_tokens, tp_group, with_entropy=True, with_entropy_grad=False, chunk_size=chunk_size
+                )
+    else:
+        log_prob_full, entropy_full = calculate_log_probs_and_entropy(
+            logits,
+            full_tokens,
+            tp_group,
+            with_entropy=with_entropy,
+            with_entropy_grad=with_entropy_grad,
+            chunk_size=chunk_size,
+            log_prob_keep_mask=top_p_keep_mask,
+        )
     log_prob_full = log_prob_full.squeeze(-1)  # [T, 1] -> [T]
 
     # --- extract per-sample response portions ---

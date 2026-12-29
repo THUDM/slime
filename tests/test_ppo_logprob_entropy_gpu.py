@@ -460,5 +460,144 @@ def test_calculate_log_probs_and_entropy_matches_legacy_megatron_cuda_tp2():
     )
 
 
+def _check_sparse_replay(monkeypatch, tp_group=None, cp_group=None, allgather=False):
+    from argparse import Namespace
+
+    import _cp_dist_helpers  # noqa: F401
+    import torch.distributed.nn  # noqa: F401
+
+    from megatron.core import mpu
+    from slime.backends.megatron_utils import loss
+
+    tp_rank = tp_group.rank() if tp_group is not None else 0
+    tp_size = tp_group.size() if tp_group is not None else 1
+    cp_size = cp_group.size() if cp_group is not None else 1
+    cp_rank = cp_group.rank() if cp_group is not None else 0
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_rank", lambda: tp_rank, raising=False)
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_group", lambda: tp_group, raising=False)
+    monkeypatch.setattr(mpu, "get_context_parallel_rank", lambda: cp_rank)
+    monkeypatch.setattr(mpu, "get_context_parallel_world_size", lambda: cp_size)
+    monkeypatch.setattr(mpu, "get_context_parallel_group", lambda: cp_group, raising=False)
+
+    # Duplicate/invalid ids, forced targets (including empty spans), empty
+    # samples and supports entirely on another tensor-parallel rank.
+    supports = [[1, 1, 3000, -1, 4096], [], [3, 8], [3000], [3456, 123], [1, 34, 1]]
+    ids, offsets = [], [0]
+    for support in supports:
+        ids.extend(support)
+        offsets.append(len(ids))
+    tokens = torch.tensor([10, 2300, 1, 7, 2321, 3000, 8, 3067], device="cuda")
+    batch = dict(
+        total_lengths=[8, 8, 8],
+        response_lengths=[6, 0, 4],
+        unconcat_tokens=[tokens, tokens, tokens],
+        top_p_token_ids=[ids, [], torch.tensor(ids[: offsets[4]], dtype=torch.int32)],
+        top_p_token_offsets=[offsets, [0], offsets[:5]],
+    )
+    torch.manual_seed(172 + cp_rank)
+    source = 5 * torch.randn(1, 24 // cp_size, 4096, device="cuda")
+    source[:, :, 3] = 1000
+    source[:, :, 123] = -1000
+    source = source.chunk(tp_size, dim=-1)[tp_rank].contiguous()
+    build_mask = loss._build_topp_keep_mask
+    seen = []
+
+    def run(force_dense, entropy=True):
+        def build(*args, **kwargs):
+            if force_dense:
+                kwargs["allow_sparse"] = False
+            result = build_mask(*args, **kwargs)
+            seen.append(isinstance(result, list))
+            return result
+
+        monkeypatch.setattr(loss, "_build_topp_keep_mask", build)
+        logits = source.clone().requires_grad_()
+        _, outputs = loss.get_log_probs_and_entropy(logits, args=args, with_entropy=entropy, **batch)
+        logp = torch.cat(outputs["log_probs"])
+        metric = torch.cat(outputs["entropy"]) if entropy else logp.new_empty(0)
+        assert metric.requires_grad == (entropy and args.entropy_coef != 0)
+        weights = torch.linspace(-1, 2, logp.numel(), device="cuda")
+        objective = (weights * logp).sum() + args.entropy_coef * metric.sum()
+        (grad,) = torch.autograd.grad(objective, logits)
+        return logp.detach(), metric.detach(), grad
+
+    for chunk, temperature, entropy, coef in ((-1, 1.0, False, 0), (5, 0.7, True, 0), (4, 1.2, True, 0.02)):
+        args = Namespace(
+            log_probs_chunk_size=chunk, rollout_temperature=temperature, entropy_coef=coef, allgather_cp=allgather
+        )
+        expected, actual = run(True, entropy), run(False, entropy)
+        assert seen[-2:] == [False, coef == 0 and not torch.are_deterministic_algorithms_enabled()]
+        for lhs, rhs in zip(actual, expected, strict=True):
+            torch.testing.assert_close(lhs, rhs, atol=2e-6, rtol=2e-6)
+
+    # Missing spans, dense replay, and deterministic training use the original path.
+    args.entropy_coef = 0
+    batch["top_p_token_offsets"][0] = offsets[:-1]
+    run(False)
+    batch["top_p_token_offsets"][0] = offsets
+    batch["top_p_token_ids"][0] = [7] * 2048
+    batch["top_p_token_offsets"][0] = [0] * 6 + [2048]
+    run(False)
+    batch["top_p_token_offsets"][0] = offsets
+    batch["top_p_token_ids"][0] = ids
+    args.deterministic_mode = True
+    run(False)
+    args.deterministic_mode = False
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+    run(False)
+    assert seen[-4:] == [False] * 4
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_sparse_top_p_replay_cuda(monkeypatch):
+    _check_sparse_replay(monkeypatch)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_sparse_replay_matches_dense_reduction_for_small_tail_probabilities():
+    from slime.utils.ppo_utils import calculate_sparse_replay_log_probs
+
+    logits = torch.full((2, 131072), -17.0, device="cuda")
+    logits[0, 0] = logits[1, 1] = 0
+    logits.requires_grad_()
+    indices = torch.arange(1, 1025, device="cuda")
+    indices = torch.cat((indices, indices + logits.size(1)))
+    tokens = torch.zeros(2, dtype=torch.long, device="cuda")
+    actual = calculate_sparse_replay_log_probs(logits, tokens, indices, None)
+    # Reducing only the selected columns changes the order of FP32 additions.
+    # Require exact parity with the existing masked reduction over the whole shard.
+    keep = torch.zeros_like(logits, dtype=torch.bool)
+    keep[:, 1:1025] = True
+    expected, _ = calculate_log_probs_and_entropy(logits, tokens, None, log_prob_keep_mask=keep)
+    assert expected[0, 0] < 0
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    actual_grad = torch.autograd.grad(actual.sum(), logits)[0]
+    expected_grad = torch.autograd.grad(expected.sum(), logits)[0]
+    torch.testing.assert_close(actual_grad, expected_grad, atol=0, rtol=0)
+
+
+def _replay_worker(rank, master_port):
+    import torch.distributed as dist
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", rank=rank, world_size=2, init_method=f"tcp://127.0.0.1:{master_port}")
+    try:
+        groups = [dist.new_group([r]) for r in range(2)]
+        with pytest.MonkeyPatch.context() as patch:
+            _check_sparse_replay(patch, tp_group=dist.group.WORLD)
+        for allgather in (False, True):
+            with pytest.MonkeyPatch.context() as patch:
+                _check_sparse_replay(patch, tp_group=groups[rank], cp_group=dist.group.WORLD, allgather=allgather)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two CUDA devices are required")
+def test_sparse_top_p_replay_tp2_and_cp2():
+    if not torch.distributed.is_nccl_available():
+        pytest.skip("NCCL is required")
+    torch.multiprocessing.spawn(_replay_worker, args=(_free_port(),), nprocs=2, join=True)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
