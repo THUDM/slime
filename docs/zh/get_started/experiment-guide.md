@@ -130,3 +130,11 @@ bash experiment.sh train
 Fully async 队列本身不实现 evaluation，应安排独立的受支持评估路径或任务。见[评估配置](usage.md)和 [fully async 指南](../_examples_synced/fully_async/README.md)。
 
 输出异常时用 [Debug 与重放](../developer_guide/debug.md)；结果正确但运行缓慢时，用 [Trace](../developer_guide/trace.md)、[Profiling](../developer_guide/profiling.md)和[观测指标](../advanced/observability.md)决定下一步。首页展开式 Advanced 区域遵循相同的排查顺序。
+
+### 如何理解接近零的策略损失
+
+`train/pg_loss` 是聚合后的策略梯度目标。`train/loss` 还包含按系数加权的熵奖励，以及启用时相对于参考策略的 KL 损失。
+
+以默认的 PPO 风格目标为例，关闭训推差异校正后，假设两个单 token 回复的优势值分别是 `+0.5` 和 `-0.5`。当新旧策略给对应 token 的概率相等时，两项损失分别是 `-0.5` 和 `+0.5`。它们的均值为零，对各自对数概率比的梯度仍分别为 `-0.25` 和 `+0.25`。
+
+日志中的损失接近零时，可以结合 `train/grad_norm`、同一 prompt 下不同回复的奖励差异，以及独立验证集的奖励来判断训练效果。
