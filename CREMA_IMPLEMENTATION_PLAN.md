@@ -1,6 +1,18 @@
 # CREMA / KL 中心化实现计划
 
-调研基准：当前仓库 HEAD `d07f0eb`；论文 [CREMA](https://arxiv.org/pdf/2612.40955)，v1（2026-12-24）。本文保留原始实施计划，当前进度和检查点见下方记录。
+调研基准：调研时的仓库 HEAD `d07f0eb`；论文 [CREMA](https://arxiv.org/pdf/2612.40955)，v1（2026-12-24）。本文保留原始实施计划，当前进度和检查点见下方记录。
+
+## 完成情况一览（核对至 ea93241）
+
+- [x] 默认关闭的无 baseline centered local KL 消融：固定 reference，sampled score 与 score-centering correction 使用相同的 detached 系数；参数校验拒绝尚不支持的组合。实现检查点为 `db899439562f63fb51003c9b823922f7451c9a09`。
+- [x] 无 baseline 消融的参数说明、最小启动参数示例，以及 advantage、sampled log-ratio、缩放后项和 score coefficient 的掩码均值日志。日志阶段检查点为 `af5b2db7f601a3d5083d2acf5f3747f13ab062c8`。
+- [x] CPU 回归：`tests/test_score_centering.py` 150 项通过；reference 口径和 sampler transport 测试 56 项通过。命令、临时依赖及先前失败见下方记录。
+- [x] 单卡组件检查：已验证随机微型 GPT 的真实 Megatron 前向、生产 sampled-logprob 计算及 `TensorBackuper` 的 reference/actor 权重恢复。它没有覆盖完整 actor 调度、SGLang 或 optimizer 训练。
+- [ ] 逐 prefix KL baseline：尚未实现 sampler top-k head 与尾部的完整期望、reference 数据流、TP/CP 联合计算和相应数学 oracle；不能用 sampled-token、序列或 batch 均值代替。
+- [ ] EMA reference：尚未实现成功 optimizer step 级更新、初始化、累积精度、分片、offload、checkpoint 保存/恢复和更新后正确的 reference forward。
+- [ ] 完整功能的参数、日志、训练样例和针对性测试：baseline/EMA 的配置与日志、系数分布、有效 token、训练样例及对应回归尚待补齐；现有示例仅覆盖无 baseline 消融。
+- [ ] 端到端与效果验证：尚未验证真实 Megatron + SGLang 训练、新局部 KL 路径的多 GPU/CP 训练、吞吐和学习效果；单卡组件或合成梯度测试不能替代这些证据。
+- [ ] local KL 的 top-p 支持：当前明确拒绝；若后续实现，必须先固定 Q/P 的归一化口径并补齐测试。此项按原计划为可选支持，明确拒绝本身已完成。
 
 ## 进度与回退检查点（2026-12-29）
 
@@ -38,19 +50,19 @@
 
 ## 仓库现状和关键差距
 
-- `slime/backends/megatron_utils/loss.py` 的 `get_score_centering_terms` 实现 top-k 长尾近似和 top-p replay；`policy_loss_function` 将 correction 只乘 reward advantage，之后另加原有独立 KL loss。必须改为相同 token 系数同时乘 sampled loss 和 correction。
+- 初始调研时，`policy_loss_function` 的 correction 只乘 reward advantage；无 baseline 消融已改为使用同一 token 系数乘 sampled score 与 correction。`get_score_centering_terms` 仍提供 top-k 长尾近似和 score-centering 的 top-p replay。
 - sampler top-k ID、概率及 top-p support 已经随 rollout 传递，复用现有数据，不应重新用当前权重计算 sampler。`slime/utils/score_centering.py` 的 tail 模型为剩余 sampler mass 按 trainer 尾部分布分配。
 - `actor.py` 的 reference 前向目前输出 sampled-token `ref_log_probs`；KL baseline 需要同一 support 上的 reference 概率，top-k 论文式完整尾部期望还需要 reference 尾部的信息。仅获取 head reference logprob 并忽略尾巴是新的近似，不能称作论文同等实现。精确尾部需要设计按 TP/CP 分片的 reference/trainer 联合归约或分块计算，评估中间数据成本；不得默认缓存全量 `[tokens, vocab]`。
 - 现有 `--ref-update-interval` 是按 rollout 硬复制，不是 EMA。reference 前向当前 `use_rollout_top_p_replay=False`；支持 top-p 时应明确 Q/P 的归一化分布并测试，不得把 support 归一化 Q 和全词表 P 隐式混用。
 
 ## 执行步骤
 
-1. 固定接口和参数：增加独立开关及 KL baseline 开关，复用或清晰映射 `kl_loss_coef`；启动时验证 REINFORCE、SC、reference、采样设置和不兼容组合。确保 `kl_coef=0`，避免 reward KL 与局部 KL 双重计入。确认采样 temperature 对 Q/P 的定义一致。
-2. 优先实现无 baseline 的 centered local KL：使用现有 sampled reference logprob，构造 detached `A - λδ` 并用于 sampled score 与 score-centering correction；禁止原 KL loss 重复叠加。先验证梯度，再增加 baseline。该阶段不需要 reference 全词表信息。
-3. 扩展 reference forward 与 batch 数据流，计算 baseline 所需概率或充分统计量；对 top-k head 和尾部共同建立与现有 sampler 近似一致的公式。按 TP 分片、CP 切片、pipeline microbatch 处理，并考虑内存和数据传输；可先用微小词表的全词表实现作为 oracle。考虑 Q 在训练 forward 中变化，而 reference forward 较早执行，不能把依赖当前 Q 的尾部期望过早固定。
-4. 可选支持 top-p：对记录 support 分别定义 Q、P 的归一化及 KL、对齐 sampled token，并单独验证；记录其目标与论文 full-support 前提的区别。若暂不实现，参数校验明确拒绝。
-5. 增加 EMA reference：明确 `P ← decay*P + (1-decay)*Q` 的更新频率以 optimizer step 计，初始化、低精度累积策略、分片模型、offload、reference 一致性和 checkpoint/restart 状态均需设计。不要将现有 rollout 级硬复制误称 EMA；若 train() 内有多个 optimizer step，必须在正确的 step 钩子更新，不能简单在 train_actor 末尾更新一次。
-6. 完成参数说明、日志和训练样例。报告 reward 项、KL 项、baseline、KL 系数分布、sampler head mass、有效 token、梯度有限性；保留关闭状态的原有配置行为。
+1. **部分完成：固定接口和参数**：增加独立开关及 KL baseline 开关，复用或清晰映射 `kl_loss_coef`；启动时验证 REINFORCE、SC、reference、采样设置和不兼容组合。确保 `kl_coef=0`，避免 reward KL 与局部 KL 双重计入。确认采样 temperature 对 Q/P 的定义一致。
+2. **已完成：无 baseline 的 centered local KL**：使用现有 sampled reference logprob，构造 detached `A - λδ` 并用于 sampled score 与 score-centering correction；禁止原 KL loss 重复叠加。先验证梯度，再增加 baseline。该阶段不需要 reference 全词表信息。
+3. **未完成：扩展 reference forward 与 batch 数据流**，计算 baseline 所需概率或充分统计量；对 top-k head 和尾部共同建立与现有 sampler 近似一致的公式。按 TP 分片、CP 切片、pipeline microbatch 处理，并考虑内存和数据传输；可先用微小词表的全词表实现作为 oracle。考虑 Q 在训练 forward 中变化，而 reference forward 较早执行，不能把依赖当前 Q 的尾部期望过早固定。
+4. **已拒绝，支持未实现：可选 top-p**：对记录 support 分别定义 Q、P 的归一化及 KL、对齐 sampled token，并单独验证；记录其目标与论文 full-support 前提的区别。若暂不实现，参数校验明确拒绝。
+5. **未完成：EMA reference**：明确 `P ← decay*P + (1-decay)*Q` 的更新频率以 optimizer step 计，初始化、低精度累积策略、分片模型、offload、reference 一致性和 checkpoint/restart 状态均需设计。不要将现有 rollout 级硬复制误称 EMA；若 train() 内有多个 optimizer step，必须在正确的 step 钩子更新，不能简单在 train_actor 末尾更新一次。
+6. **部分完成：参数说明、日志和训练样例**。报告 reward 项、KL 项、baseline、KL 系数分布、sampler head mass、有效 token、梯度有限性；保留关闭状态的原有配置行为。
 
 ## 验收与实验
 
