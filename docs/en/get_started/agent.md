@@ -20,7 +20,24 @@ This page is a roadmap: use it to decide which docs and examples to read when pl
 
 Most agentic RL tasks should start with `--custom-generate-function-path`. This function converts one agent execution into slime-trainable `Sample` objects: fill `tokens`, `response_length`, `loss_mask`, and `status`, then either fill `reward` directly or let `--custom-rm-path` compute it.
 
-The agent workflow itself may speak in strings, chat messages, tool calls, environment observations, or framework-specific events. The training target, however, should stay token based. Preserve the model-sampled token ids and use `loss_mask` to separate trainable model output from prompt, template, tool-observation, or environment text.
+The agent workflow itself may speak in strings, chat messages, tool calls, environment observations, or framework-specific events. Preserve the model-sampled token IDs in the training sample.
+
+`Sample.tokens` contains the initial prompt followed by the response. `loss_mask` covers just the response and has `response_length` entries. An assistant header added by `add_generation_prompt=True` in the initial prompt has no mask entry. Tool observations and template tokens inserted in later turns remain in the response with mask `0`. A stop token sampled by the model gets mask `1` if the sampler returns that token ID as part of the response.
+
+The following example uses `101, 102` for the initial prompt, `301, 302` for a tool observation and the next turn's template tokens, and `203` for a sampled stop token.
+
+```python
+from slime.utils.types import Sample
+
+sample = Sample(tokens=[101, 102])
+sample.append_response_tokens(tokens=[201], log_probs=[-0.4])
+sample.append_response_tokens(tokens=[301, 302], trainable=False)
+sample.append_response_tokens(tokens=[202, 203], log_probs=[-0.3, -0.2])
+
+assert sample.tokens == [101, 102, 201, 301, 302, 202, 203]
+assert sample.response_length == 5
+assert sample.loss_mask == [1, 0, 0, 1, 1]
+```
 
 If one prompt rollout corresponds to one training sample, return a single `Sample`. If one rollout splits into multiple trainable segments, such as subagent trajectories, main-agent continuations, or pre/post-compaction segments, return `list[Sample]` and set the same `rollout_id` on all sibling samples. slime then keeps those samples together for train-step splitting and loss aggregation instead of counting them as independent rollouts.
 
