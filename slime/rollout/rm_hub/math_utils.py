@@ -168,6 +168,10 @@ TUPLE_CHARS = "()[]"
 def _sympy_parse(expr: str):
     """Parses an expression with sympy."""
     py_expr = expr.replace("^", "**")
+    # parse_expr evaluates Python. Restrict the input to plain math (ASCII only, no quotes or
+    # attribute access) so sympy helpers cannot re-parse a string argument with full builtins.
+    if not re.fullmatch(r"[0-9a-z+\-*/().,=<>!\s]*", py_expr) or re.search(r"\.\s*[a-z_]", py_expr):
+        raise ValueError("expression not allowed")
     # We allow basic SymPy names but no builtins to prevent arbitrary code execution
     # This whitelist approach ensures SymPy's internal transformations (like Integer) still work
     safe_dict = {k: v for k, v in sympy.__dict__.items() if not k.startswith("_")}
