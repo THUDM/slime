@@ -1,5 +1,6 @@
 from argparse import Namespace
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -12,6 +13,8 @@ from slime.data.tensor import TensorRef
 from slime.utils.distributed_utils import distributed_masked_whiten
 from slime.utils.misc import load_function
 from slime.utils.ppo_utils import (
+    _get_vocab_parallel_rank_size,
+    calculate_linear_log_probs_and_entropy,
     calculate_log_probs_and_entropy,
     calculate_ragged_log_probs,
     calculate_topk_log_probs,
@@ -531,6 +534,212 @@ def _extract_per_sample(
     return log_probs_list, entropy_list
 
 
+@dataclass
+class DeferredLMHead:
+    """Pre-LM-head hidden states and output-layer weights captured for chunked projection."""
+
+    hidden_states: torch.Tensor
+    weight: torch.Tensor
+    bias: torch.Tensor | None = None
+    sequence_parallel: bool = False
+    output_dtype: torch.dtype | None = None
+
+
+class _FallbackGatherFromSPRegion(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input_: torch.Tensor, tp_group) -> torch.Tensor:
+        ctx.tp_group = tp_group
+        _, world_size = _get_vocab_parallel_rank_size(tp_group)
+        if world_size == 1:
+            return input_
+        gathered = [torch.empty_like(input_) for _ in range(world_size)]
+        dist.all_gather(gathered, input_.contiguous(), group=tp_group)
+        return torch.cat(gathered, dim=0)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
+        rank, world_size = _get_vocab_parallel_rank_size(ctx.tp_group)
+        if world_size == 1:
+            return grad_output, None
+        grad_full = grad_output.contiguous()
+        dist.all_reduce(grad_full, op=dist.ReduceOp.SUM, group=ctx.tp_group)
+        return grad_full.chunk(world_size, dim=0)[rank].contiguous(), None
+
+
+class _FallbackCopyToTPRegion(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input_: torch.Tensor, tp_group) -> torch.Tensor:
+        ctx.tp_group = tp_group
+        return input_
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
+        _, world_size = _get_vocab_parallel_rank_size(ctx.tp_group)
+        if world_size == 1:
+            return grad_output, None
+        grad_input = grad_output.clone()
+        dist.all_reduce(grad_input, op=dist.ReduceOp.SUM, group=ctx.tp_group)
+        return grad_input, None
+
+
+def _gather_from_sp_region(hidden_states: torch.Tensor, tp_group) -> torch.Tensor:
+    try:
+        from megatron.core import tensor_parallel
+    except ImportError:
+        tensor_parallel = None
+    if (
+        tensor_parallel is not None
+        and hasattr(tensor_parallel, "gather_from_sequence_parallel_region")
+        and hasattr(mpu, "get_tensor_model_parallel_group")
+        and tp_group is mpu.get_tensor_model_parallel_group()
+        and tp_group is not None
+    ):
+        return tensor_parallel.gather_from_sequence_parallel_region(hidden_states, tensor_parallel_output_grad=True)
+    return _FallbackGatherFromSPRegion.apply(hidden_states, tp_group)
+
+
+def _copy_to_tp_region(hidden_states: torch.Tensor, tp_group) -> torch.Tensor:
+    _, world_size = _get_vocab_parallel_rank_size(tp_group)
+    if world_size <= 1:
+        return hidden_states
+    try:
+        from megatron.core import tensor_parallel
+    except ImportError:
+        tensor_parallel = None
+    if (
+        tensor_parallel is not None
+        and hasattr(tensor_parallel, "copy_to_tensor_model_parallel_region")
+        and hasattr(mpu, "get_tensor_model_parallel_group")
+        and tp_group is mpu.get_tensor_model_parallel_group()
+        and tp_group is not None
+    ):
+        return tensor_parallel.copy_to_tensor_model_parallel_region(hidden_states)
+    return _FallbackCopyToTPRegion.apply(hidden_states, tp_group)
+
+
+def _build_response_layout(
+    T: int,
+    vocab_local: int,
+    device: torch.device,
+    unconcat_tokens: list[torch.Tensor],
+    total_lengths: list[int],
+    response_lengths: list[int],
+    allgather_cp: bool,
+    top_p_token_ids: list[list[int] | torch.Tensor | TensorRef] | None = None,
+    top_p_token_offsets: list[list[int] | torch.Tensor | TensorRef] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, list[int], torch.Tensor | None]:
+    """Build compact response row indices, target tokens, sample lengths, and optional top-p mask."""
+    cp_size = mpu.get_context_parallel_world_size()
+    row_chunks: list[torch.Tensor] = []
+    token_chunks: list[torch.Tensor] = []
+    sample_lengths: list[int] = []
+    has_top_p = top_p_token_ids is not None and top_p_token_offsets is not None
+    top_p_spans: list[tuple[int, int, int, int]] | None = [] if has_top_p else None
+    compact_cursor = 0
+
+    if cp_size > 1 and not allgather_cp:
+        pos = 0
+        for sample_idx, (tokens, total_length, response_length) in enumerate(
+            zip(unconcat_tokens, total_lengths, response_lengths, strict=False)
+        ):
+            prompt_length = total_length - response_length
+            chunk_size_cp, chunks_offset, logits_offset, tokens_offset = get_logits_and_tokens_offset_with_cp(
+                total_length, response_length
+            )
+            sample_len = 0
+            for half, base in ((0, pos), (1, pos + chunk_size_cp)):
+                lo = logits_offset[half][0] - chunks_offset[half][0]
+                hi = logits_offset[half][1] - chunks_offset[half][0]
+                span_len = hi - lo
+                if span_len > 0:
+                    row_chunks.append(torch.arange(base + lo, base + hi, dtype=torch.long, device=device))
+                    token_chunks.append(
+                        tokens[tokens_offset[half][0] : tokens_offset[half][1]].to(device=device, dtype=torch.long)
+                    )
+                    if top_p_spans is not None:
+                        top_p_spans.append(
+                            (sample_idx, tokens_offset[half][0] - prompt_length, compact_cursor, span_len)
+                        )
+                    compact_cursor += span_len
+                    sample_len += span_len
+            sample_lengths.append(sample_len)
+            pos += 2 * chunk_size_cp
+    elif allgather_cp:
+        cp_rank = mpu.get_context_parallel_rank()
+        chunk_start = cp_rank * T
+        chunk_end = chunk_start + T
+        seq_start = 0
+        for sample_idx, (tokens, total_length, response_length) in enumerate(
+            zip(unconcat_tokens, total_lengths, response_lengths, strict=False)
+        ):
+            prompt_length = total_length - response_length
+            logit_global_start = seq_start + prompt_length - 1
+            logit_global_end = seq_start + total_length - 1
+            s = max(logit_global_start, chunk_start)
+            e = min(logit_global_end, chunk_end)
+            if e <= s:
+                sample_lengths.append(0)
+            else:
+                span_len = e - s
+                row_chunks.append(torch.arange(s - chunk_start, e - chunk_start, dtype=torch.long, device=device))
+                token_chunks.append(
+                    tokens[(s + 1) - seq_start : (e + 1) - seq_start].to(device=device, dtype=torch.long)
+                )
+                if top_p_spans is not None:
+                    top_p_spans.append((sample_idx, s - logit_global_start, compact_cursor, span_len))
+                compact_cursor += span_len
+                sample_lengths.append(span_len)
+            seq_start += total_length
+    else:
+        offset = 0
+        for sample_idx, (tokens, total_length, response_length) in enumerate(
+            zip(unconcat_tokens, total_lengths, response_lengths, strict=False)
+        ):
+            end = offset + total_length
+            start = end - response_length
+            if response_length <= 0:
+                sample_lengths.append(0)
+            else:
+                row_chunks.append(torch.arange(start - 1, end - 1, dtype=torch.long, device=device))
+                token_chunks.append(
+                    tokens[total_length - response_length : total_length].to(device=device, dtype=torch.long)
+                )
+                if top_p_spans is not None:
+                    top_p_spans.append((sample_idx, 0, compact_cursor, response_length))
+                compact_cursor += response_length
+                sample_lengths.append(response_length)
+            offset += total_length
+
+    response_rows = torch.cat(row_chunks, dim=0) if row_chunks else torch.empty((0,), dtype=torch.long, device=device)
+    response_tokens = (
+        torch.cat(token_chunks, dim=0) if token_chunks else torch.empty((0,), dtype=torch.long, device=device)
+    )
+
+    top_p_keep_mask = None
+    if has_top_p:
+        tp_rank = mpu.get_tensor_model_parallel_rank()
+        vocab_start = tp_rank * vocab_local
+        vocab_end = vocab_start + vocab_local
+        resolved_offsets = [
+            t.load().tolist() if isinstance(t, TensorRef) else t.tolist() if torch.is_tensor(t) else list(t)
+            for t in top_p_token_offsets
+        ]
+        top_p_keep_mask = torch.ones((compact_cursor, vocab_local), dtype=torch.bool, device=device)
+        for sample_idx, resp_start, local_start, span_len in top_p_spans:
+            _fill_topp_mask_rows(
+                top_p_keep_mask,
+                top_p_token_ids[sample_idx],
+                resolved_offsets[sample_idx],
+                resp_start,
+                local_start,
+                span_len,
+                vocab_start,
+                vocab_end,
+            )
+
+    return response_rows, response_tokens, sample_lengths, top_p_keep_mask
+
+
 def get_log_probs_and_entropy(
     logits: torch.Tensor,
     *,
@@ -542,72 +751,119 @@ def get_log_probs_and_entropy(
     non_loss_data: bool = True,
     top_p_token_ids: list[list[int]] | None = None,
     top_p_token_offsets: list[list[int]] | None = None,
+    deferred_lm_head: DeferredLMHead | None = None,
 ) -> dict[str, list[torch.Tensor]]:
     """Compute per-token log-probabilities (and optionally entropy) on responses.
 
-    Computes on the **full** logits ``[T, V]`` tensor at once (instead of
-    per-sample slicing) so backward traverses ``[T, V]`` only once, then
-    extracts per-sample response portions.
+    When ``deferred_lm_head`` is provided, projects only response hidden states
+    through the LM head in row chunks so the full ``[T, V_local]`` FP32 logits
+    and gradient tensors are never materialized. Otherwise computes on the full
+    ``[T, V]`` logits tensor and slices per-sample response spans.
 
     If rollout top-p replay is provided, the keep-mask is applied only to
     log-probabilities; entropy is always computed from the unmasked logits.
     """
     assert non_loss_data
-    assert logits.dtype == torch.float32, f"{logits.dtype}"
-    assert len(logits.shape) == 3, f"{logits.shape}"
-    assert logits.size(0) == 1, f"{logits.shape}"
-    logits = logits.squeeze(0)
-
-    # Apply rollout temperature scaling to logits to match rollout-time log-probs.
     rollout_temperature = getattr(args, "rollout_temperature", 1.0)
-    if rollout_temperature != 1.0:
-        logits = logits / rollout_temperature
-    logits = logits.contiguous()
-    T = logits.size(0)
-    device = logits.device
     tp_group = mpu.get_tensor_model_parallel_group()
     chunk_size = args.log_probs_chunk_size
     # Keep entropy metrics, but skip saving entropy-backward activations when
     # the entropy term cannot affect the loss.
     with_entropy_grad = with_entropy and getattr(args, "entropy_coef", 0.0) != 0
 
-    # --- build full shifted-token target tensor ---
-    full_tokens = _build_shifted_tokens(T, device, unconcat_tokens, total_lengths, response_lengths, args.allgather_cp)
+    if deferred_lm_head is not None:
+        device = deferred_lm_head.hidden_states.device
+        vocab_local = deferred_lm_head.weight.size(0)
+        if deferred_lm_head.sequence_parallel:
+            full_hidden = _gather_from_sp_region(deferred_lm_head.hidden_states, tp_group).squeeze(1)
+        else:
+            full_hidden = deferred_lm_head.hidden_states.squeeze(1)
+        T = full_hidden.size(0)
 
-    # --- build top-p nucleus keep-mask (logprob only; entropy stays unmasked) ---
-    top_p_keep_mask = None
-    if top_p_token_ids is not None and top_p_token_offsets is not None:
-        top_p_keep_mask = _build_topp_keep_mask(
+        response_rows, response_tokens, sample_lengths, top_p_keep_mask = _build_response_layout(
             T,
-            logits.size(-1),
+            vocab_local,
             device,
-            top_p_token_ids,
-            top_p_token_offsets,
+            unconcat_tokens,
+            total_lengths,
+            response_lengths,
+            args.allgather_cp,
+            top_p_token_ids=top_p_token_ids,
+            top_p_token_offsets=top_p_token_offsets,
+        )
+        response_hidden = full_hidden.index_select(0, response_rows) if response_rows.numel() else full_hidden[:0]
+        del full_hidden
+        if not deferred_lm_head.sequence_parallel:
+            response_hidden = _copy_to_tp_region(response_hidden, tp_group)
+
+        log_prob_resp, entropy_resp = calculate_linear_log_probs_and_entropy(
+            response_hidden,
+            deferred_lm_head.weight,
+            deferred_lm_head.bias,
+            response_tokens,
+            tp_group,
+            with_entropy=with_entropy,
+            with_entropy_grad=with_entropy_grad,
+            chunk_size=chunk_size,
+            log_prob_keep_mask=top_p_keep_mask,
+            temperature=rollout_temperature,
+            output_dtype=deferred_lm_head.output_dtype,
+        )
+        log_prob_resp = log_prob_resp.squeeze(-1)
+        log_probs_list = list(log_prob_resp.split(sample_lengths, dim=0))
+        entropy_list = list(entropy_resp.split(sample_lengths, dim=0)) if entropy_resp is not None else []
+    else:
+        assert logits.dtype == torch.float32, f"{logits.dtype}"
+        assert len(logits.shape) == 3, f"{logits.shape}"
+        assert logits.size(0) == 1, f"{logits.shape}"
+        logits = logits.squeeze(0)
+
+        # Apply rollout temperature scaling to logits to match rollout-time log-probs.
+        if rollout_temperature != 1.0:
+            logits = logits / rollout_temperature
+        logits = logits.contiguous()
+        T = logits.size(0)
+        device = logits.device
+
+        # --- build full shifted-token target tensor ---
+        full_tokens = _build_shifted_tokens(
+            T, device, unconcat_tokens, total_lengths, response_lengths, args.allgather_cp
+        )
+
+        # --- build top-p nucleus keep-mask (logprob only; entropy stays unmasked) ---
+        top_p_keep_mask = None
+        if top_p_token_ids is not None and top_p_token_offsets is not None:
+            top_p_keep_mask = _build_topp_keep_mask(
+                T,
+                logits.size(-1),
+                device,
+                top_p_token_ids,
+                top_p_token_offsets,
+                total_lengths,
+                response_lengths,
+                args.allgather_cp,
+            )
+
+        # --- compute on full [T,V] logits at once via calculate_log_probs_and_entropy ---
+        log_prob_full, entropy_full = calculate_log_probs_and_entropy(
+            logits,
+            full_tokens,
+            tp_group,
+            with_entropy=with_entropy,
+            with_entropy_grad=with_entropy_grad,
+            chunk_size=chunk_size,
+            log_prob_keep_mask=top_p_keep_mask,
+        )
+        log_prob_full = log_prob_full.squeeze(-1)  # [T, 1] -> [T]
+
+        # --- extract per-sample response portions ---
+        log_probs_list, entropy_list = _extract_per_sample(
+            log_prob_full,
+            entropy_full,
             total_lengths,
             response_lengths,
             args.allgather_cp,
         )
-
-    # --- compute on full [T,V] logits at once via calculate_log_probs_and_entropy ---
-    log_prob_full, entropy_full = calculate_log_probs_and_entropy(
-        logits,
-        full_tokens,
-        tp_group,
-        with_entropy=with_entropy,
-        with_entropy_grad=with_entropy_grad,
-        chunk_size=chunk_size,
-        log_prob_keep_mask=top_p_keep_mask,
-    )
-    log_prob_full = log_prob_full.squeeze(-1)  # [T, 1] -> [T]
-
-    # --- extract per-sample response portions ---
-    log_probs_list, entropy_list = _extract_per_sample(
-        log_prob_full,
-        entropy_full,
-        total_lengths,
-        response_lengths,
-        args.allgather_cp,
-    )
 
     res = {"log_probs": log_probs_list}
     if with_entropy:
@@ -1174,6 +1430,7 @@ def policy_loss_function(
         total_lengths=total_lengths,
         response_lengths=response_lengths,
         with_entropy=True,
+        deferred_lm_head=batch.get("_deferred_lm_head"),
         **get_rollout_top_p_logprob_kwargs(args, batch),
     )
 
@@ -1344,7 +1601,7 @@ def policy_loss_function(
 
     # make sure the gradient could backprop correctly.
     if log_probs.numel() == 0:
-        loss += 0 * logits.sum()
+        loss = loss + 0 * logits.sum() + 0 * log_probs.sum()
 
     train_rollout_logprob_abs_diff = None
     if "rollout_log_probs" in batch and batch["rollout_log_probs"]:
@@ -1478,6 +1735,7 @@ def sft_loss_function(
         total_lengths=total_lengths,
         response_lengths=response_lengths,
         with_entropy=False,
+        deferred_lm_head=batch.get("_deferred_lm_head"),
     )
 
     log_probs = log_probs_and_entropy["log_probs"]
@@ -1486,7 +1744,7 @@ def sft_loss_function(
 
     # make sure the gradient could backprop correctly.
     if log_probs.numel() == 0:
-        loss += 0 * logits.sum()
+        loss = loss + 0 * logits.sum() + 0 * log_probs.sum()
 
     return (
         loss,

@@ -978,3 +978,356 @@ def calculate_log_probs_and_entropy(
             entropy = logits.new_zeros((0,))
 
     return log_prob, entropy
+
+
+def _project_logits_chunk(
+    hidden_chunk: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    *,
+    output_dtype: torch.dtype | None = None,
+    temperature: float = 1.0,
+) -> torch.Tensor:
+    if output_dtype == torch.float32 and hidden_chunk.dtype != torch.float32:
+        if hidden_chunk.is_cuda and weight.is_cuda and hidden_chunk.dtype == weight.dtype:
+            if bias is not None:
+                logits_chunk = torch.addmm(bias.float(), hidden_chunk, weight.t(), out_dtype=torch.float32)
+            else:
+                logits_chunk = torch.mm(hidden_chunk, weight.t(), out_dtype=torch.float32)
+        else:
+            logits_chunk = F.linear(
+                hidden_chunk.float(),
+                weight.float(),
+                None if bias is None else bias.float(),
+            )
+    else:
+        logits_chunk = F.linear(hidden_chunk, weight, bias)
+        if output_dtype is not None and logits_chunk.dtype != output_dtype:
+            logits_chunk = logits_chunk.to(dtype=output_dtype)
+
+    if logits_chunk.dtype != torch.float32:
+        logits_chunk = logits_chunk.float()
+    if temperature != 1.0:
+        logits_chunk.div_(temperature)
+    return logits_chunk
+
+
+class _ChunkedLinearLogProbEntropy(torch.autograd.Function):
+    """Stream LM-head projection into vocab-parallel log-prob/entropy row chunks.
+
+    Avoids materializing the full ``[T, V_local]`` FP32 logits and gradient tensors.
+    Saves only caller-owned ``[N, H]`` hidden states plus ``O(N)`` per-row softmax
+    normalizers so backward needs no vocabulary reductions or TP collectives.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        tokens: torch.Tensor,
+        keep_mask: torch.Tensor | None,
+        tp_group,
+        with_entropy: bool,
+        with_entropy_grad: bool,
+        chunk_size: int,
+        temperature: float,
+        output_dtype: torch.dtype | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with_entropy_grad = bool(with_entropy and with_entropy_grad)
+        n = hidden_states.size(0)
+        vocab_local = weight.size(0)
+        rank, _ = _get_vocab_parallel_rank_size(tp_group)
+        vocab_start = rank * vocab_local
+        vocab_end = vocab_start + vocab_local
+        step = chunk_size if chunk_size > 0 else max(n, 1)
+
+        device = hidden_states.device
+        log_prob = torch.empty((n, 1), device=device, dtype=torch.float32)
+        entropy = log_prob.new_empty((n,) if with_entropy else (0,))
+        lp_maxima = torch.empty((n, 1), device=device, dtype=torch.float32)
+        lp_denominators = torch.empty((n, 1), device=device, dtype=torch.float32)
+        ent_sum_p_z = log_prob.new_empty((n, 1) if with_entropy_grad else (0, 1))
+        save_separate_ent_norm = with_entropy_grad and keep_mask is not None
+        ent_maxima = log_prob.new_empty((n, 1) if save_separate_ent_norm else (0, 1))
+        ent_denominators = log_prob.new_empty((n, 1) if save_separate_ent_norm else (0, 1))
+
+        for start in range(0, n, step):
+            end = min(start + step, n)
+            z = _project_logits_chunk(
+                hidden_states[start:end],
+                weight,
+                bias,
+                output_dtype=output_dtype,
+                temperature=temperature,
+            )
+            target_chunk = tokens[start:end]
+            on_shard = (target_chunk >= vocab_start) & (target_chunk < vocab_end)
+            local_target = (target_chunk - vocab_start).clamp(0, vocab_local - 1)
+            rows = torch.arange(end - start, device=device)
+
+            if keep_mask is None:
+                z_max = z.max(dim=-1, keepdim=True).values
+                _maybe_all_reduce(z_max, dist.ReduceOp.MAX, tp_group)
+                norm_z = z - z_max if with_entropy else z.sub_(z_max)
+                predicted = norm_z[rows, local_target].masked_fill_(~on_shard, 0.0).unsqueeze(-1)
+                _maybe_all_reduce(predicted, dist.ReduceOp.SUM, tp_group)
+                exp_z = norm_z.exp_()
+                denom = exp_z.sum(dim=-1, keepdim=True)
+                _maybe_all_reduce(denom, dist.ReduceOp.SUM, tp_group)
+                log_prob[start:end] = predicted - denom.log()
+                lp_maxima[start:end] = z_max
+                lp_denominators[start:end] = denom
+                if with_entropy:
+                    p = exp_z.div_(denom)
+                    sum_pz = (
+                        torch.einsum("ij,ij->i", p, z).unsqueeze(-1)
+                        if p.is_cuda
+                        else (p * z).sum(dim=-1, keepdim=True)
+                    )
+                    _maybe_all_reduce(sum_pz, dist.ReduceOp.SUM, tp_group)
+                    entropy[start:end] = (z_max + denom.log() - sum_pz).squeeze(-1)
+                    if with_entropy_grad:
+                        ent_sum_p_z[start:end] = sum_pz
+                    del p, sum_pz
+                del z, norm_z, exp_z, z_max, denom, predicted
+            else:
+                if with_entropy:
+                    e_max = z.max(dim=-1, keepdim=True).values
+                    _maybe_all_reduce(e_max, dist.ReduceOp.MAX, tp_group)
+                    exp_e = (z - e_max).exp_()
+                    e_denom = exp_e.sum(dim=-1, keepdim=True)
+                    _maybe_all_reduce(e_denom, dist.ReduceOp.SUM, tp_group)
+                    p_ent = exp_e.div_(e_denom)
+                    sum_pz = (
+                        torch.einsum("ij,ij->i", p_ent, z).unsqueeze(-1)
+                        if p_ent.is_cuda
+                        else (p_ent * z).sum(dim=-1, keepdim=True)
+                    )
+                    _maybe_all_reduce(sum_pz, dist.ReduceOp.SUM, tp_group)
+                    entropy[start:end] = (e_max + e_denom.log() - sum_pz).squeeze(-1)
+                    if with_entropy_grad:
+                        ent_maxima[start:end] = e_max
+                        ent_denominators[start:end] = e_denom
+                        ent_sum_p_z[start:end] = sum_pz
+                    del exp_e, p_ent, sum_pz, e_max, e_denom
+
+                local_rows = torch.nonzero(on_shard, as_tuple=False).squeeze(-1)
+                saved_targets = z[local_rows, local_target[local_rows]] if local_rows.numel() > 0 else None
+                z.masked_fill_(~keep_mask[start:end], float("-inf"))
+                if saved_targets is not None:
+                    z[local_rows, local_target[local_rows]] = saved_targets
+                z_max = z.max(dim=-1, keepdim=True).values
+                _maybe_all_reduce(z_max, dist.ReduceOp.MAX, tp_group)
+                z.sub_(z_max)
+                predicted = z[rows, local_target].masked_fill_(~on_shard, 0.0).unsqueeze(-1)
+                _maybe_all_reduce(predicted, dist.ReduceOp.SUM, tp_group)
+                z.exp_()
+                denom = z.sum(dim=-1, keepdim=True)
+                _maybe_all_reduce(denom, dist.ReduceOp.SUM, tp_group)
+                log_prob[start:end] = predicted - denom.log()
+                lp_maxima[start:end] = z_max
+                lp_denominators[start:end] = denom
+                del z, z_max, denom, predicted, local_rows, saved_targets
+
+        ctx.save_for_backward(
+            hidden_states,
+            weight,
+            bias,
+            tokens,
+            keep_mask,
+            lp_maxima,
+            lp_denominators,
+            ent_maxima,
+            ent_denominators,
+            ent_sum_p_z,
+        )
+        ctx.vocab_start = vocab_start
+        ctx.with_entropy_grad = with_entropy_grad
+        ctx.chunk_size = step
+        ctx.temperature = temperature
+        ctx.output_dtype = output_dtype
+        if not with_entropy_grad:
+            ctx.mark_non_differentiable(entropy)
+        return log_prob, entropy
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_log_prob, grad_entropy):
+        (
+            hidden_states,
+            weight,
+            bias,
+            tokens,
+            keep_mask,
+            lp_maxima,
+            lp_denominators,
+            ent_maxima,
+            ent_denominators,
+            ent_sum_p_z,
+        ) = ctx.saved_tensors
+        n = hidden_states.size(0)
+        vocab_local = weight.size(0)
+        vocab_start = ctx.vocab_start
+        vocab_end = vocab_start + vocab_local
+        need_dhidden = ctx.needs_input_grad[0]
+        need_dweight = ctx.needs_input_grad[1]
+        need_dbias = bias is not None and ctx.needs_input_grad[2]
+
+        grad_hidden = torch.empty_like(hidden_states) if need_dhidden else None
+        use_weight_main_grad = (
+            need_dweight
+            and getattr(weight, "main_grad", None) is not None
+            and hasattr(weight, "grad_added_to_main_grad")
+        )
+        grad_weight_target = (
+            weight.main_grad
+            if use_weight_main_grad
+            else (torch.zeros(weight.shape, device=weight.device, dtype=torch.float32) if need_dweight else None)
+        )
+
+        use_bias_main_grad = (
+            need_dbias and getattr(bias, "main_grad", None) is not None and hasattr(bias, "grad_added_to_main_grad")
+        )
+        grad_bias_target = (
+            bias.main_grad
+            if use_bias_main_grad
+            else (torch.zeros(bias.shape, device=bias.device, dtype=torch.float32) if need_dbias else None)
+        )
+
+        for start in range(0, n, ctx.chunk_size):
+            end = min(start + ctx.chunk_size, n)
+            h_chunk = hidden_states[start:end]
+            z = _project_logits_chunk(
+                h_chunk,
+                weight,
+                bias,
+                output_dtype=ctx.output_dtype,
+                temperature=ctx.temperature,
+            )
+            target_chunk = tokens[start:end]
+            on_shard = (target_chunk >= vocab_start) & (target_chunk < vocab_end)
+            local_rows = torch.nonzero(on_shard, as_tuple=False).squeeze(-1)
+            local_target = target_chunk[local_rows] - vocab_start if local_rows.numel() > 0 else None
+            g_lp = grad_log_prob[start:end].reshape(-1, 1).float()
+
+            if keep_mask is None:
+                if ctx.with_entropy_grad:
+                    g_ent = grad_entropy[start:end].reshape(-1, 1).float()
+                    p = (z - lp_maxima[start:end]).exp_().div_(lp_denominators[start:end])
+                    grad_logits = z.neg_().add_(ent_sum_p_z[start:end]).mul_(g_ent).sub_(g_lp).mul_(p)
+                    del p
+                else:
+                    grad_logits = z.sub_(lp_maxima[start:end]).exp_().div_(lp_denominators[start:end]).mul_(-g_lp)
+                if local_target is not None:
+                    grad_logits[local_rows, local_target] += g_lp[local_rows, 0]
+            else:
+                grad_ent_logits = None
+                if ctx.with_entropy_grad:
+                    g_ent = grad_entropy[start:end].reshape(-1, 1).float()
+                    p_ent = (z - ent_maxima[start:end]).exp_().div_(ent_denominators[start:end])
+                    grad_ent_logits = (ent_sum_p_z[start:end] - z).mul_(g_ent).mul_(p_ent)
+                    del p_ent
+
+                saved_targets = z[local_rows, local_target] if local_target is not None else None
+                z.masked_fill_(~keep_mask[start:end], float("-inf"))
+                if saved_targets is not None:
+                    z[local_rows, local_target] = saved_targets
+                grad_logits = z.sub_(lp_maxima[start:end]).exp_().div_(lp_denominators[start:end]).mul_(-g_lp)
+                if local_target is not None:
+                    grad_logits[local_rows, local_target] += g_lp[local_rows, 0]
+                if grad_ent_logits is not None:
+                    grad_logits.add_(grad_ent_logits)
+                    del grad_ent_logits
+
+            if ctx.temperature != 1.0:
+                grad_logits.div_(ctx.temperature)
+
+            grad_mm = grad_logits if grad_logits.dtype == weight.dtype else grad_logits.to(dtype=weight.dtype)
+
+            if need_dbias:
+                bias_grad_src = grad_logits if ctx.output_dtype == torch.float32 else grad_mm.float()
+                grad_bias_target.add_(bias_grad_src.sum(dim=0).to(dtype=grad_bias_target.dtype))
+
+            if need_dhidden:
+                if grad_hidden.dtype == weight.dtype:
+                    torch.mm(grad_mm, weight, out=grad_hidden[start:end])
+                else:
+                    grad_hidden[start:end] = torch.mm(grad_mm.float(), weight.float()).to(dtype=grad_hidden.dtype)
+
+            if need_dweight:
+                if (
+                    grad_weight_target.dtype == torch.float32
+                    and grad_mm.is_cuda
+                    and grad_mm.dtype in (torch.bfloat16, torch.float16)
+                    and h_chunk.dtype == grad_mm.dtype
+                ):
+                    torch.addmm(
+                        grad_weight_target,
+                        grad_mm.t(),
+                        h_chunk,
+                        out_dtype=torch.float32,
+                        out=grad_weight_target,
+                    )
+                elif grad_weight_target.dtype == grad_mm.dtype == h_chunk.dtype:
+                    grad_weight_target.addmm_(grad_mm.t(), h_chunk)
+                else:
+                    grad_weight_target.add_(
+                        torch.mm(grad_mm.float().t(), h_chunk.float()).to(dtype=grad_weight_target.dtype)
+                    )
+
+            del grad_logits, grad_mm
+
+        if use_weight_main_grad:
+            weight.grad_added_to_main_grad = True
+            grad_weight = torch.zeros_like(weight)
+        elif need_dweight:
+            grad_weight = grad_weight_target.to(dtype=weight.dtype)
+        else:
+            grad_weight = None
+
+        if use_bias_main_grad:
+            bias.grad_added_to_main_grad = True
+            grad_bias = torch.zeros_like(bias)
+        elif need_dbias:
+            grad_bias = grad_bias_target.to(dtype=bias.dtype)
+        else:
+            grad_bias = None
+
+        return grad_hidden, grad_weight, grad_bias, None, None, None, None, None, None, None, None
+
+
+def calculate_linear_log_probs_and_entropy(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    tokens: torch.Tensor,
+    tp_group,
+    *,
+    with_entropy: bool = False,
+    chunk_size: int = -1,
+    log_prob_keep_mask: torch.Tensor | None = None,
+    with_entropy_grad: bool = True,
+    temperature: float = 1.0,
+    output_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    hidden_states = hidden_states.contiguous()
+    log_prob, entropy = _ChunkedLinearLogProbEntropy.apply(
+        hidden_states,
+        weight,
+        bias,
+        tokens,
+        log_prob_keep_mask,
+        tp_group,
+        with_entropy,
+        with_entropy_grad,
+        chunk_size,
+        temperature,
+        output_dtype,
+    )
+    if hidden_states.size(0) == 0:
+        log_prob = log_prob.squeeze(-1)
+    if not with_entropy:
+        entropy = None
+    return log_prob, entropy

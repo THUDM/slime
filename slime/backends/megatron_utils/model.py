@@ -35,8 +35,14 @@ from slime.utils.memory_utils import clear_memory
 from .arguments import use_gloo_process_groups
 from .checkpoint import load_checkpoint, save_checkpoint
 from .data import DataIterator, get_batch
-from .loss import ROLLOUT_TOP_P_TOKEN_KEYS, get_rollout_top_p_logprob_kwargs, loss_function
-from .model_provider import get_model_provider_func
+from .loss import (
+    ROLLOUT_TOP_P_TOKEN_KEYS,
+    DeferredLMHead,
+    get_log_probs_and_entropy,
+    get_rollout_top_p_logprob_kwargs,
+    loss_function,
+)
+from .model_provider import LinearForLastLayer, get_model_provider_func
 from .stateless_adam import StatelessAdam
 
 logger = logging.getLogger(__name__)
@@ -90,6 +96,129 @@ def _with_rollout_top_p_token_keys(args: Namespace, keys: Sequence[str]) -> list
     if args.rollout_top_p == 1.0:
         return list(keys)
     return [*keys, *ROLLOUT_TOP_P_TOKEN_KEYS]
+
+
+@dataclasses.dataclass
+class _DeferredLMHeadSlot:
+    value: DeferredLMHead | None = None
+
+
+def _resolve_deferrable_output_layer(
+    args: Namespace,
+    model_chunk,
+    *,
+    batch: dict,
+    for_training: bool,
+    callback=None,
+):
+    if getattr(args, "log_probs_chunk_size", -1) <= 0:
+        return None
+    if for_training:
+        if getattr(args, "loss_type", None) not in ("policy_loss", "sft_loss"):
+            return None
+        if getattr(args, "use_score_centering", False) or getattr(args, "enable_mtp_training", False):
+            return None
+    elif callback is not get_log_probs_and_entropy:
+        return None
+
+    total_lengths = batch.get("total_lengths") or ()
+    response_lengths = batch.get("response_lengths") or ()
+    if len(total_lengths) != len(response_lengths) or not all(
+        total > response >= 0 for total, response in zip(total_lengths, response_lengths, strict=False)
+    ):
+        return None
+
+    raw_module = model_chunk
+    while (
+        hasattr(raw_module, "module")
+        and not hasattr(raw_module, "output_layer")
+        and not hasattr(raw_module, "language_model")
+    ):
+        raw_module = raw_module.module
+
+    head_owner = getattr(raw_module, "language_model", None)
+    if head_owner is None:
+        head_owner = raw_module
+    if not getattr(head_owner, "post_process", False):
+        return None
+
+    config = getattr(head_owner, "config", None)
+    if (
+        getattr(config, "defer_embedding_wgrad_compute", False)
+        or getattr(config, "cpu_offloading", False)
+        or getattr(config, "use_mup", False)
+        or bool(getattr(config, "config_logger_dir", ""))
+    ):
+        return None
+
+    output_layer = getattr(head_owner, "output_layer", None)
+    if output_layer is None or isinstance(output_layer, LinearForLastLayer):
+        return None
+    if (
+        getattr(output_layer, "gather_output", False)
+        or getattr(output_layer, "fp8", False)
+        or getattr(output_layer, "_forward_hooks", None)
+    ):
+        return None
+    if getattr(output_layer, "weight", None) is None and not getattr(
+        head_owner, "share_embeddings_and_output_weights", False
+    ):
+        return None
+    return output_layer
+
+
+@contextmanager
+def _maybe_defer_lm_head(
+    args: Namespace,
+    model_chunk,
+    *,
+    batch: dict,
+    for_training: bool,
+    callback=None,
+):
+    slot = _DeferredLMHeadSlot()
+    output_layer = _resolve_deferrable_output_layer(
+        args,
+        model_chunk,
+        batch=batch,
+        for_training=for_training,
+        callback=callback,
+    )
+    if output_layer is None:
+        yield slot
+        return
+
+    orig_forward = output_layer.forward
+
+    def deferred_forward(input_: torch.Tensor, weight: torch.Tensor | None = None, runtime_gather_output=None):
+        if runtime_gather_output:
+            return orig_forward(input_, weight=weight, runtime_gather_output=runtime_gather_output)
+        if slot.value is not None:
+            raise RuntimeError("Deferred output_layer.forward was invoked more than once in a single forward_step.")
+        effective_weight = weight if weight is not None else output_layer.weight
+        if effective_weight is None or effective_weight.dtype not in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+        ):
+            return orig_forward(input_, weight=weight, runtime_gather_output=runtime_gather_output)
+        skip_bias_add = bool(getattr(output_layer, "skip_bias_add", False))
+        bias = getattr(output_layer, "bias", None)
+        slot.value = DeferredLMHead(
+            hidden_states=input_,
+            weight=effective_weight,
+            bias=None if skip_bias_add else bias,
+            sequence_parallel=bool(getattr(output_layer, "sequence_parallel", False)),
+            output_dtype=getattr(output_layer, "output_dtype", None),
+        )
+        anchor = input_[:1, :1, :1].float()
+        return anchor, (bias if skip_bias_add else None)
+
+    output_layer.forward = deferred_forward
+    try:
+        yield slot
+    finally:
+        output_layer.forward = orig_forward
 
 
 def _iter_critic_output_layers(model: Sequence[DDP]):
@@ -455,7 +584,8 @@ def forward_only(
         }
         if batch["multimodal_train_inputs"] is not None:
             forward_kwargs.update(batch["multimodal_train_inputs"])
-        output_tensor = model(**forward_kwargs)
+        with _maybe_defer_lm_head(args, model, batch=batch, for_training=False, callback=f) as deferred_slot:
+            output_tensor = model(**forward_kwargs)
 
         output_kwargs = {
             "args": args,
@@ -464,6 +594,8 @@ def forward_only(
             "response_lengths": response_lengths,
             "with_entropy": args.use_rollout_entropy,
         }
+        if deferred_slot.value is not None:
+            output_kwargs["deferred_lm_head"] = deferred_slot.value
         if use_rollout_top_p_replay:
             output_kwargs.update(get_rollout_top_p_logprob_kwargs(args, batch))
 
@@ -661,7 +793,10 @@ def train_one_step(
             if args.enable_mtp_training:
                 forward_kwargs["mtp_kwargs"] = {"mtp_labels": batch["tokens"]}
 
-            output_tensor = model(**forward_kwargs)
+            with _maybe_defer_lm_head(args, model, batch=batch, for_training=True) as deferred_slot:
+                output_tensor = model(**forward_kwargs)
+            if deferred_slot.value is not None:
+                batch["_deferred_lm_head"] = deferred_slot.value
 
         if os.environ.get("ENABLE_ROUTING_REPLAY", "0") == "1":
             os.environ["ROUTING_REPLAY_STAGE"] = old_stage
