@@ -132,15 +132,20 @@ def convert_qwen3_next_to_hf(args, name, param):
                 (f"model.layers.{layer_idx}.self_attn.v_proj.weight", v_param),
             ]
         elif rest == "self_attention.linear_qkv.bias":
-            param = param.view(args.num_query_groups, -1)
+            param = param.view(args.num_query_groups, -1, head_dim)
             q_bias, k_bias, v_bias = torch.split(
                 param,
-                split_size_or_sections=[value_num_per_group * head_dim, head_dim, head_dim],
+                split_size_or_sections=[2 * value_num_per_group, 1, 1],
                 dim=1,
             )
-            q_bias = q_bias.contiguous().flatten()
-            k_bias = k_bias.contiguous().flatten()
-            v_bias = v_bias.contiguous().flatten()
+            q_bias = (
+                q_bias.reshape(args.num_query_groups, 2, value_num_per_group, head_dim)
+                .transpose(1, 2)
+                .reshape(-1)
+                .contiguous()
+            )
+            k_bias = k_bias.reshape(-1).contiguous()
+            v_bias = v_bias.reshape(-1).contiguous()
             return [
                 (f"model.layers.{layer_idx}.self_attn.q_proj.bias", q_bias),
                 (f"model.layers.{layer_idx}.self_attn.k_proj.bias", k_bias),

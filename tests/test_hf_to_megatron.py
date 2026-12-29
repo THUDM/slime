@@ -30,6 +30,7 @@ from slime.backends.megatron_utils.hf_to_megatron.qwen import (
     qwen_hf_tensor,
     qwen_moe_hf_tensor,
 )
+from slime.backends.megatron_utils.hf_to_megatron.qwen3_5 import qwen3_5_hf_tensor
 from slime.backends.megatron_utils.hf_to_megatron.qwen3_next import qwen3_next_hf_tensor
 from slime.backends.megatron_utils.megatron_to_hf import _convert_to_hf_core, convert_to_hf
 from slime.backends.megatron_utils.megatron_to_hf.deepseekv3 import convert_deepseekv3_to_hf
@@ -39,6 +40,7 @@ from slime.backends.megatron_utils.megatron_to_hf.glm5_next import convert_glm5_
 from slime.backends.megatron_utils.megatron_to_hf.mimo import convert_mimo_to_hf
 from slime.backends.megatron_utils.megatron_to_hf.minimax_m2 import convert_minimax_m2_to_hf
 from slime.backends.megatron_utils.megatron_to_hf.qwen2 import convert_qwen2_to_hf
+from slime.backends.megatron_utils.megatron_to_hf.qwen3_5 import convert_qwen3_5_to_hf
 from slime.backends.megatron_utils.megatron_to_hf.qwen3_next import convert_qwen3_next_to_hf
 from slime.backends.megatron_utils.megatron_to_hf.qwen3moe import convert_qwen3moe_to_hf
 
@@ -193,6 +195,27 @@ _EXPORT_ARGS = types.SimpleNamespace(
             "qwen3_next",
             "module.module.decoder.layers.0.self_attention.linear_qkv.weight",
             (24, 8),
+        ),
+        (
+            qwen3_next_hf_tensor,
+            convert_qwen3_next_to_hf,
+            "qwen3_next",
+            "module.module.decoder.layers.0.self_attention.linear_qkv.bias",
+            (24,),
+        ),
+        (
+            qwen3_5_hf_tensor,
+            convert_qwen3_5_to_hf,
+            "qwen3_5",
+            "module.module.decoder.layers.0.self_attention.linear_qkv.weight",
+            (24, 8),
+        ),
+        (
+            qwen3_5_hf_tensor,
+            convert_qwen3_5_to_hf,
+            "qwen3_5",
+            "module.module.decoder.layers.0.self_attention.linear_qkv.bias",
+            (24,),
         ),
     ],
 )
@@ -452,6 +475,67 @@ def test_reader_dequantizes_block_scaled_fp8(tmp_path):
 
     assert loaded.dtype == torch.bfloat16
     assert torch.equal(loaded, weight.to(torch.bfloat16) * 2)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("loader", "exporter", "model_type", "layer_name", "hf_prefix"),
+    [
+        (
+            qwen3_next_hf_tensor,
+            convert_qwen3_next_to_hf,
+            "qwen3_next",
+            "module.module.decoder.layers.0.self_attention.linear_qkv.bias",
+            "model.layers.0",
+        ),
+        (
+            qwen3_next_hf_tensor,
+            convert_qwen3_next_to_hf,
+            "qwen3_next",
+            "module.module.mtp.layers.0.transformer_layer.self_attention.linear_qkv.bias",
+            "mtp.layers.0",
+        ),
+        (
+            qwen3_5_hf_tensor,
+            convert_qwen3_5_to_hf,
+            "qwen3_5",
+            "module.module.decoder.layers.0.self_attention.linear_qkv.bias",
+            "model.language_model.layers.0",
+        ),
+        (
+            qwen3_5_hf_tensor,
+            convert_qwen3_5_to_hf,
+            "qwen3_5",
+            "module.module.mtp.layers.0.transformer_layer.self_attention.linear_qkv.bias",
+            "mtp.layers.0",
+        ),
+    ],
+)
+def test_qwen3_gated_qkv_bias_hf_round_trip_matches_exact_layout(loader, exporter, model_type, layer_name, hf_prefix):
+    q_bias = torch.arange(16, dtype=torch.float32)
+    k_bias = torch.arange(4, dtype=torch.float32) + 100
+    v_bias = torch.arange(4, dtype=torch.float32) + 200
+    hf_inputs = {
+        f"{hf_prefix}.self_attn.q_proj.bias": q_bias,
+        f"{hf_prefix}.self_attn.k_proj.bias": k_bias,
+        f"{hf_prefix}.self_attn.v_proj.bias": v_bias,
+    }
+    config = types.SimpleNamespace(
+        model_type=model_type,
+        hidden_size=8,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=2,
+        num_hidden_layers=2,
+        tie_word_embeddings=False,
+    )
+
+    mcore_bias = loader(layer_name, Reader(**hf_inputs), config)
+    exported = dict(exporter(_EXPORT_ARGS, layer_name, mcore_bias))
+
+    assert set(exported) == set(hf_inputs)
+    for key, expected in hf_inputs.items():
+        assert torch.equal(exported[key], expected)
 
 
 if __name__ == "__main__":
