@@ -1,0 +1,76 @@
+--- a/sglang-deterministic.patch
++++ b/sglang-deterministic.patch
+@@ -1128,42 +1128,10 @@
+ index 6e7588d9..f7bbc2a0 100644
+ --- a/python/sglang/srt/layers/moe/token_dispatcher/deepep.py
+ +++ b/python/sglang/srt/layers/moe/token_dispatcher/deepep.py
+-@@ -28,10 +28,9 @@ from sglang.srt.layers.moe.utils import (
+-     get_deepep_output_dtype,
+-     is_tbo_enabled,
+- )
+--from sglang.srt.runtime_context import get_parallel
+-+from sglang.srt.runtime_context import get_parallel, get_exec
+- from sglang.srt.utils import (
+-     get_bool_env_var,
+--    get_cuda_version,
+-     is_blackwell,
+-     is_flashinfer_available,
+-     is_hip,
+-@@ -285,16 +284,9 @@ class DeepEPBuffer:
+-         )
+-         # Use CU_MEM_HANDLE_TYPE_FABRIC on hardware that advertises MNNVL fabric
+-         # support, so cross-pod GB200/GB300 EP groups use
+--        # cuMemImportFromShareableHandle instead of the intra-node-only
+--        # cudaIpcOpenMemHandle. The DeepEP build we ship is keyed on the CUDA major
+--        # version:
+--        #   cu13x -> hybrid-ep, which gates fabric behind a use_fabric kwarg, so we
+--        #            pass it when the device advertises fabric support.
+--        #   cu12x -> fzyzcjy/DeepEP, which has no use_fabric kwarg but already
+--        #            auto-enables fabric in C++ when supported, so we skip it:
+--        #            https://github.com/fzyzcjy/DeepEP/blob/814e508537c6ffc775d59f6f1b9ba43f3a65968c/csrc/deep_ep.cpp#L52
+--        is_cu12 = get_cuda_version()[0] == 12
+--        if not is_cu12 and use_mnnvl_fabric:
+-+        # CUDA IPC uses the fork's automatic fabric detection; newer DeepEP
+-+        # builds expose an explicit switch. Detect the API, not the CUDA version.
+-+        if use_mnnvl_fabric and "use_fabric" in inspect.signature(Buffer).parameters:
+-             buffer_kwargs["use_fabric"] = True
+-
+-         state.buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes, **buffer_kwargs)
+-@@ -745,6 +737,19 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
+-         self.return_recv_hook = return_recv_hook
+-         self.device_module = torch.get_device_module()
++@@ -872,6 +872,19 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
+          self.quant_config = {}
++
++         self._masked_m_cache = None
+ +        self.align_fp8_quantization = self._supports_aligned_fp8_quantization(
+ +            Buffer.low_latency_dispatch
+ +        ) and bool(get_exec().deterministic.enable_deterministic_inference)
+@@ -1180,7 +1148,7 @@
+ 
+      def dispatch_a(
+          self,
+-@@ -828,6 +833,9 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
++@@ -969,6 +982,9 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
+          buffer = self._get_buffer()
+          _deepep_precompile_tp_barrier()
+          npu_mxfp_quantization_opts = self._get_npu_mxfp_quantization_kwargs(buffer)
+@@ -1190,14 +1158,14 @@
+          packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
+              buffer.low_latency_dispatch(
+                  hidden_states,
+-@@ -850,6 +858,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
++@@ -991,6 +1007,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
+                  async_finish=not self.return_recv_hook,
+                  return_recv_hook=self.return_recv_hook,
+                  **fp8_deepgemm_scale_opts,
+ +                **alignment_kwargs,
+-             )
+-         )
+-         return packed_recv_hidden, self.packed_recv_count, event, hook
++                 **(
++                     dict(
++                         use_int8=self.use_int8,
+ diff --git a/python/sglang/srt/layers/moe/topk.py b/python/sglang/srt/layers/moe/topk.py
+ index a4b6541f..be614f40 100644
+ --- a/python/sglang/srt/layers/moe/topk.py

@@ -1,0 +1,12 @@
+diff --git a/python/sglang/srt/layers/moe/token_dispatcher/deepep.py b/python/sglang/srt/layers/moe/token_dispatcher/deepep.py
+--- a/python/sglang/srt/layers/moe/token_dispatcher/deepep.py
++++ b/python/sglang/srt/layers/moe/token_dispatcher/deepep.py
+@@ -29,7 +29,7 @@
+     get_deepep_output_dtype,
+     is_tbo_enabled,
+ )
+-from sglang.srt.runtime_context import get_parallel
++from sglang.srt.runtime_context import get_parallel, get_exec
+ from sglang.srt.utils import (
+     get_bool_env_var,
+     is_blackwell,
