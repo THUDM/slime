@@ -28,6 +28,14 @@ perf/decode/forward_duration/mean
 
 不开 PD 时仍然会有通用的 `perf/request/...` 和可用的 `perf/decode/throughput/...`。`perf/prefill/...` 和更细的 `perf/decode/...duration` 只有在 SGLang 返回对应 `pd_*` timing 字段时才会出现。
 
+响应长度的统计量（`mean`、`median`、`min`、`max`）记录在 `rollout/` 和 `eval/<dataset>/` 下：
+
+- `raw_response_len/`：完整响应的 token 范围，包含被 mask 的位置（例如工具返回）。
+- `effective_response_len/`：参与 loss 的 token 数（`sum(loss_mask)`，没有 mask 时为完整响应长度）。
+- `response_len/`：保留的旧指标，等同于 `effective_response_len/`，兼容现有监控面板。
+
+当评估响应被全部 mask（例如截断的 rollout）时，即使完整响应长度非零，有效 token 数也为零。
+
 ## Prometheus metrics 存在哪里
 
 slime 自己不存 Prometheus 的每秒数据。SGLang / router 只暴露 `/metrics` 和 `/engine_metrics` HTTP endpoint；Prometheus 定期 scrape 这些 endpoint，并把时间序列写进 Prometheus 自己的 TSDB。
