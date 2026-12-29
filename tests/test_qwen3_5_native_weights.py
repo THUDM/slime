@@ -3,6 +3,7 @@
 import ast
 import importlib.util
 import sys
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -113,7 +114,8 @@ def test_native_checkpoint_to_shards_to_serving_roundtrip(tp_size, mode):
 
         gather = load_functions(
             "slime/backends/megatron_utils/update_weight/common.py",
-            {"_merge_param_partitions", "all_gather_param", "all_gather_params_async"},
+            {"_gather_param_partitions", "_merge_param_partitions", "all_gather_param", "all_gather_params_async"},
+            deque=deque,
             torch=torch,
             dist=SimpleNamespace(all_gather=all_gather),
             mpu=SimpleNamespace(

@@ -1,6 +1,7 @@
 import inspect
 import re
 from argparse import Namespace
+from collections import deque
 from collections.abc import Iterator, Sequence
 
 import torch
@@ -9,6 +10,17 @@ from megatron.core import mpu
 from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
 
 from slime.utils.types import ParamInfo
+
+
+def _gather_param_partitions(data, tp_size, tp_group, *, async_op):
+    if data.is_cuda and dist.get_backend(tp_group) == "nccl":
+        # Keep a leading rank dimension for projections that need a layout change.
+        partitions = data.new_empty((tp_size, *data.shape))
+        handle = dist.all_gather_into_tensor(partitions, data.contiguous(), group=tp_group, async_op=async_op)
+    else:
+        partitions = [torch.empty_like(data) for _ in range(tp_size)]
+        handle = dist.all_gather(partitions, data, group=tp_group, async_op=async_op)
+    return partitions, handle
 
 
 def _merge_param_partitions(name, partitions, partition_dim, partition_sections=None):
@@ -27,6 +39,11 @@ def _merge_param_partitions(name, partitions, partition_dim, partition_sections=
     # Megatron grouped MoE exposes its FC2 partition dimension as zero.
     if "linear_fc2.weight" in name and partition_dim == 0:
         partition_dim = 1
+    if isinstance(partitions, torch.Tensor):
+        if partition_dim == 0:
+            # NCCL already wrote ordinary column-parallel weights in their final order.
+            return partitions.flatten(0, 1)
+        partitions = partitions.unbind()
     return torch.cat(partitions, dim=partition_dim)
 
 
@@ -59,8 +76,7 @@ def all_gather_param(name: str, param: torch.nn.Parameter) -> torch.Tensor:
     else:
         tp_group = mpu.get_tensor_model_parallel_group()
 
-    param_partitions = [torch.empty_like(param.data) for _ in range(tp_size)]
-    dist.all_gather(param_partitions, param.data, group=tp_group)
+    param_partitions, _ = _gather_param_partitions(data, tp_size, tp_group, async_op=False)
     partition_dim = param.partition_dim
     assert param.partition_stride == 1 or (
         param.partition_stride == 2 and "linear_fc1" in name
@@ -71,59 +87,42 @@ def all_gather_param(name: str, param: torch.nn.Parameter) -> torch.Tensor:
 def all_gather_params_async(
     param_infos_and_params: list[tuple[ParamInfo, torch.Tensor]],
 ) -> list[torch.Tensor]:
-    """
-    Parallel TP all-gather for multiple params. Loop 1: for each TP param, allocate buffers +
-    dist.all_gather(async_op=True) on expert-TP/regular-TP group
-    (skip expert_bias/non-TP/duplicated/TP-size-1).
-    Loop 2: wait all NCCL handles (enables overlap). Loop 3: concat partitions + apply GLU rechunk/MoE dim fix.
-    """
-    # Phase 1: Start all async all_gather operations
-    gather_tasks = []
-    handles = []
-
+    """Launch the bucket's TP/ETP gathers, then merge in parameter order."""
+    gather_tasks = deque()
     for info, param in param_infos_and_params:
-        # Prepare async all_gather
         if "expert_bias" in info.name:
-            gather_tasks.append((info, param, None, None, None))
+            gather_tasks.append((info, param, None, None))
         elif not param.tensor_model_parallel or getattr(param, "parallel_mode", None) == "duplicated":
-            gather_tasks.append((info, param.data, None, None, None))
+            gather_tasks.append((info, param.data, None, None))
         else:
-            # Start async all_gather
-            if ".experts." in info.name:
-                tp_size = mpu.get_expert_tensor_parallel_world_size()
-            else:
-                tp_size = mpu.get_tensor_model_parallel_world_size()
-
+            is_expert = ".experts." in info.name
+            tp_size = (
+                mpu.get_expert_tensor_parallel_world_size()
+                if is_expert
+                else mpu.get_tensor_model_parallel_world_size()
+            )
             if tp_size == 1:
-                gather_tasks.append((info, param.data, None, None, None))
+                gather_tasks.append((info, param.data, None, None))
                 continue
 
-            if ".experts." in info.name:
-                tp_group = mpu.get_expert_tensor_parallel_group()
-            else:
-                tp_group = mpu.get_tensor_model_parallel_group()
+            tp_group = mpu.get_expert_tensor_parallel_group() if is_expert else mpu.get_tensor_model_parallel_group()
+            parts, handle = _gather_param_partitions(param.data, tp_size, tp_group, async_op=True)
+            gather_tasks.append((info, parts, handle, param.partition_dim))
 
-            param_partitions = [torch.empty_like(param.data) for _ in range(tp_size)]
-            handle = dist.all_gather(param_partitions, param.data, group=tp_group, async_op=True)
-            gather_tasks.append((info, None, handle, param_partitions, param.partition_dim))
-            handles.append(handle)
+    for _, _, handle, _ in gather_tasks:
+        if handle is not None:
+            handle.wait()
 
-    # Phase 2: Wait for ALL async operations to complete at once
-    # This ensures maximum parallelism by not blocking on individual operations
-    for handle in handles:
-        handle.wait()
-
-    # Phase 3: Process all results after all communications are done
+    # Drop each work handle and its temporary receive buffer as soon as its
+    # projection is merged, rather than retaining two copies of the whole bucket.
     gathered_params = []
-    for info, direct_param, handle, param_partitions, partition_dim in gather_tasks:
+    while gather_tasks:
+        info, parts, handle, partition_dim = gather_tasks.popleft()
         if handle is None:
-            # No all_gather needed
-            param = direct_param
+            param = parts
         else:
             assert partition_dim is not None, "partition_stride != 1 is not supported"
-            param = _merge_param_partitions(
-                info.name, param_partitions, partition_dim, info.attrs.get("partition_sections")
-            )
+            param = _merge_param_partitions(info.name, parts, partition_dim, info.attrs.get("partition_sections"))
 
         if (sections := info.attrs.get("partition_sections")) is not None:
             param.partition_sections = sections
