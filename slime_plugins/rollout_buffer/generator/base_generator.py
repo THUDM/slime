@@ -337,7 +337,9 @@ def is_valid_group(group, min_valid_group_size, task_type="math"):
     # Count valid items (non-empty responses)
     valid_indices = []
     for i, item in enumerate(items):
-        if item["messages"][-1]["content"].strip():
+        content = item["messages"][-1]["content"]
+        if content is not None and content.strip():
+            print(content.strip())
             valid_indices.append(i)
 
     group_size = len(items)
