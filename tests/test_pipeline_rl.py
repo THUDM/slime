@@ -52,6 +52,27 @@ def test_pause_mode_and_disk_reload_preserve_cache_only_when_enabled(engine_modu
     ]
 
 
+def test_weight_update_does_not_end_offload_pause(engine_module, monkeypatch):
+    engine = engine_module.SGLangEngine(types.SimpleNamespace(), rank=0)
+    engine.node_rank = 0
+    engine.server_host = "engine"
+    engine.server_port = 30000
+    requests = []
+
+    def post(url, *, json):
+        requests.append(url.rsplit("/", 1)[-1])
+        return types.SimpleNamespace(raise_for_status=lambda: None)
+
+    monkeypatch.setattr(engine_module.requests, "post", post)
+    engine.continue_generation(after_offload=True)  # Initial onload, before any offload.
+    engine.pause_generation(for_offload=True)
+    engine.pause_generation()
+    engine.continue_generation()
+    assert requests == ["pause_generation"]
+    engine.continue_generation(after_offload=True)
+    assert requests == ["pause_generation", "continue_generation"]
+
+
 def test_nonzero_engine_rank_does_not_send_control_requests(engine_module, monkeypatch):
     engine = engine_module.SGLangEngine(types.SimpleNamespace(), rank=1)
     engine.node_rank = 1
