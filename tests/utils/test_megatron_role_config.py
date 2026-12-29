@@ -4,6 +4,7 @@ import sys
 import tempfile
 import types
 from argparse import Namespace
+from pathlib import Path
 
 import pytest
 import yaml
@@ -60,6 +61,46 @@ def _base_args(**overrides):
     )
     args.update(overrides)
     return Namespace(**args)
+
+
+def _write_checkpoint(path, step, content):
+    model = Path(path) / (step if step == "release" else f"iter_{step:07d}") / "model"
+    model.parent.mkdir(parents=True, exist_ok=True)
+    model.write_text(content)
+    (Path(path) / "latest_checkpointed_iteration.txt").write_text(str(step))
+
+
+class _FakeTrainGroup:
+    """Save and load like Megatron: ``<save>/iter_<rollout_id>`` plus a tracker file."""
+
+    def __init__(self, args, role="actor", **kwargs):
+        self.args, self.role, self.loaded = args, role, None
+
+    def create(self, rollout_manager):
+        tracker = Path(self.args.load) / "latest_checkpointed_iteration.txt"
+        if not tracker.exists():
+            return [1]
+        step = tracker.read_text() if self.args.ckpt_step is None else self.args.ckpt_step
+        directory = step if step == "release" else f"iter_{int(step):07d}"
+        self.loaded = (Path(self.args.load) / directory / "model").read_text()
+        return [1 if step == "release" or self.args.finetune else int(step) + 1]
+
+    def save_model(self, rollout_id, force_sync=False):
+        _write_checkpoint(self.args.save, rollout_id, f"{self.role} {rollout_id}")
+
+
+def _create_fake_ppo_models(monkeypatch, **overrides):
+    from slime.ray import placement_group
+
+    monkeypatch.setattr(placement_group, "allocate_train_group", lambda **kwargs: _FakeTrainGroup(**kwargs))
+    monkeypatch.setattr(placement_group.ray, "get", lambda value: value)
+    remote = types.SimpleNamespace(remote=lambda *args: None)
+    rollout_manager = types.SimpleNamespace(load=remote, save=remote)
+    values = dict(load="ckpt", save="ckpt", ckpt_step=None, finetune=False, use_critic=True, num_rollout=10)
+    values.update(rollout_data_transport="object-store", release_train=False)
+    args = _base_args(**{**values, **overrides})
+    actor, critic = placement_group.create_training_models(args, {"actor": None, "critic": None}, rollout_manager)
+    return args, actor, critic, rollout_manager
 
 
 class TestMegatronRoleConfig:
@@ -190,6 +231,70 @@ class TestMegatronRoleConfig:
         assert actor_model.create_calls[0]["args"].lr == 1e-6
         assert args.start_rollout_id == 7
         assert loaded_rollout_ids == [6]
+
+    @pytest.mark.parametrize(
+        ("critic_overrides", "critic_dir"),
+        [
+            pytest.param(None, "ckpt/critic", id="no_yaml"),
+            pytest.param({"lr": 1e-5, "save": "ckpt/"}, "ckpt/critic", id="yaml_with_same_save_path"),
+            pytest.param({"save": "own", "load": "own"}, "own", id="yaml_with_own_paths"),
+        ],
+    )
+    def test_actor_and_critic_resume_from_their_own_checkpoint(
+        self, tmp_path, monkeypatch, critic_overrides, critic_dir
+    ):
+        from slime.data.checkpoint import save_checkpoint
+
+        monkeypatch.chdir(tmp_path)
+        config = None
+        if critic_overrides is not None:
+            config = _write_yaml({"megatron": [{"role": "critic", "overrides": critic_overrides}]})
+
+        args, actor, critic, rollout_manager = _create_fake_ppo_models(monkeypatch, megatron_config_path=config)
+        assert (actor.loaded, critic.loaded) == (None, None)
+        save_checkpoint(args, 3, actor, critic, rollout_manager, actor_trains=True)
+
+        args, actor, critic, _ = _create_fake_ppo_models(monkeypatch, megatron_config_path=config)
+        assert (actor.loaded, critic.loaded) == ("actor 3", "critic 3")
+        assert (actor.args.save, critic.args.save) == ("ckpt", critic_dir)
+        assert args.start_rollout_id == 4
+
+    @pytest.mark.parametrize("critic_overrides", [{}, {"load": "trained"}], ids=["interrupted_save", "own_load"])
+    def test_resume_rejects_actor_and_critic_at_different_steps(self, tmp_path, monkeypatch, critic_overrides):
+        monkeypatch.chdir(tmp_path)
+        config = _write_yaml({"megatron": [{"role": "critic", "overrides": critic_overrides}]})
+        for step in (3, 5):
+            _write_checkpoint("ckpt", step, f"actor {step}")
+        _write_checkpoint("ckpt/critic", 3, "critic 3")
+        _write_checkpoint("trained", 9, "critic 9")
+
+        critic_start = 10 if critic_overrides else 4
+        with pytest.raises(ValueError, match=f"actor would resume at rollout 6, the critic at {critic_start}"):
+            _create_fake_ppo_models(monkeypatch, megatron_config_path=config)
+
+        if not critic_overrides:
+            args, actor, critic, _ = _create_fake_ppo_models(monkeypatch, megatron_config_path=config, ckpt_step=3)
+            assert (actor.loaded, critic.loaded) == ("actor 3", "critic 3")
+            assert args.start_rollout_id == 4
+
+    @pytest.mark.parametrize(
+        ("overrides", "start_rollout_id"),
+        [
+            pytest.param({"load": "base"}, 10, id="initial_actor_with_trained_critic"),
+            pytest.param({"finetune": True}, 1, id="finetune_from_interrupted_run"),
+            pytest.param({"start_rollout_id": 6}, 6, id="given_start_rollout_id"),
+        ],
+    )
+    def test_start_from_different_steps(self, tmp_path, monkeypatch, overrides, start_rollout_id):
+        monkeypatch.chdir(tmp_path)
+        config = _write_yaml({"megatron": [{"role": "critic", "overrides": {"load": "trained"}}]})
+        _write_checkpoint("base", "release", "base")
+        _write_checkpoint("ckpt", 5, "actor 5")
+        _write_checkpoint("trained", 9, "critic 9")
+
+        args, _, critic, _ = _create_fake_ppo_models(monkeypatch, megatron_config_path=config, **overrides)
+        assert critic.loaded == "critic 9"
+        assert args.start_rollout_id == start_rollout_id
 
 
 if __name__ == "__main__":
