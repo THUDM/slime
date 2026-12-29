@@ -11,6 +11,16 @@
 - 尚未验证：真实 Megatron + SGLang 端到端训练、真实 reference forward 与 rollout 连接、新增局部 KL 路径的多 GPU/CP 训练、学习效果和吞吐。仓库现有 GPU smoke 要求两张 GPU，当前环境只有一张且缺少 Megatron、对应模型和数据；现有 smoke 也未启用新开关。
 - 尚未实现：逐 prefix 的 KL baseline、EMA reference、局部 KL 的 top-p 支持。当前组件不能称为完整 CREMA；现有多随机种子收益实验是评估学习效果的建议，并非已确认的 PR 提交硬性要求。
 
+
+## Progress update: local KL diagnostics
+
+- This phase adds masked advantage and scaled sampled log-ratio metrics to the existing no-baseline ablation, with a masked-gradient test and usage documentation. It does not implement a vocabulary baseline or EMA.
+- Verification: `OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 /mnt/d/conda_envs/aii/bin/python -m pytest -q -p no:cacheprovider tests/test_score_centering.py -k centered_local_kl`: 16 passed, 134 deselected. An earlier run failed one new metric assertion by 9.1e-9 due to reduction order; an explicit 1e-7 absolute tolerance fixed it.
+- This code-and-documentation checkpoint is followed by a separate record commit identifying its hash and any subsequent verification results.
+- Remaining: per-prefix head and tail baseline; optimizer-step EMA with per-step reference forward, sharded checkpoint/recovery and precision semantics; real Megatron/SGLang verification and learning-effect evaluation. Top-p remains rejected for local KL.
+- Environment observed: one 8151 MiB GPU, CUDA available, Megatron absent in the specified environment; the existing Megatron/SGLang smoke requires two GPUs. No end-to-end or model-benefit claim is made.
+- Next: implement and validate the joint Q/P tail data path and optimizer-step reference lifecycle; preserve the existing fixed-reference ablation until those paths are verified.
+
 ## 目标与边界
 
 先在现有 Megatron score centering 路径上加入论文式局部 KL 中心化；默认关闭，保证已有行为不变。再独立实现 EMA 参考模型，最后才称为完整 CREMA。第一阶段优先 top-k、temperature=1、top_p=1，无 TIS、router replay、熵正则、reward KL；其他组合在数学定义和测试齐备前显式拒绝。固定 reference 的阶段是 CREMA 的局部 KL 组件，不是完整 CREMA。

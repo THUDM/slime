@@ -309,9 +309,11 @@ full CREMA objective: there is no per-prefix KL baseline or EMA reference.
 The reference remains fixed. This mode requires REINFORCE, a zero reward KL
 coefficient, zero entropy coefficient, and does not support TIS, routing
 replay, top-p truncation, or the separate `--use-kl-loss` penalty. The
-`centered_local_kl_delta` and `centered_local_kl_coefficient` metrics report
-masked means of the sampled log-ratio and the detached score coefficient.
-A sampled log-ratio need not be nonnegative and is not a full-vocabulary KL.
+`centered_local_kl_reward`, `centered_local_kl_delta`,
+`centered_local_kl_penalty`, and `centered_local_kl_coefficient` report masked
+means of the advantage, sampled log-ratio, scaled log-ratio, and detached
+score coefficient respectively. A sampled log-ratio need not be nonnegative
+and is not a full-vocabulary KL.
 
 ### Advanced Megatron Configuration (--megatron-config-path)
 

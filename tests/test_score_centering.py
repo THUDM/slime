@@ -219,6 +219,10 @@ def test_centered_local_kl_gradient_matches_no_baseline_oracle_and_masks(monkeyp
     torch.testing.assert_close(actual_grad, expected_grad, atol=2e-6, rtol=2e-6)
     torch.testing.assert_close(masked_grad, torch.zeros_like(masked_grad), atol=0, rtol=0)
     expected_mean_coefficient = 0.7 - a.kl_loss_coef * (sampler_probs * delta).sum()
+    assert metrics["centered_local_kl_reward"].item() == pytest.approx(0.7)
+    assert metrics["centered_local_kl_penalty"].item() == pytest.approx(
+        (a.kl_loss_coef * (sampler_probs * delta).sum()).item(), abs=1e-7
+    )
     assert metrics["centered_local_kl_coefficient"].item() == pytest.approx(expected_mean_coefficient.item())
     assert abs(expected_mean_coefficient.item() - 0.7) > 1e-3
 

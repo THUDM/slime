@@ -1371,7 +1371,9 @@ def policy_loss_function(
         reported_loss[key] = sum_of_sample_mean(value.detach())
 
     if local_kl_delta is not None:
+        reported_loss["centered_local_kl_reward"] = sum_of_sample_mean(advantages.detach())
         reported_loss["centered_local_kl_delta"] = sum_of_sample_mean(local_kl_delta)
+        reported_loss["centered_local_kl_penalty"] = sum_of_sample_mean(args.kl_loss_coef * local_kl_delta)
         reported_loss["centered_local_kl_coefficient"] = sum_of_sample_mean(score_coefficient)
 
     if train_rollout_logprob_abs_diff is not None:
