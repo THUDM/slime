@@ -13,6 +13,10 @@ To enable deterministic training, uninstall FlashAttention 3 with `pip uninstall
   --deterministic-mode
 ```
 
+> For **Qwen2.5-1.5B-Instruct on H100** with SGLang 0.5.21 and FlashInfer 0.6.18, replace the `flashinfer` line above with `--sglang-attention-backend fa3` and keep both deterministic flags.
+> [Issue #2609](https://github.com/THUDM/slime/issues/2609) reports that FlashInfer can silently return zeros for valid attention rows during prefill, skewing rollout log-probabilities.
+> SGLang uses `sgl_kernel.flash_attn` for `fa3`, so the `flash_attn_3` uninstall step still applies.
+
 Also set the following environment variables:
 
 ```bash
