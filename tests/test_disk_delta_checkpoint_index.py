@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import shutil
 from pathlib import Path
 from types import ModuleType
 
@@ -118,6 +119,47 @@ def test_delta_updates_indexed_weights(patch, encoding, tmp_path, monkeypatch):
     loaded = safetensors.numpy.load_file(local / "model.safetensors")["weight"]
     np.testing.assert_array_equal(loaded.view(np.uint8).reshape(-1), new)
     np.testing.assert_array_equal(safetensors.numpy.load_file(local / "stale.safetensors")["weight"], 0)
+
+
+def _publish_full(stream, version, value):
+    path = stream / f"weight_v{version:06d}"
+    path.mkdir(parents=True, exist_ok=True)
+    safetensors.numpy.save_file({"weight": np.full((2, 2), value, dtype=np.float32)}, path / "model.safetensors")
+
+
+@pytest.mark.parametrize("patch", PATCHES, ids=[p.parent.name for p in PATCHES])
+@pytest.mark.parametrize("restart", ["older_checkpoint", "new_stream"])
+def test_local_checkpoint_past_target_is_reseeded(patch, restart, tmp_path):
+    # The host-local checkpoint outlives the run that wrote it. A trainer restarted from an
+    # older checkpoint (full disk sync) or publishing to a new disk dir (delta) targets a
+    # version below its marker; pull() must not leave the old run's weights in place.
+    receiver = _load_receiver(patch)
+    base, local, stream = tmp_path / "base", tmp_path / "local", tmp_path / "stream"
+    _write_checkpoint(base)
+    for version in (1, 2, 3):
+        _publish_full(stream, version, version)
+        receiver.pull(str(local), str(base), str(stream), version)
+    if restart == "new_stream":
+        stream, version = tmp_path / "stream2", 1
+    else:
+        version = 2  # restored at version 1, so the next sync republishes v2
+    _publish_full(stream, version, 100)
+    receiver.pull(str(local), str(base), str(stream), version)
+    np.testing.assert_array_equal(safetensors.numpy.load_file(local / "model.safetensors")["weight"], 100)
+    assert receiver._read_applied_version(str(local)) == version
+
+
+@pytest.mark.parametrize("patch", PATCHES, ids=[p.parent.name for p in PATCHES])
+def test_pull_of_applied_version_is_noop(patch, tmp_path):
+    # Co-located engines pull the same version one after another under the per-host lock.
+    receiver = _load_receiver(patch)
+    base, local, stream = tmp_path / "base", tmp_path / "local", tmp_path / "stream"
+    _write_checkpoint(base)
+    _publish_full(stream, 1, 1)
+    receiver.pull(str(local), str(base), str(stream), 1)
+    shutil.rmtree(stream / "weight_v000001")  # a second copy would now fail
+    receiver.pull(str(local), str(base), str(stream), 1)
+    np.testing.assert_array_equal(safetensors.numpy.load_file(local / "model.safetensors")["weight"], 1)
 
 
 if __name__ == "__main__":
