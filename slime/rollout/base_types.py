@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -110,12 +111,13 @@ def prepare_retry_group(inputs, results):
     Segments from a closed agent session cannot resume generation on their own.
     Flat partial responses remain valid inputs to generators that resume tokens.
     """
-    return [
-        (
-            original
-            if isinstance(result, list)
-            and any(sample.status in (Sample.Status.ABORTED, Sample.Status.PENDING) for sample in iter_samples(result))
-            else result
-        )
-        for original, result in zip(inputs, results, strict=True)
-    ]
+    retry_group = []
+    for original, result in zip(inputs, results, strict=True):
+        if isinstance(result, list) and any(
+            sample.status in (Sample.Status.ABORTED, Sample.Status.PENDING) for sample in iter_samples(result)
+        ):
+            # A restarted agent needs a fresh session; the previous one stays closed.
+            result = copy.copy(original)
+            result.session_id = None
+        retry_group.append(result)
+    return retry_group
