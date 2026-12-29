@@ -15,6 +15,7 @@ import asyncio
 import base64
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -97,6 +98,29 @@ def test_run_agent_times_out_when_marker_never_appears():
         with patch.object(hc.asyncio, "sleep", new=_fast_sleep):
             rc = await hc.run_agent(sb, workdir="/w", start_cmd="x", env={}, time_budget_sec=0)
         assert rc == sandbox_mod.EXIT_TIME_BUDGET_EXCEEDED
+
+    asyncio.run(run_case())
+
+
+def test_run_agent_quotes_workdir_and_meta_paths_with_spaces():
+    async def run_case():
+        async def fake_agent(_env):
+            return 0
+
+        sb = FakeSandbox(on_launch=fake_agent)
+        workdir = "/workspace/repo with spaces"
+        with patch.object(hc.asyncio, "sleep", new=_fast_sleep):
+            rc = await hc.run_agent(sb, workdir=workdir, start_cmd="true", env={}, time_budget_sec=30)
+        assert rc == 0
+        mkdir_cmd = next(cmd for cmd, _ in sb.exec_log if cmd.startswith("mkdir -p"))
+        mkdir_part, chown_part = mkdir_cmd.split(" && ")
+        assert shlex.split(mkdir_part) == ["mkdir", "-p", f"{workdir}/.harness"]
+        assert shlex.split(chown_part) == ["chown", "agent:agent", f"{workdir}/.harness"]
+        launcher = sb.files["/tmp/.run.sh"]
+        cd_line = next(line for line in launcher.splitlines() if line.startswith("cd "))
+        assert shlex.split(cd_line) == ["cd", workdir]
+        spawn_cmd = next(cmd for cmd, _ in sb.exec_log if "setsid" in cmd)
+        assert f"> '{workdir}/.harness/trajectory.jsonl' 2>&1" in spawn_cmd
 
     asyncio.run(run_case())
 

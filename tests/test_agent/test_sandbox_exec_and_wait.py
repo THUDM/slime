@@ -34,9 +34,13 @@ NUM_GPUS = 0
 
 
 _POLL_RE = re.compile(r"test -f (\S+) && cat \1")
-_SPAWN_RE = re.compile(r"mkdir (\S+) 2>/dev/null \|\| exit 0; (.*)$")
-_LAUNCH_RE = re.compile(r"setsid bash (\S+) ")
-_TAIL_RE = re.compile(r"tail -c \d+ (\S+)")
+_SPAWN_RE = re.compile(r"mkdir (.+?) 2>/dev/null \|\| exit 0; (.*)$")
+_LAUNCH_RE = re.compile(r"setsid bash (.+?) < /dev/null")
+_TAIL_RE = re.compile(r"tail -c \d+ (.+?) 2>/dev/null")
+
+
+def _shell_path(token: str) -> str:
+    return shlex.split(token)[0]
 
 
 class ShellFakeSandbox:
@@ -80,11 +84,12 @@ class ShellFakeSandbox:
 
         tail = _TAIL_RE.search(cmd)
         if tail:
-            return 0, self.files.get(tail.group(1), "")[-512:], ""
+            return 0, self.files.get(_shell_path(tail.group(1)), "")[-512:], ""
 
         spawn = _SPAWN_RE.search(cmd)
         if spawn:
             lock_dir, rest = spawn.groups()
+            lock_dir = _shell_path(lock_dir)
             if lock_dir in self.dirs:
                 return 0, "", ""  # guard hit: nothing after it runs
             self.dirs.add(lock_dir)
@@ -104,12 +109,12 @@ class ShellFakeSandbox:
                     self.dirs.discard(token)
             launch = _LAUNCH_RE.search(part + " ")
             if launch:
-                launcher = launch.group(1)
+                launcher = _shell_path(launch.group(1))
                 assert launcher in self.files, "launcher must be written before the spawn"
                 self.launches += 1
                 exit_code, output = self.run_script(self.launches)
-                out_file = re.search(r"> (\S+) 2>&1", part).group(1)
-                done_file = launcher.replace(".sh", ".done")
+                out_file = _shell_path(re.search(r"> (.+?) 2>&1", part).group(1))
+                done_file = f"{launcher[:-3]}.done"
                 self.files[out_file] = output
                 self.files[done_file] = f"{exit_code}\n"
 
@@ -182,6 +187,38 @@ def test_completion_poll_reads_files_without_starting_a_shell(fast_marker_polls)
         asyncio.run(sandbox_mod._await_done_marker(sandbox, "/tmp/.run.done", user="agent", time_budget_sec=60)) == 7
     )
     assert sandbox.reads == 3
+
+
+@pytest.mark.unit
+def test_spaces_in_paths_are_quoted_in_every_shell_command(fast_marker_polls):
+    sb = ShellFakeSandbox(run_script=lambda _: (0, "ok"))
+    workdir = "/workspace/repo with spaces"
+    out_file = f"{workdir}/.harness/trajectory.jsonl"
+
+    async def run_case():
+        return await exec_and_wait(
+            sb,
+            cmd="true",
+            time_budget_sec=60,
+            tag="job",
+            user="agent",
+            workdir=workdir,
+            out_file=out_file,
+            want_output=True,
+        )
+
+    exit_code, output = asyncio.run(run_case())
+    assert (exit_code, output) == (0, "ok")
+    assert sb.launches == 1
+    launcher = sb.files["/tmp/.job.sh"]
+    assert shlex.split(next(line for line in launcher.splitlines() if line.startswith("cd "))) == ["cd", workdir]
+    cleanup = next(cmd for cmd in sb.exec_log if cmd.startswith("rm -rf"))
+    assert [shlex.split(part) for part in cleanup.split(";")] == [
+        ["rm", "-rf", "/tmp/.job.spawned"],
+        ["rm", "-f", out_file, "/tmp/.job.done"],
+    ]
+    spawn = next(cmd for cmd in sb.exec_log if "setsid" in cmd)
+    assert f"setsid bash /tmp/.job.sh < /dev/null > '{out_file}' 2>&1 &" in spawn
 
 
 def test_completion_poll_propagates_a_stopped_sandbox(fast_marker_polls):
