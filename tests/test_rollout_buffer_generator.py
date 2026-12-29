@@ -1,4 +1,5 @@
 """CPU regression tests for math rollot-buffer generator"""
+
 from types import SimpleNamespace
 from unittest.mock import patch
 import pytest
@@ -14,9 +15,11 @@ with patch.dict(
     from slime_plugins.rollout_buffer.generator.base_generator import is_valid_group
 
 
-NUM_GPUS=0
+NUM_GPUS = 0
+
+
 @pytest.mark.unit
-@pytest.mark.parametrize("with_instance_id",[False, True], ids=["list", "tuple"])
+@pytest.mark.parametrize("with_instance_id", [False, True], ids=["list", "tuple"])
 @pytest.mark.parametrize(
     ("contents", "min_size", "expected"),
     [
@@ -28,7 +31,6 @@ NUM_GPUS=0
         pytest.param(["1", "2", "3", " 4 "], 4, True, id="nonempty"),
     ],
 )
-
 def test_is_valid_group_counts_only_nonempty_responses(contents, min_size, expected, with_instance_id):
     items = [{"messages": [{"role": "assistant", "content": content}]} for content in contents]
     group = ("q1", items) if with_instance_id else items
