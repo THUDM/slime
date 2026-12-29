@@ -174,5 +174,42 @@ def test_reward_no_correct_letter_and_no_match_is_zero():
     assert compute_gpqa_reward("random text", label="some answer") == 0.0
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "response",
+    [
+        "B vitamins are essential water-soluble nutrients.",
+        "This sample uses Grade B optical glass for dispersion.",
+        "The diet is rich in Vitamin A and Type C components.",
+        "The possible choices are A, B, C, and D.",
+    ],
+)
+def test_extract_letter_ignores_domain_labels_and_neutral_enumerations(response):
+    """Domain-letter modifiers (e.g. 'B vitamins', 'Grade B optical glass') and
+    neutral option lists must not be extracted by the standalone-capital fallback."""
+    assert _extract_letter_from_response(response, ["A", "B", "C", "D"]) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "response,label",
+    [
+        ("I cannot solve this; I only remember B vitamins.", "B"),
+        ("I don't know the answer, maybe something about Grade B optical glass.", "B"),
+        ("I have no idea, sorry.", "A"),
+    ],
+)
+def test_reward_refusal_scores_zero_even_with_stray_letters(response, label):
+    """Explicit refusals should score 0.0 rather than matching stray letters."""
+    assert compute_gpqa_reward(response, label=label, metadata={"valid_letters": ["A", "B", "C", "D"]}) == 0.0
+
+
+@pytest.mark.unit
+def test_reward_hesitation_followed_by_explicit_answer_still_scores_one():
+    """Initial uncertainty overridden by an explicit answer statement still earns 1.0."""
+    response = "I wasn't sure at first, but the final answer is B."
+    assert compute_gpqa_reward(response, label="B", metadata={"valid_letters": ["A", "B", "C", "D"]}) == 1.0
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
