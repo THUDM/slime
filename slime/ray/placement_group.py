@@ -207,14 +207,7 @@ def create_training_models(args, pgs, rollout_manager, actor_cls=None):
     if args.use_critic and args.num_rollout != 0:
         from slime.utils.arguments import parse_megatron_role_args
 
-        critic_args = (
-            parse_megatron_role_args(args, args.megatron_config_path, role="critic")
-            if args.megatron_config_path is not None
-            else copy.deepcopy(args)
-        )
-        if args.megatron_config_path is None:
-            critic_args.disable_param_buffers_cpu_backup = False
-
+        critic_args = parse_megatron_role_args(args, args.megatron_config_path, role="critic")
         critic_model = allocate_train_group(
             args=critic_args,
             num_nodes=args.critic_num_nodes,
