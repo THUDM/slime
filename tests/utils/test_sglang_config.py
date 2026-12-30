@@ -502,6 +502,96 @@ class TestZeroGpuRolloutConfig:
         assert ray_get_calls == [["encoder-init-0"], ["encoder-url-ref"]]
 
 
+def _start_colocated_epd(monkeypatch, group_configs):
+    from slime.backends.sglang_utils import disaggregation
+    from slime.backends.sglang_utils.engine_group import ServerGroup, ServerGroupPlacement
+    from slime.backends.sglang_utils.sglang_config import ModelConfig
+
+    args = Namespace(
+        colocate=True,
+        offload_rollout=True,
+        num_gpus_per_node=8,
+        rollout_num_gpus_per_engine=2,
+        hf_checkpoint="/tmp/hf",
+    )
+    model = ModelConfig(name="actor", server_groups=group_configs)
+    model.resolve(args)
+    placement = ServerGroupPlacement(args=args, pg=None, rollout_pg_offset=0, megatron_num_gpus=4)
+    events = []
+    overrides_at_start = {}
+
+    def start_engines(group, port_cursors):
+        events.append(group.worker_type)
+        overrides_at_start[group.worker_type] = group.sglang_overrides.copy()
+        if group.worker_type == "encoder":
+            engine = Mock()
+            engine.get_url.remote.return_value = "encoder-url"
+            group.all_engines = [engine]
+        handles = [f"{group.worker_type}-init"] if group.all_engines else []
+        return handles, port_cursors
+
+    def ray_get(refs):
+        events.extend(refs)
+        if refs == ["encoder-url"]:
+            return ["http://encoder"]
+
+    monkeypatch.setattr(ServerGroup, "start_engines", start_engines)
+    monkeypatch.setattr(disaggregation.ray, "get", ray_get)
+    groups, handles, _ = disaggregation.start_epd_server_groups(model, placement, "127.0.0.1", 3456, {})
+
+    non_encoders = [g.worker_type for g in group_configs if g.worker_type != "encoder"]
+    assert events == ["encoder", "encoder-init", "encoder-url", *non_encoders]
+    assert handles == [f"{kind}-init" for kind in non_encoders if kind != "placeholder"]
+    return groups, overrides_at_start
+
+
+def test_epd_preserves_placeholder_placement(monkeypatch):
+    from slime.backends.sglang_utils.sglang_config import ServerGroupConfig
+
+    groups, started = _start_colocated_epd(
+        monkeypatch,
+        [
+            ServerGroupConfig(worker_type="placeholder", num_gpus=4),
+            ServerGroupConfig(worker_type="encoder", num_gpus=2),
+            ServerGroupConfig(worker_type="prefill", num_gpus=2),
+            ServerGroupConfig(worker_type="decode", num_gpus=2),
+        ],
+    )
+
+    assert [(g.worker_type, g.gpu_offset, g.rank_offset, g.needs_offload) for g in groups] == [
+        ("placeholder", 0, 0, True),
+        ("encoder", 4, 2, False),
+        ("prefill", 6, 3, False),
+        ("decode", 8, 4, False),
+    ]
+    assert "enable_memory_saver" not in started["placeholder"]
+    for kind in ("encoder", "prefill", "decode"):
+        assert started[kind]["enable_memory_saver"] is False
+    assert started["prefill"]["language_only"] is True
+    assert started["prefill"]["encoder_urls"] == ["http://encoder"]
+    for kind in ("placeholder", "encoder", "decode"):
+        assert "language_only" not in started[kind]
+        assert "encoder_urls" not in started[kind]
+
+
+@pytest.mark.parametrize("worker_type", ["prefill", "regular"])
+@pytest.mark.parametrize("overrides", [{}, {"language_only": False}, {"encoder_urls": ["http://custom"]}])
+def test_epd_places_llm_before_encoder_and_preserves_overrides(monkeypatch, worker_type, overrides):
+    from slime.backends.sglang_utils.sglang_config import ServerGroupConfig
+
+    llm = ServerGroupConfig(worker_type=worker_type, num_gpus=4, overrides=overrides.copy())
+    encoder = ServerGroupConfig(worker_type="encoder", num_gpus=2)
+    groups, started = _start_colocated_epd(monkeypatch, [llm, encoder])
+
+    assert [(g.worker_type, g.gpu_offset, g.rank_offset, g.needs_offload) for g in groups] == [
+        (worker_type, 0, 0, True),
+        ("encoder", 4, 2, False),
+    ]
+    assert started[worker_type]["language_only"] is overrides.get("language_only", True)
+    assert started[worker_type]["encoder_urls"] == overrides.get("encoder_urls", ["http://encoder"])
+    assert llm.overrides == {"model_path": "/tmp/hf", **overrides}
+
+
 @pytest.mark.parametrize("first_model", ["regular", "pd", "epd"])
 @pytest.mark.parametrize("second_model", ["regular", "pd", "epd"])
 def test_models_starting_concurrently_use_disjoint_ports(monkeypatch, first_model, second_model):
