@@ -143,6 +143,15 @@ def _should_check_memory_for_comm(op_name):
     return op_name not in _COMM_MEMORY_CHECK_SKIP_OPS
 
 
+def _unwrap_reloadable_group(arg):
+    if isinstance(arg, ReloadableProcessGroup):
+        inner = arg.group
+        if inner is None:
+            raise RuntimeError("ReloadableProcessGroup: inner PG is None, call reload() first.")
+        return inner
+    return arg
+
+
 def monkey_patch_torch_dist():
     pid = os.getpid()
     if pid in old_new_group_dict:
@@ -206,12 +215,31 @@ def monkey_patch_torch_dist():
 
     dist.new_group = new_group
 
+    old_destroy_process_group = dist.destroy_process_group
+
+    def destroy_process_group(*args, **kwargs):
+        target = args[0] if args else kwargs.get("group")
+        if not isinstance(target, ReloadableProcessGroup) or len(args) + len(kwargs) != 1:
+            return old_destroy_process_group(*args, **kwargs)
+
+        # Explicitly destroying a wrapper is permanent. Offload destroys the raw
+        # group instead, keeping the wrapper registered for reload.
+        groups = ReloadableProcessGroup.GROUPS.get(os.getpid(), [])
+        groups[:] = [g for g in groups if g is not target]
+        inner = target.group
+        if inner is None:
+            raise ValueError("Invalid process group specified")
+        target.group = None
+        return old_destroy_process_group(inner)
+
+    dist.destroy_process_group = destroy_process_group
+
     def get_new_query_function(func):
         """Wrap query functions (get_rank, get_world_size, etc.) without memory check."""
 
         def new_function(*args, **kwargs):
-            args = tuple([arg.group if isinstance(arg, ReloadableProcessGroup) else arg for arg in args])
-            kwargs = {k: (v.group if isinstance(v, ReloadableProcessGroup) else v) for k, v in kwargs.items()}
+            args = tuple(map(_unwrap_reloadable_group, args))
+            kwargs = {k: _unwrap_reloadable_group(v) for k, v in kwargs.items()}
             return func(*args, **kwargs)
 
         return new_function
@@ -220,8 +248,8 @@ def monkey_patch_torch_dist():
         """Wrap communication functions with memory check."""
 
         def new_function(*args, **kwargs):
-            args = tuple([arg.group if isinstance(arg, ReloadableProcessGroup) else arg for arg in args])
-            kwargs = {k: (v.group if isinstance(v, ReloadableProcessGroup) else v) for k, v in kwargs.items()}
+            args = tuple(map(_unwrap_reloadable_group, args))
+            kwargs = {k: _unwrap_reloadable_group(v) for k, v in kwargs.items()}
             check_memory = True if op_name is None else _should_check_memory_for_comm(op_name)
             with _wrap_low_level_call(check_memory=check_memory):
                 return func(*args, **kwargs)
@@ -267,13 +295,11 @@ def monkey_patch_torch_dist():
     def get_new_p2pop_function(func):
         def new_function(*args, **kwargs):
             def convert(arg):
-                if isinstance(arg, ReloadableProcessGroup):
-                    return arg.group
-                elif arg == dist.isend:
-                    arg = old_isend
-                elif arg == dist.irecv:
-                    arg = old_irecv
-                return arg
+                if arg is dist.isend:
+                    return old_isend
+                if arg is dist.irecv:
+                    return old_irecv
+                return _unwrap_reloadable_group(arg)
 
             args = (convert(arg) for arg in args)
             kwargs = {k: convert(v) for k, v in kwargs.items()}
@@ -398,17 +424,13 @@ class ReloadableProcessGroup(torch.distributed.ProcessGroup):
             self.group.abort()
 
     def _fwd(self, method, *args, **kwargs):
-        inner = self.group
-        if inner is None:
-            raise RuntimeError("ReloadableProcessGroup: inner PG is None, call reload() first.")
+        inner = _unwrap_reloadable_group(self)
         with _wrap_low_level_call(check_memory=_should_check_memory_for_comm(method)):
             return getattr(inner, method)(*args, **kwargs)
 
     def _fwd_query(self, method, *args, **kwargs):
         """Forward non-communication calls without memory check."""
-        inner = self.group
-        if inner is None:
-            raise RuntimeError("ReloadableProcessGroup: inner PG is None, call reload() first.")
+        inner = _unwrap_reloadable_group(self)
         return getattr(inner, method)(*args, **kwargs)
 
     def barrier(self, *a, **kw):
