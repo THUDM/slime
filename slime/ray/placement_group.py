@@ -49,55 +49,69 @@ def _create_placement_group(num_gpus):
 
     bundles = [{"GPU": 1, "CPU": 1} for _ in range(num_gpus)]
     pg = placement_group(bundles, strategy="PACK")
-    num_bundles = len(bundles)
-
-    # Wait for the placement group to be scheduled. Poll rather than a bare
-    # ray.get(pg.ready()) so the wait is observable: when it can't be placed yet
-    # (a node's GPUs haven't registered with the GCS, or an autoscaler is still
-    # bringing nodes up) log the GPU counts periodically instead of hanging with no
-    # output. The wait stays unbounded, so autoscaling clusters — where a pending
-    # placement group is what drives scale-up — are unaffected.
-    ready_ref = pg.ready()
-    elapsed = 0
-    log_interval = 30
-    while not ray.wait([ready_ref], timeout=log_interval)[0]:
-        elapsed += log_interval
-        total = ray.cluster_resources().get("GPU", 0)
-        available = ray.available_resources().get("GPU", 0)
-        logger.info(
-            f"Waiting for placement group of {num_gpus} GPUs (elapsed {elapsed}s): "
-            f"{total:g} GPUs registered with Ray, {available:g} available."
-        )
-
-    # use info actor to get the GPU id
     info_actors = []
-    for i in range(num_bundles):
-        info_actors.append(
-            InfoActor.options(
-                scheduling_strategy=PlacementGroupSchedulingStrategy(
-                    placement_group=pg,
-                    placement_group_bundle_index=i,
-                ),
-            ).remote()
-        )
-    gpu_ids = ray.get([actor.get_ip_and_gpu_id.remote() for actor in info_actors])
-    for actor in info_actors:
-        ray.kill(actor)
+    try:
+        num_bundles = len(bundles)
 
-    bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
-    sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
-    pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
-    # Map from logical index -> physical GPU ID
-    pg_reordered_gpu_ids = [gpu_ids[info[0]][1] for info in sorted_bundle_infos]
+        # Wait for the placement group to be scheduled. Poll rather than a bare
+        # ray.get(pg.ready()) so the wait is observable: when it can't be placed yet
+        # (a node's GPUs haven't registered with the GCS, or an autoscaler is still
+        # bringing nodes up) log the GPU counts periodically instead of hanging with no
+        # output. The wait stays unbounded, so autoscaling clusters — where a pending
+        # placement group is what drives scale-up — are unaffected.
+        ready_ref = pg.ready()
+        elapsed = 0
+        log_interval = 30
+        while not ray.wait([ready_ref], timeout=log_interval)[0]:
+            elapsed += log_interval
+            total = ray.cluster_resources().get("GPU", 0)
+            available = ray.available_resources().get("GPU", 0)
+            logger.info(
+                f"Waiting for placement group of {num_gpus} GPUs (elapsed {elapsed}s): "
+                f"{total:g} GPUs registered with Ray, {available:g} available."
+            )
 
-    for i in range(num_bundles):
-        actual_bundle_index = pg_reordered_bundle_indices[i]
-        logger.info(
-            f"  bundle {i:4}, actual_bundle_index: {actual_bundle_index:4}, "
-            f"node: {gpu_ids[actual_bundle_index][0]}, gpu: {gpu_ids[actual_bundle_index][1]}"
-        )
+        try:
+            for i in range(num_bundles):
+                strategy = PlacementGroupSchedulingStrategy(placement_group=pg, placement_group_bundle_index=i)
+                info_actors.append(InfoActor.options(scheduling_strategy=strategy).remote())
+            gpu_ids = ray.get([actor.get_ip_and_gpu_id.remote() for actor in info_actors])
+        finally:
+            kill_error = None
+            for actor in info_actors:
+                try:
+                    ray.kill(actor)
+                except BaseException as error:
+                    logger.warning("Failed to kill GPU discovery actor", exc_info=True)
+                    if kill_error is None:
+                        kill_error = error
 
-    return pg, pg_reordered_bundle_indices, pg_reordered_gpu_ids
+        # Only propagate a kill failure if discovery itself succeeded.
+        if kill_error is not None:
+            raise kill_error
+
+        bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
+        sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
+        pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
+        # Map from logical index -> physical GPU ID
+        pg_reordered_gpu_ids = [gpu_ids[info[0]][1] for info in sorted_bundle_infos]
+
+        for i in range(num_bundles):
+            actual_bundle_index = pg_reordered_bundle_indices[i]
+            logger.info(
+                f"  bundle {i:4}, actual_bundle_index: {actual_bundle_index:4}, "
+                f"node: {gpu_ids[actual_bundle_index][0]}, gpu: {gpu_ids[actual_bundle_index][1]}"
+            )
+
+        return pg, pg_reordered_bundle_indices, pg_reordered_gpu_ids
+    except BaseException:
+        try:
+            from ray.util.placement_group import remove_placement_group
+
+            remove_placement_group(pg)
+        except BaseException:
+            logger.warning("Failed to remove placement group after GPU discovery failed", exc_info=True)
+        raise
 
 
 def _get_placement_group_layout(args) -> tuple[int, int]:
