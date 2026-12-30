@@ -27,6 +27,43 @@ def test_legacy_kda_gate_config(tmp_path, safe_gate, expected):
     assert result["max_position_embeddings"] == 2048
 
 
+@pytest.mark.parametrize(
+    "checkpoint_safe_gate,checkpoint_bound,safe_gate,expected",
+    [(True, -5.0, False, None), (False, None, True, -5.0)],
+)
+def test_explicit_safe_gate_override_replaces_checkpoint_bound(
+    tmp_path, checkpoint_safe_gate, checkpoint_bound, safe_gate, expected
+):
+    config = {
+        "model_type": "glm5_next",
+        "text_config": {
+            "linear_attn_config": {
+                "safe_gate": checkpoint_safe_gate,
+                "gate_lower_bound": checkpoint_bound,
+                "num_heads": 64,
+            }
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    explicit = {"text_config": {"linear_attn_config": {"safe_gate": safe_gate}}}
+    result = json.loads(sglang_model_config_overrides(tmp_path, json.dumps(explicit)))
+    assert result["text_config"]["linear_attn_config"] == {
+        "safe_gate": safe_gate,
+        "num_heads": 64,
+        "gate_lower_bound": expected,
+    }
+
+
+def test_unrelated_override_keeps_checkpoint_gate_bound(tmp_path):
+    config = {
+        "model_type": "glm5_next",
+        "text_config": {"linear_attn_config": {"safe_gate": True, "gate_lower_bound": -3.0}},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    explicit = {"text_config": {"linear_attn_config": {"num_heads": 32}}}
+    assert sglang_model_config_overrides(tmp_path, json.dumps(explicit)) == json.dumps(explicit)
+
+
 @pytest.mark.parametrize("lower_bound", [-3.0, None])
 def test_explicit_kda_gate_config_takes_precedence(tmp_path, lower_bound):
     config = {"model_type": "glm5_next", "text_config": {"linear_attn_config": {"safe_gate": True}}}
