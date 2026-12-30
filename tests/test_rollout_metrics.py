@@ -5,7 +5,12 @@ import numpy as np
 import pytest
 import torch
 
-from slime.observability.rollout_metrics import _compute_agent_compaction_metrics, _compute_top_p_kept_vocab_metrics
+from slime.observability.rollout_metrics import (
+    _compute_agent_compaction_metrics,
+    _compute_top_p_kept_vocab_metrics,
+    compute_perf_metrics_from_samples,
+)
+from slime.observability.trace_utils import build_sglang_meta_trace_attrs, trace_span
 from slime.rollout.filter_hub.base_types import DynamicFilterOutput, MetricGatherer, call_dynamic_filter
 from slime.utils.misc import decode_int32_meta_array
 from slime.utils.types import Sample
@@ -61,6 +66,21 @@ def test_raw_reward_before_filters_only_needs_one_value_when_filtering_is_enable
     gatherer.on_group_completed(call_dynamic_filter(None, args, [Sample(reward=0.0)]))
     expected = {"rollout/raw_reward_before_filters": 0.0} if batch_filter else {}
     assert gatherer.collect() == expected
+
+
+@pytest.mark.unit
+def test_request_metrics_include_streaming_generation():
+    regular, streaming = Sample(), Sample()
+    with trace_span(regular, "sglang_generate") as span:
+        span.update(build_sglang_meta_trace_attrs({"e2e_latency": 1.0}))
+    with trace_span(streaming, "sglang_generate_stream") as span:
+        span.update(build_sglang_meta_trace_attrs({"e2e_latency": 3.0, "queue_time": 0.25, "decode_throughput": 42.0}))
+
+    metrics = compute_perf_metrics_from_samples(Namespace(rollout_num_gpus=1), [regular, streaming], rollout_time=4.0)
+
+    assert metrics["request/e2e_latency/mean"] == 2.0
+    assert metrics["request/queue_time/mean"] == 0.25
+    assert metrics["decode/throughput/mean"] == 42.0
 
 
 def test_compaction_count_is_one_mean_per_trajectory():
