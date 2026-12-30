@@ -749,6 +749,82 @@ def test_scheduler_replaces_rejected_groups_and_bounds_prefetch(scheduler_factor
     assert not scheduler.pending and not scheduler.running_workers
 
 
+@pytest.mark.parametrize("order", ["drain-first", "start-first", "pause-again"])
+def test_scheduler_collects_after_resume_with_an_outstanding_drain_result(monkeypatch, order):
+    import ray
+
+    from slime.rollout.fully_async_distributed import RolloutScheduler
+
+    drain = Future()
+    drain.set_result(None)
+    started = Future()
+    started.set_result(None)
+    stopped = Future()
+    stopped.set_result(None)
+    group = object()
+    result = Future()
+    result.set_result(group)
+    drained_again = Future()
+    drained_again.set_result(None)
+    results = iter((result, drained_again))
+
+    def ray_wait(refs, num_returns, timeout):
+        if order == "pause-again" and started not in refs and not scheduler.paused:
+            # Move to a second pause after the start ack and before consuming the old sentinel.
+            with scheduler.condition:
+                scheduler.paused = True
+            return [], refs
+        ordered = list(reversed(refs)) if order == "drain-first" else refs
+        done = [ref for ref in ordered if ref.done()][:num_returns]
+        return done, [ref for ref in refs if ref not in done]
+
+    monkeypatch.setattr(ray, "wait", ray_wait)
+    monkeypatch.setattr(ray, "get", lambda ref: ref.result())
+    monkeypatch.setattr(ray, "cancel", lambda ref: ref.cancel())
+    worker = SimpleNamespace(
+        start=SimpleNamespace(remote=lambda rollout_id: started),
+        pause=SimpleNamespace(remote=lambda: stopped),
+        next=SimpleNamespace(remote=lambda: next(results)),
+    )
+    scheduler = RolloutScheduler(SimpleNamespace(), [worker], [1])
+    scheduler.configurations[0] = (True, 0)
+    scheduler.running_workers.add(0)
+    scheduler.pending[drain] = 0
+    scheduler.demand = 1
+    scheduler.resume()
+    scheduler.thread = threading.Thread(target=scheduler._run, daemon=True)
+    scheduler.thread.start()
+    try:
+        with scheduler.condition:
+            assert scheduler.condition.wait_for(lambda: scheduler.ready or scheduler.error, timeout=1)
+            assert scheduler.error is None
+            assert list(scheduler.ready) == [group]
+    finally:
+        scheduler.close()
+
+
+def test_worker_next_uses_the_producer_it_waited_for_after_restart():
+    from slime.rollout.fully_async_distributed import _GenerationActor
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        old_producer = loop.create_future()
+        new_producer = loop.create_future()
+        worker = _GenerationActor.__new__(_GenerationActor)
+        worker.outputs = asyncio.Queue()
+        worker.producer = old_producer
+
+        next_result = asyncio.create_task(worker._next())
+        await asyncio.sleep(0)
+        old_producer.set_result(None)
+        worker.producer = new_producer
+
+        assert await asyncio.wait_for(next_result, timeout=1) is None
+        assert not new_producer.done()
+
+    asyncio.run(run())
+
+
 def test_rejected_groups_are_released_while_filling_batch(scheduler_factory, monkeypatch):
     import ray
 

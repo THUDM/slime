@@ -97,6 +97,7 @@ class RolloutScheduler:
 
     def _run(self):
         configurations = self.configurations
+        stale_next_refs = set()
         try:
             while True:
                 with self.condition:
@@ -131,17 +132,23 @@ class RolloutScheduler:
                     for ref in done:
                         control = self.controls.pop(ref, None)
                         worker = control[0] if control is not None else self.pending.pop(ref)
+                        stale_next = ref in stale_next_refs
+                        stale_next_refs.discard(ref)
                         try:
                             output = ray.get(ref)
                         except RayActorError as error:
                             self._retire_worker(worker, error)
+                            stale_next_refs.intersection_update(self.pending)
                             continue
                         if control is not None:
                             configurations[worker] = control[1]
                             if not control[1][0]:
                                 self.running_workers.add(worker)
-                        elif output is None:  # The paused worker has drained its pool.
-                            self.running_workers.remove(worker)
+                                # A pending result may still refer to the previous producer.
+                                stale_next_refs.update(r for r, owner in self.pending.items() if owner == worker)
+                        elif output is None:
+                            if configurations[worker][0] and not stale_next:
+                                self.running_workers.remove(worker)
                         else:
                             self.ready.append(output)
                     self.condition.notify_all()
@@ -314,12 +321,13 @@ class _GenerationActor:
         return await asyncio.wrap_future(future)
 
     async def _next(self):
+        producer = self.producer
         take = asyncio.create_task(self.outputs.get())
         try:
-            await asyncio.wait((take, self.producer), return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait((take, producer), return_when=asyncio.FIRST_COMPLETED)
             if take.done():
                 return take.result()
-            self.producer.result()  # Propagate custom generation errors.
+            producer.result()  # Propagate custom generation errors.
             if not self.outputs.empty():
                 return await take
             return None
