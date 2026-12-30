@@ -1,6 +1,8 @@
 """--get-mismatch-metrics reports the TIS metrics; only --use-tis lets the built-in TIS functions change the loss."""
 
+import ast
 from argparse import Namespace
+from pathlib import Path
 
 import _cp_dist_helpers  # noqa: F401
 import pytest
@@ -65,6 +67,50 @@ def make_batch():
         log_probs=[x + 0.7 for x in rollout_log_probs],
         advantages=[torch.tensor([1.0, -3.0, -1.0]), torch.tensor([2.0, -0.5])],
     )
+
+
+def test_opd_reverse_kl_reaches_train_metrics(monkeypatch):
+    from megatron.core import mpu
+
+    from slime.backends.megatron_utils.cp_utils import get_sum_of_sample_mean
+    from slime.backends.megatron_utils.loss import compute_advantages_and_returns, policy_loss_function
+
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_group", lambda: None, raising=False)
+    monkeypatch.setattr(mpu, "is_pipeline_last_stage", lambda: True, raising=False)
+    args = make_args(
+        use_opd=True, opd_kl_coef=0.5, kl_coef=0.0, normalize_advantages=False, custom_advantage_function_path=None
+    )
+    data = make_batch()
+    data["rewards"] = [1.0, -1.0]
+    data["teacher_log_probs"] = [
+        data["log_probs"][0] - torch.tensor([0.25, 9.0, 0.75]),
+        data["log_probs"][1] - torch.tensor([0.5, 1.0]),
+    ]
+    compute_advantages_and_returns(args, data)
+
+    # Exercise the training key selection without importing Megatron's GPU stack.
+    path = Path(__file__).parents[1] / "slime/backends/megatron_utils/model.py"
+    train = next(
+        n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == "train_one_step"
+    )
+    get_batch = next(
+        n for n in ast.walk(train) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "get_batch"
+    )
+    keys = {n.value for n in ast.walk(get_batch.args[1]) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+    batch = {k: data.get(k) for k in keys}
+    batch["unconcat_tokens"] = data["unconcat_tokens"]
+    reducer = get_sum_of_sample_mean(
+        batch["total_lengths"], batch["response_lengths"], batch["loss_masks"], batch["rollout_mask_sums"]
+    )
+    logits = torch.zeros(1, 16, 12, requires_grad=True)
+    loss, metrics = policy_loss_function(args, batch, logits, reducer)
+    # Sum the two sample means, excluding the masked tool token.
+    torch.testing.assert_close(metrics["opd_reverse_kl"], torch.tensor(1.25))
+    batch.pop("opd_reverse_kl")
+    baseline, without_metric = policy_loss_function(args, batch, logits, reducer)
+    assert "opd_reverse_kl" not in without_metric
+    torch.testing.assert_close(loss, baseline)
+    torch.testing.assert_close(torch.autograd.grad(loss, logits)[0], torch.autograd.grad(baseline, logits)[0])
 
 
 @pytest.mark.parametrize("path", BUILTINS)
