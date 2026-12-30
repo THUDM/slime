@@ -7,9 +7,33 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from slime.utils.ppo_utils import compute_policy_loss
+from slime.utils.ppo_utils import compute_gspo_kl, compute_policy_loss
 
 NUM_GPUS = 0
+
+
+@pytest.mark.parametrize("masked_logprob", [float("-inf"), float("nan")])
+def test_gspo_ignores_masked_logprobs_before_sequence_reduction(masked_logprob):
+    current = torch.tensor([-1.0, -2.0, -3.0], requires_grad=True)
+    old = torch.tensor([-0.5, masked_logprob, -3.25])
+    mask = torch.tensor([1, 0, 1])
+
+    kl = compute_gspo_kl([current], [old], [current], [mask])
+
+    # Only the two policy tokens contribute: (0.5 - 0.25) / 2.
+    torch.testing.assert_close(kl, torch.full_like(current, 0.125))
+    kl[0].backward()
+    torch.testing.assert_close(current.grad, torch.tensor([-0.5, 0.0, -0.5]))
+
+
+def test_gspo_all_masked_has_zero_kl_and_gradient():
+    current = torch.tensor([-1.0, -2.0], requires_grad=True)
+    old = torch.tensor([float("-inf"), float("nan")])
+    kl = compute_gspo_kl([current], [old], [current], [torch.zeros(2)])
+
+    torch.testing.assert_close(kl, torch.zeros_like(current))
+    kl.sum().backward()
+    torch.testing.assert_close(current.grad, torch.zeros_like(current))
 
 
 def test_compute_policy_loss_applies_dual_clip_to_negative_advantages():

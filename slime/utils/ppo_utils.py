@@ -284,7 +284,10 @@ def compute_gspo_kl(
     """
     # Compute sequence-level KL and expand to per-token
     ppo_kl = [
-        ((old_logprob - log_prob) * loss_mask).sum() / torch.clamp_min(loss_mask.sum(), 1)
+        # A masked log-probability may be non-finite. Multiplying it by zero
+        # would poison the ratio for every token in the sequence.
+        ((old_logprob - log_prob).masked_fill(loss_mask == 0, 0) * loss_mask).sum()
+        / torch.clamp_min(loss_mask.sum(), 1)
         for log_prob, old_logprob, loss_mask in zip(full_log_probs, full_old_log_probs, loss_masks, strict=False)
     ]
     ppo_kl = [kl.expand_as(log_prob) for kl, log_prob in zip(ppo_kl, local_log_probs, strict=False)]
