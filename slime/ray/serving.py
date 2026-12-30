@@ -237,9 +237,27 @@ class ServingCluster:
     def get_weight_version(self, *, allow_inconsistent=False):
         server = self._updatable_server()
         engines = [engine for engine in server.engines if engine is not None] if server else []
-        versions = ray.get(
-            [engine.get_weight_version.remote() for engine in engines], timeout=self.args.rollout_health_check_timeout
-        )
+        if allow_inconsistent and not engines:
+            return None
+
+        refs = [engine.get_weight_version.remote() for engine in engines]
+        timeout = self.args.rollout_health_check_timeout
+        if allow_inconsistent:
+            # A dead actor can have a ready ref. Resolve each reply separately
+            # after a single bounded wait so one failure cannot hide its peers.
+            logger = logging.getLogger(__name__)
+            ready, pending = ray.wait(refs, num_returns=len(refs), timeout=timeout)
+            if pending:
+                logger.warning("Timed out waiting for serving weight versions (%d pending)", len(pending))
+            versions = []
+            for ref in ready:
+                try:
+                    versions.append(ray.get(ref, timeout=0))
+                except Exception as error:
+                    logger.warning("Failed to read serving weight version during trainer restart: %s", error)
+        else:
+            versions = ray.get(refs, timeout=timeout)
+
         if not versions:
             return None
         if allow_inconsistent:
