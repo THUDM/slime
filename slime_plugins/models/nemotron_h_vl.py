@@ -47,6 +47,8 @@ Usage (see scripts/models/nemotron3.5-super-120B-A12B.sh):
 
 from __future__ import annotations
 
+import inspect
+
 import torch
 from megatron.core import mpu, tensor_parallel
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
@@ -188,6 +190,12 @@ class NemotronHVLModel(MegatronModule):
             raise ValueError("Nemotron 3.5 VL needs img_context_token_id in the HF config")
 
         hybrid_override_pattern = get_hybrid_override_pattern(args, hf_config)
+        logit_dtype = getattr(args, "logit_dtype", None)
+        logit_dtype_kwargs = (
+            {"logit_dtype": logit_dtype}
+            if logit_dtype is not None and "logit_dtype" in inspect.signature(HybridModel).parameters
+            else {}
+        )
 
         self.language_model = HybridModel(
             config=config,
@@ -224,6 +232,7 @@ class NemotronHVLModel(MegatronModule):
             # ../qwen3_5_vl.py passes this flag for the same reason.
             scatter_embedding_sequence_parallel=False,
             vp_stage=vp_stage,
+            **logit_dtype_kwargs,
         )
 
         # Nemotron's linear_fc1 is ungated; see mark_ungated_linear_fc1_sections.

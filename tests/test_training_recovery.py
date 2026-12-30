@@ -108,6 +108,7 @@ def test_configuration_allows_trainer_parallelism_and_memory_changes(args):
     updated.overlap_grad_reduce = True
     updated.ddp_bucket_size = 40000000
     updated.ddp_num_buckets = None
+    updated.logit_dtype = torch.float32
     serving.validate_attachment(updated)
     updated.global_batch_size = 8
     with pytest.raises(ValueError, match="global_batch_size"):

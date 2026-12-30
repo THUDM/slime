@@ -36,6 +36,7 @@ Usage (see that model config file):
 from __future__ import annotations
 
 import dataclasses
+import inspect
 
 from megatron.core import mpu
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
@@ -127,6 +128,12 @@ def get_nemotron_h_model_provider(args, config, vp_stage=None):
         )
 
     def model_provider(pre_process: bool = True, post_process: bool = True, vp_stage: int | None = None):
+        logit_dtype = getattr(args, "logit_dtype", None)
+        logit_dtype_kwargs = (
+            {"logit_dtype": logit_dtype}
+            if logit_dtype is not None and "logit_dtype" in inspect.signature(HybridModel).parameters
+            else {}
+        )
         model = HybridModel(
             config=config,
             hybrid_stack_spec=hybrid_stack_spec,
@@ -146,6 +153,7 @@ def get_nemotron_h_model_provider(args, config, vp_stage=None):
             rotary_percent=args.rotary_percent,
             rotary_base=args.rotary_base,
             vp_stage=vp_stage,
+            **logit_dtype_kwargs,
         )
         mark_ungated_linear_fc1_sections(model)
         return model
