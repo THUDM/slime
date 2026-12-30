@@ -5,12 +5,41 @@ import numpy as np
 import pytest
 import torch
 
-from slime.observability.rollout_metrics import _compute_agent_compaction_metrics, _compute_top_p_kept_vocab_metrics
+from slime.observability.rollout_metrics import (
+    _compute_agent_compaction_metrics,
+    _compute_top_p_kept_vocab_metrics,
+    compute_perf_metrics_from_samples,
+)
 from slime.rollout.filter_hub.base_types import DynamicFilterOutput, MetricGatherer, call_dynamic_filter
 from slime.utils.misc import decode_int32_meta_array
 from slime.utils.types import Sample
 
 NUM_GPUS = 0
+
+
+@pytest.mark.parametrize("tool_time", [2.0, 3.0])
+def test_nonpositive_generation_time_only_omits_the_affected_rate(tool_time):
+    samples = [
+        Sample(response_length=4, loss_mask=[1, 0, 0, 0], non_generation_time=tool_time),
+        Sample(response_length=3, non_generation_time=0.5),
+    ]
+    metrics = compute_perf_metrics_from_samples(Namespace(rollout_num_gpus=1), samples, rollout_time=2.0)
+
+    assert metrics["longest_sample_non_generation_time"] == tool_time
+    assert "longest_sample_tokens_per_sec_without_non_generation" not in metrics
+    assert metrics["longest_sample_tokens_per_sec"] == 2.0
+    assert metrics["tokens_per_gpu_per_sec"] == 3.5
+    assert metrics["longest_effective_sample_tokens_per_sec_without_non_generation"] == 2.0
+
+
+@pytest.mark.parametrize("elapsed", [0.0, -1.0])
+def test_nonpositive_rollout_time_preserves_timings_without_rates(elapsed):
+    sample = Sample(response_length=3, non_generation_time=0.5)
+    metrics = compute_perf_metrics_from_samples(Namespace(rollout_num_gpus=1), [sample], rollout_time=elapsed)
+
+    assert metrics["rollout_time"] == elapsed
+    assert metrics["non_generation_time/mean"] == 0.5
+    assert not any("tokens_per_" in key for key in metrics)
 
 
 def test_raw_reward_before_filters_counts_rejected_trajectories_once_before_mutation():

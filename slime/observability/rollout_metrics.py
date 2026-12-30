@@ -81,9 +81,10 @@ def compute_perf_metrics_from_samples(args, samples, rollout_time):
 
     def token_perf(response_lengths, non_generation_time, key=""):
         max_response_length = max(response_lengths)
-        if args.rollout_num_gpus:
-            log_dict[f"{key}tokens_per_gpu_per_sec"] = sum(response_lengths) / rollout_time / args.rollout_num_gpus
-        log_dict[f"longest_{key}sample_tokens_per_sec"] = max_response_length / rollout_time
+        if rollout_time > 0:
+            if args.rollout_num_gpus:
+                log_dict[f"{key}tokens_per_gpu_per_sec"] = sum(response_lengths) / rollout_time / args.rollout_num_gpus
+            log_dict[f"longest_{key}sample_tokens_per_sec"] = max_response_length / rollout_time
 
         if max(non_generation_time) == 0:
             return
@@ -94,9 +95,12 @@ def compute_perf_metrics_from_samples(args, samples, rollout_time):
         mean_non_generation_time = sum(non_generation_time) / len(non_generation_time)
 
         log_dict[f"longest_{key}sample_non_generation_time"] = mean_non_generation_time
-        log_dict[f"longest_{key}sample_tokens_per_sec_without_non_generation"] = max_response_length / (
-            rollout_time - mean_non_generation_time
-        )
+        # Replayed samples can carry tool time from a longer, earlier rollout.
+        generation_time = rollout_time - mean_non_generation_time
+        if generation_time > 0:
+            log_dict[f"longest_{key}sample_tokens_per_sec_without_non_generation"] = (
+                max_response_length / generation_time
+            )
 
     token_perf([sample.response_length for sample in samples], non_generation_time, key="")
     token_perf([sample.effective_response_length for sample in samples], non_generation_time, key="effective_")
