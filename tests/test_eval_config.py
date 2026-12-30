@@ -112,5 +112,53 @@ def test_spec_fields_still_fall_back_to_args():
     assert datasets[0].temperature == 0.9
 
 
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_eval_samples_do_not_share_mutable_sampling_params(monkeypatch, deterministic):
+    import asyncio
+
+    from slime.rollout import sglang_rollout
+    from slime.utils.eval_config import EvalDatasetConfig
+    from slime.utils.types import Sample
+
+    args = _args(
+        group_rm=False,
+        hf_checkpoint="stub",
+        multimodal_keys=None,
+        apply_chat_template=False,
+        apply_chat_template_kwargs=None,
+        rollout_skip_special_tokens=True,
+        eval_reward_key=None,
+        reward_key=None,
+        sglang_enable_deterministic_inference=deterministic,
+        rollout_seed=10,
+    )
+    cfg = EvalDatasetConfig(name="test", path="unused", n_samples_per_eval_prompt=2, max_response_len=16)
+    cache_key = cfg.cache_key + ("stub", False, None, None)
+    dataset = SimpleNamespace(samples=[Sample(prompt="first"), Sample(prompt="second")])
+    monkeypatch.setattr(sglang_rollout, "EVAL_PROMPT_DATASET", {cache_key: dataset})
+
+    async def generate(args, sample, sampling_params, evaluation):
+        # A multi-turn generator consumes its budget and extends the stop lists.
+        sampling_params["max_new_tokens"] -= 1
+        sampling_params["stop"].append(str(sample.index))
+        sampling_params["stop_token_ids"].append(sample.index)
+        await asyncio.sleep(0)
+        sample.metadata["params"] = sampling_params
+        sample.reward = 1.0
+        return sample
+
+    monkeypatch.setattr(sglang_rollout, "generate_and_rm", generate)
+    result = asyncio.run(sglang_rollout.eval_rollout_single_dataset(args, 0, cfg))
+    assert len(result["test"]["samples"]) == 4
+    for sample in result["test"]["samples"]:
+        params = sample.metadata["params"]
+        assert params["max_new_tokens"] == 15
+        assert params["stop"] == ["</train_stop>", str(sample.index)]
+        assert params["stop_token_ids"] == [7, sample.index]
+        assert params.get("sampling_seed") == (10 + sample.index % 2 if deterministic else None)
+    assert args.rollout_stop == ["</train_stop>"]
+    assert args.rollout_stop_token_ids == [7]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
