@@ -89,6 +89,7 @@ class UpdateWeightFromTensor:
         self._non_expert_param_info_buckets: list[list[ParamInfo]] | None = None
 
         self._ipc_gather_group = None
+        self._ipc_gather_groups_created = False
         self._ipc_gather_src = None
         self._ipc_engine = None
         self._model_update_groups = None
@@ -159,7 +160,12 @@ class UpdateWeightFromTensor:
 
         # Create IPC Gloo gather groups (only on first call; partitioning is
         # fixed across reconnects).
-        if self._ipc_gather_group is None:
+        if not self._ipc_gather_groups_created:
+            # dist.new_group is collective over the default group, so the guard
+            # must not depend on whether this rank ends up inside one of the
+            # groups: ranks outside every colocated engine keep
+            # _ipc_gather_group None and would re-create the groups alone.
+            self._ipc_gather_groups_created = True
             for i in range(colocate_engine_nums):
                 group_ranks = list(range(colocate_gpu_offsets[i], colocate_gpu_offsets[i] + colocate_gpu_counts[i]))
                 new_group = dist.new_group(ranks=group_ranks, backend="gloo")
