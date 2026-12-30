@@ -11,6 +11,7 @@
 | `--opd-kl-coef` | OPD KL 惩罚系数（默认值：1.0）。控制蒸馏信号相对于 RL advantage 的权重。 |
 | `--opd-teacher-load` | 教师模型的 Megatron checkpoint 路径。`--opd-type=megatron` 时**必须**设置，`--opd-type=sglang` 时**不可**设置。 |
 | `--opd-teacher-ckpt-step` | 可选的教师模型 checkpoint 步数。 |
+| `--opd-teacher-request-timeout-secs` | 外部 SGLang 教师请求的总 HTTP 超时时间（秒），必须为有限正数。未设置时沿用 aiohttp session 的默认超时。 |
 
 ## 原理
 
@@ -63,6 +64,8 @@ $$
 --custom-reward-post-process-path slime.rollout.on_policy_distillation.post_process_rewards
 --rm-url http://<TEACHER_IP>:<TEACHER_PORT>/generate
 ```
+
+长响应或外部教师繁忙时，教师评分可能在服务端队列中等待较长时间。可通过 `--opd-teacher-request-timeout-secs` 增大单次请求的总超时时间，包含连接、队列等待和读取响应。此参数不改变教师并发数，也不添加重试。
 
 ### Megatron 模式 (`--opd-type megatron`)
 

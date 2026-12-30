@@ -796,5 +796,15 @@ def test_update_weight_broadcast_mode_argument_removed(monkeypatch):
         parser.parse_args(["--rollout-batch-size", "1", "--update-weight-broadcast-mode", "flattened-bucket"])
 
 
+@pytest.mark.unit
+def test_opd_teacher_request_timeout_argument(monkeypatch):
+    module = load_slime_arguments_module(monkeypatch)
+    parser = module.get_slime_extra_args_provider()(argparse.ArgumentParser())
+    defaults = parser.parse_args(["--rollout-batch-size", "1"])
+    configured = parser.parse_args(["--rollout-batch-size", "1", "--opd-teacher-request-timeout-secs", "1200.5"])
+    assert defaults.opd_teacher_request_timeout_secs is None
+    assert configured.opd_teacher_request_timeout_secs == 1200.5
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

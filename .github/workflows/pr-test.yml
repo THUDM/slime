@@ -911,6 +911,10 @@ jobs:
             },
             {
               "num_gpus": 0,
+              "test_file": "test_opd_teacher_timeout.py"
+            },
+            {
+              "num_gpus": 0,
               "test_file": "test_megatron_tokenizer_init.py"
             },
             {

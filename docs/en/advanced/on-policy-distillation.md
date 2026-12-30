@@ -11,6 +11,7 @@ On-policy distillation (OPD) trains a student on response tokens sampled from th
 | `--opd-kl-coef` | OPD KL penalty coefficient (default: 1.0). Controls the weight of the distillation signal relative to the RL advantage. |
 | `--opd-teacher-load` | Path to teacher Megatron checkpoint. **Required** when `--opd-type=megatron`, **must not be set** when `--opd-type=sglang`. |
 | `--opd-teacher-ckpt-step` | Optional checkpoint step for teacher model. |
+| `--opd-teacher-request-timeout-secs` | Optional positive, finite total HTTP request timeout for an external SGLang teacher (seconds). When omitted, aiohttp session defaults are used. |
 
 ## How It Works
 
@@ -63,6 +64,8 @@ The teacher runs on an external SGLang server. Teacher log-probs are obtained du
 --custom-reward-post-process-path slime.rollout.on_policy_distillation.post_process_rewards
 --rm-url http://<TEACHER_IP>:<TEACHER_PORT>/generate
 ```
+
+For long responses or a busy external teacher, teacher scoring can spend substantial time in the server queue. Set `--opd-teacher-request-timeout-secs` to increase the per-request total timeout, including connection, queue wait, and reading the response. This option does not change teacher concurrency or add retries.
 
 ### Megatron Mode (`--opd-type megatron`)
 
