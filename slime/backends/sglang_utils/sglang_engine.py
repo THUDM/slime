@@ -129,6 +129,12 @@ def _wait_server_healthy(base_url, api_key, is_process_alive):
             time.sleep(2)
 
 
+def _has_hicache_storage_backend(server_args: dict | None) -> bool:
+    if not server_args:
+        return False
+    return bool(server_args.get("enable_hierarchical_cache") and server_args.get("hicache_storage_backend"))
+
+
 class SGLangEngine(RayActor):
     def __init__(
         self,
@@ -146,6 +152,7 @@ class SGLangEngine(RayActor):
         self.sglang_overrides = sglang_overrides or {}
         self.num_gpus_per_engine = num_gpus_per_engine
         self._weight_update_groups = set()
+        self._has_hicache_storage_backend = False
 
     def init(
         self,
@@ -212,9 +219,13 @@ class SGLangEngine(RayActor):
 
         actual_server_args = get_server_info(f"http://{self.server_host}:{self.server_port}")
         _sanity_check_server_args(actual_server_args, expect_server_args)
+        self._has_hicache_storage_backend = _has_hicache_storage_backend(
+            actual_server_args
+        ) or _has_hicache_storage_backend(expect_server_args)
         self._register_to_router(expect_server_args)
 
     def _init_normal(self, server_args_dict):
+        self._has_hicache_storage_backend = _has_hicache_storage_backend(server_args_dict)
         server_args_dict["json_model_override_args"] = sglang_model_config_overrides(
             server_args_dict["model_path"], server_args_dict.get("json_model_override_args", "{}")
         )
@@ -321,6 +332,18 @@ class SGLangEngine(RayActor):
             payload,
         )
 
+    def _clear_hicache_storage_backend(self):
+        base_url = f"http://{self.server_host}:{self.server_port}"
+        response = requests.post(f"{base_url}/hicache/storage-backend/clear", json={})
+        if response.status_code == 404:
+            # Backward compatibility with SGLang builds prior to the RESTful route.
+            response = requests.post(f"{base_url}/clear_hicache_storage", json={})
+        try:
+            response.raise_for_status()
+        except requests.exceptions.HTTPError as e:
+            e.add_note(f"{response.text=}")
+            raise
+
     def flush_cache(self):
         """Flush the cache of the server."""
         if self.node_rank != 0:
@@ -341,6 +364,8 @@ class SGLangEngine(RayActor):
                 continue
         else:
             raise TimeoutError("Timeout while flushing cache.")
+        if self._has_hicache_storage_backend:
+            self._clear_hicache_storage_backend()
 
     def get_url(self):
         if self.node_rank != 0:
