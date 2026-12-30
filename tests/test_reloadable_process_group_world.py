@@ -4,6 +4,7 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
+import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
@@ -13,7 +14,7 @@ from slime.utils import reloadable_process_group as rpg
 NUM_GPUS = 0
 
 
-def _run_pp_group_reload_worker(rank: int, world_size: int, rendezvous_path: str) -> None:
+def _init_reloadable_gloo(rank: int, world_size: int, rendezvous_path: str) -> timedelta:
     timeout = timedelta(seconds=30)
     rpg.monkey_patch_torch_dist()
     dist.init_process_group(
@@ -25,6 +26,11 @@ def _run_pp_group_reload_worker(rank: int, world_size: int, rendezvous_path: str
     )
     distributed_utils.init_gloo_group()
     rpg.register_default_process_group(timeout=timeout)
+    return timeout
+
+
+def _run_pp_group_reload_worker(rank: int, world_size: int, rendezvous_path: str) -> None:
+    timeout = _init_reloadable_gloo(rank, world_size, rendezvous_path)
 
     # Exercise the accelerator lifecycle with Gloo so this remains a CPU test.
     # The contract under test is WORLD/subgroup teardown ordering, not a vendor
@@ -50,6 +56,8 @@ def _run_pp_group_reload_worker(rank: int, world_size: int, rendezvous_path: str
     for generation in range(2):
         rpg.destroy_process_groups()
         assert all(group.group is None for group in groups)
+        with pytest.raises(RuntimeError, match="inner PG is None"):
+            dist.get_world_size(pp_group)
 
         rpg.reload_process_groups()
         assert all(group.group is not None for group in groups)
@@ -63,6 +71,70 @@ def _run_pp_group_reload_worker(rank: int, world_size: int, rendezvous_path: str
         assert state.generation == 2 * (generation + 1)
 
     dist.destroy_process_group()
+
+
+def _run_destroyed_subgroup_worker(rank: int, world_size: int, rendezvous_path: str) -> None:
+    _init_reloadable_gloo(rank, world_size, rendezvous_path)
+    # Keep the real Gloo all_reduce but skip the accelerator memory probe.
+    rpg.available_memory = lambda: {"free_GB": 100}
+    try:
+        sub = dist.new_group([0, 1], backend="gloo")
+        rpg.destroy_process_groups()
+        assert sub.group is None
+
+        tensor = torch.ones(1)
+        error = r"^ReloadableProcessGroup: inner PG is None, call reload\(\) first\.$"
+        with pytest.raises(RuntimeError, match=error):
+            dist.get_world_size(sub)
+        with pytest.raises(RuntimeError, match=error):
+            dist.get_rank(group=sub)
+        with pytest.raises(RuntimeError, match=error):
+            dist.all_reduce(tensor, group=sub)
+        with pytest.raises(RuntimeError, match=error):
+            dist.barrier(sub)
+        with pytest.raises(RuntimeError, match=error):
+            dist.P2POp(dist.isend, tensor, 1, group=sub)
+
+        assert dist.get_world_size(None) == world_size
+        dist.all_reduce(tensor, group=None)
+        assert tensor.item() == world_size
+    finally:
+        dist.destroy_process_group(None)
+
+
+def _run_explicit_destroy_worker(rank: int, world_size: int, rendezvous_path: str) -> None:
+    _init_reloadable_gloo(rank, world_size, rendezvous_path)
+    try:
+        survivor = dist.new_group([0, 1], backend="gloo")
+        first = dist.new_group([0, 1], backend="gloo")
+        second = dist.new_group([0, 1], backend="gloo")
+        inner = first.group
+        dist.destroy_process_group(first)
+        dist.destroy_process_group(group=second)
+
+        error = "Invalid process group specified"
+        for group in (first, second):
+            assert group.group is None
+            assert all(g is not group for g in rpg.ReloadableProcessGroup.GROUPS[rpg.os.getpid()])
+            with pytest.raises(ValueError, match=error):
+                dist.destroy_process_group(group)
+        with pytest.raises(ValueError, match=error):
+            dist.destroy_process_group(inner)
+
+        # A wrapper explicitly retired while offloaded must also stay out of reload.
+        offloaded = dist.new_group([0, 1], backend="gloo")
+        rpg.destroy_process_groups()
+        assert survivor.group is None
+        with pytest.raises(ValueError, match=error):
+            dist.destroy_process_group(group=offloaded)
+        rpg.reload_process_groups()
+        assert all(g.group is None for g in (first, second, offloaded))
+        assert survivor.group is not None
+        assert dist.get_world_size(survivor) == world_size
+        assert dist.P2POp(dist.irecv, torch.empty(1), 1 - rank, survivor).group is survivor.group
+        dist.barrier(group=survivor)
+    finally:
+        dist.destroy_process_group()
 
 
 def _run_backend_normalization_worker(_rank: int) -> None:
@@ -233,6 +305,16 @@ def test_pp_topology_survives_repeated_world_and_subgroup_reload(tmp_path):
         nprocs=world_size,
         join=True,
     )
+
+
+@pytest.mark.unit
+def test_destroyed_subgroup_does_not_fall_back_to_world(tmp_path):
+    mp.spawn(_run_destroyed_subgroup_worker, args=(4, str(tmp_path / "rendezvous")), nprocs=4, join=True)
+
+
+@pytest.mark.unit
+def test_explicitly_destroyed_subgroups_stay_out_of_reload(tmp_path):
+    mp.spawn(_run_explicit_destroy_worker, args=(2, str(tmp_path / "rendezvous")), nprocs=2, join=True)
 
 
 @pytest.mark.unit
