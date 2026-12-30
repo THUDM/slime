@@ -15,7 +15,12 @@ from tqdm import tqdm
 from slime.backends.sglang_utils.server_control import abort_servers_until_idle, get_live_router_workers
 from slime.data.transport import discard_rollout_group, publish_rollout_async
 from slime.observability.trace_utils import build_sglang_meta_trace_attrs, trace_function, trace_span
-from slime.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput, finalize_rollout_groups
+from slime.rollout.base_types import (
+    RolloutFnEvalOutput,
+    RolloutFnTrainOutput,
+    finalize_rollout_groups,
+    iter_samples,
+)
 from slime.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter, should_drop_dynamic_filter_output
 from slime.rollout.sample_hooks import apply_rollout_sample_hooks
 from slime.utils.async_utils import AsyncPacer, run
@@ -471,18 +476,21 @@ async def abort(args: Namespace, rollout_id: int) -> list[list[Sample]]:
         done, state.pendings = await asyncio.wait(state.pendings, return_when=asyncio.FIRST_COMPLETED)
 
         if not args.partial_rollout:
+            for task in done:
+                task.result()
             continue
 
         # for partial rollout, collect the partial samples into the data buffer
         for task in done:
             group = task.result()
-            if not any(sample.status == Sample.Status.ABORTED and sample.response_length > 0 for sample in group):
+            samples = list(iter_samples(group))
+            if not any(sample.status == Sample.Status.ABORTED and sample.response_length > 0 for sample in samples):
                 continue
-            for sample in group:
+            for sample in samples:
                 if sample.response and "start_rollout_id" not in sample.metadata:
                     sample.metadata["start_rollout_id"] = rollout_id
             aborted_samples.append(group)
-            count += len(group)
+            count += len(samples)
 
     if args.partial_rollout:
         logger.info(f"Collected {count} partial samples into the data buffer")

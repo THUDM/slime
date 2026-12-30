@@ -528,6 +528,73 @@ def test_partial_abort_buffers_and_resumes_only_aborted_siblings(monkeypatch):
     assert partial.reward == 2.0
 
 
+def test_partial_abort_handles_fanout_groups(monkeypatch):
+    partial_leaf = Sample(
+        tokens=[1, 11],
+        response="x",
+        response_length=1,
+        status=Sample.Status.ABORTED,
+    )
+    completed_leaf = Sample(
+        tokens=[1, 21, 22],
+        response="done",
+        response_length=2,
+        reward=1.0,
+        status=Sample.Status.COMPLETED,
+    )
+    second_leaf = Sample(
+        tokens=[1, 31, 32],
+        response="ok",
+        response_length=2,
+        reward=1.0,
+        status=Sample.Status.COMPLETED,
+    )
+    empty_leaf = Sample(response="", response_length=0, status=Sample.Status.ABORTED)
+    mixed_group = [[completed_leaf, partial_leaf], [second_leaf]]
+    completed_group = [[Sample(response="done", response_length=1, status=Sample.Status.COMPLETED)]]
+    empty_group = [[empty_leaf]]
+
+    async def exercise():
+        state = SimpleNamespace(
+            aborted=False,
+            cancellable_tasks=set(),
+            active_server_generations=0,
+            pendings={
+                asyncio.create_task(asyncio.sleep(0, result=group))
+                for group in (mixed_group, completed_group, empty_group)
+            },
+        )
+        monkeypatch.setattr(sglang_rollout, "GenerateState", lambda _args: state)
+        args = SimpleNamespace(partial_rollout=True)
+        return await sglang_rollout.abort(args, rollout_id=7)
+
+    buffered_groups = asyncio.run(exercise())
+
+    assert buffered_groups == [mixed_group]
+    for sample in (completed_leaf, partial_leaf, second_leaf):
+        assert sample.metadata["start_rollout_id"] == 7
+    assert "start_rollout_id" not in completed_group[0][0].metadata
+    assert "start_rollout_id" not in empty_leaf.metadata
+
+
+def test_abort_propagates_pending_task_errors(monkeypatch):
+    async def fail():
+        raise RuntimeError("injected pending rollout failure")
+
+    async def exercise():
+        state = SimpleNamespace(
+            aborted=False,
+            cancellable_tasks=set(),
+            active_server_generations=0,
+            pendings={asyncio.create_task(fail())},
+        )
+        monkeypatch.setattr(sglang_rollout, "GenerateState", lambda _args: state)
+        await sglang_rollout.abort(SimpleNamespace(partial_rollout=False), rollout_id=0)
+
+    with pytest.raises(RuntimeError, match="injected pending rollout failure"):
+        asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("custom", [False, True])
 def test_generation_pacing_preserves_concurrency_cancellation_and_reuse(monkeypatch, custom):
     async def exercise():
