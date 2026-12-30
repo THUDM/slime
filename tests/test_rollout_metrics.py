@@ -311,5 +311,34 @@ def test_append_response_tokens_rejects_non_trainable_log_probs():
         sample.append_response_tokens(tokens=[10], log_probs=[-0.1], trainable=False)
 
 
+@pytest.mark.parametrize("train_key", ["train", None])
+def test_eval_zero_std_uses_eval_reward_key_without_changing_training(monkeypatch, train_key):
+    from slime.observability import rollout_metrics
+
+    args = Namespace(
+        advantage_estimator="grpo",
+        reward_key=train_key,
+        eval_reward_key="eval",
+        custom_eval_rollout_log_function_path=None,
+        log_reward_category=None,
+        log_passrate=False,
+        wandb_always_use_train_step=False,
+    )
+    monkeypatch.setattr(rollout_metrics.logging_utils, "log", lambda *a, **kw: None)
+    samples = [
+        Sample(group_index=0, response="ok", reward={"eval": 1.0}),
+        Sample(group_index=0, response="ok", reward={"eval": 1.0}),
+        Sample(group_index=1, response="ok", reward={"train": 0.0, "eval": 0.0}),
+        Sample(group_index=1, response="ok", reward={"train": 0.0, "eval": 1.0}),
+    ]
+    data = {"set": {"samples": samples, "rewards": [1.0, 1.0, 0.0, 1.0]}}
+    metrics = rollout_metrics.log_eval_rollout_data(0, args, data)
+    assert metrics["eval/set/zero_std/count_1.0"] == 1
+    assert "eval/set/zero_std/count_0.0" not in metrics
+    assert args.reward_key == train_key
+    if train_key:
+        assert rollout_metrics.compute_metrics_from_samples(args, samples[2:])["zero_std/count_0.0"] == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
