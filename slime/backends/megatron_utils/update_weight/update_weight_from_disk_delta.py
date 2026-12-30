@@ -185,7 +185,7 @@ class UpdateWeightFromDiskDelta(UpdateWeightFromDistributed):
             self._post_write_hook(self.args, self._version_dir, list(self.rollout_engines))
         dist.barrier(group=get_gloo_group())
         if dist.get_rank() == 0:
-            flush_cache = should_flush_cache(
+            flush_cache = self._needs_full_sync or should_flush_cache(
                 self.args.flush_cache_interval,
                 self.weight_version,
                 getattr(self.args, "update_weight_start_version", 0),
