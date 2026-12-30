@@ -697,6 +697,35 @@ def test_failed_flush_does_not_publish_a_reference(args, tmp_path, monkeypatch):
     assert restored["tensor"].tolist() == list(range(16))
 
 
+@pytest.mark.parametrize("suffix", ["pt", "straw.json"])
+def test_debug_rollout_subsampling_keeps_bounded_head_and_tail(args, tmp_path, suffix):
+    from slime.observability.rollout_data_utils import load_debug_rollout_data, save_debug_rollout_data
+
+    path = str(tmp_path / f"debug_{{rollout_id}}.{suffix}")
+    samples = [Sample(index=i, tokens=[1, 2], response_length=1) for i in range(6)]
+    save_debug_rollout_data(path, samples, rollout_id=7, evaluation=False, args=args)
+
+    for ratio, expected in [
+        (None, list(range(6))),
+        (1.0, list(range(6))),
+        (0.5, [0, 4, 5]),
+        (0.4, [0, 5]),
+        (0.1, [5]),
+    ]:
+        loaded = load_debug_rollout_data(path, rollout_id=7, subsample_ratio=ratio)
+        assert [sample.index for sample in loaded] == expected
+
+
+@pytest.mark.parametrize("ratio", [0, -0.5, 1.5, float("nan"), float("inf")])
+def test_invalid_debug_rollout_subsample_ratio(tmp_path, ratio):
+    from slime.observability.rollout_data_utils import load_debug_rollout_data, save_debug_rollout_data
+
+    path = str(tmp_path / "debug.pt")
+    save_debug_rollout_data(path, [Sample(index=0)], rollout_id=0, evaluation=False)
+    with pytest.raises(ValueError, match="subsample_ratio"):
+        load_debug_rollout_data(path, rollout_id=0, subsample_ratio=ratio)
+
+
 def test_straw_debug_archive_keys_lazy_tensors_gc_and_legacy_export(args, tmp_path):
     from slime.data.archive import RolloutArchive
     from slime.data.tensor import TensorRef
