@@ -367,6 +367,20 @@ class _VocabParallelLogProbEntropy(torch.autograd.Function):
         with_entropy: bool,
         with_entropy_grad: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        return _VocabParallelLogProbEntropy._compute(
+            ctx, vocab_parallel_logits, target, log_prob_keep_mask, process_group, with_entropy, with_entropy_grad
+        )
+
+    @staticmethod
+    def _compute(
+        ctx, vocab_parallel_logits, target, log_prob_keep_mask, process_group, with_entropy, with_entropy_grad
+    ):
+        """Return log-probs and entropy, sharing the same TP reductions on both paths.
+
+        With a context, save the tensors for this Function's backward. The
+        chunked caller passes None to get the global row maxima and shifted
+        exponential sums as two additional outputs for its own backward.
+        """
         with_entropy_grad = with_entropy and with_entropy_grad
         vocab_parallel_logits = vocab_parallel_logits.float()
         seq_len, vocab_parallel_size = vocab_parallel_logits.shape
@@ -445,6 +459,10 @@ class _VocabParallelLogProbEntropy(torch.autograd.Function):
         predicted_logits = predicted_logits.masked_fill_(target_mask, 0.0).unsqueeze(-1)
         _maybe_all_reduce(predicted_logits, dist.ReduceOp.SUM, process_group)
         log_prob = predicted_logits - log_prob_sum_exp_logits.log()
+
+        if ctx is None:
+            assert log_prob_keep_mask is None and not with_entropy_grad
+            return log_prob, entropy, log_prob_logits_max, log_prob_sum_exp_logits
 
         if not with_entropy_grad:
             ctx.mark_non_differentiable(entropy)
@@ -886,7 +904,11 @@ def chunked_gae(
 
 
 class _ChunkedLogProbEntropy(torch.autograd.Function):
-    """Recompute row chunks in backward instead of retaining full-vocab softmaxes.
+    """Compute log-probs in row chunks without retaining full-vocab softmaxes.
+
+    For unmasked FP32 logits without an entropy gradient, save two FP32
+    scalars per row so backward can rebuild local probabilities without
+    repeating the vocabulary reductions. Other paths recompute each chunk.
 
     A single autograd node also allocates the full logits gradient only once;
     independently differentiable chunks otherwise need a second full-size
@@ -897,20 +919,35 @@ class _ChunkedLogProbEntropy(torch.autograd.Function):
     def forward(ctx, logits, tokens, keep_mask, tp_group, with_entropy, with_entropy_grad, chunk_size):
         log_prob = torch.empty((logits.size(0), 1), device=logits.device, dtype=torch.float32)
         entropy = log_prob.new_empty((logits.size(0),) if with_entropy else (0,))
+        reuse = (
+            logits.requires_grad
+            and logits.dtype == torch.float32
+            and keep_mask is None
+            and not (with_entropy and with_entropy_grad)
+        )
+        maxima = logits.new_empty((logits.size(0), 1)) if reuse else None
+        denominators = torch.empty_like(maxima) if reuse else None
         for start in range(0, logits.size(0), chunk_size):
             end = min(start + chunk_size, logits.size(0))
-            values, entropies = _calculate_log_probs_and_entropy_chunk(
-                logits[start:end],
-                tokens[start:end],
-                tp_group,
-                with_entropy=with_entropy,
-                with_entropy_grad=with_entropy_grad,
-                log_prob_keep_mask=None if keep_mask is None else keep_mask[start:end],
-            )
+            if reuse:
+                values, entropies, maximum, denominator = _VocabParallelLogProbEntropy._compute(
+                    None, logits[start:end], tokens[start:end], None, tp_group, with_entropy, False
+                )
+                maxima[start:end] = maximum
+                denominators[start:end] = denominator
+            else:
+                values, entropies = _calculate_log_probs_and_entropy_chunk(
+                    logits[start:end],
+                    tokens[start:end],
+                    tp_group,
+                    with_entropy=with_entropy,
+                    with_entropy_grad=with_entropy_grad,
+                    log_prob_keep_mask=None if keep_mask is None else keep_mask[start:end],
+                )
             log_prob[start:end] = values
             if with_entropy:
                 entropy[start:end] = entropies
-        ctx.save_for_backward(logits, tokens, keep_mask)
+        ctx.save_for_backward(logits, tokens, keep_mask, maxima, denominators)
         ctx.tp_group = tp_group
         ctx.with_entropy_grad = with_entropy and with_entropy_grad
         ctx.chunk_size = chunk_size
@@ -921,10 +958,31 @@ class _ChunkedLogProbEntropy(torch.autograd.Function):
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_log_prob, grad_entropy):
-        logits, tokens, keep_mask = ctx.saved_tensors
+        logits, tokens, keep_mask, maxima, denominators = ctx.saved_tensors
+        direct = maxima is not None
         grad_input = torch.empty_like(logits)
+        if direct:
+            rank, _ = _get_vocab_parallel_rank_size(ctx.tp_group)
+            vocab_size = logits.size(-1)
+            vocab_start = rank * vocab_size
         for start in range(0, logits.size(0), ctx.chunk_size):
             end = min(start + ctx.chunk_size, logits.size(0))
+            if direct:
+                # Build p in the output slice, leaving the input logits intact.
+                work = grad_input[start:end]
+                torch.sub(logits[start:end], maxima[start:end], out=work)
+                work.exp_().div_(denominators[start:end])
+                # d(log p_target)/dz = one_hot(target) - p. Only the rank
+                # owning the target adds 1. Keep the original FP32 operation order.
+                target = tokens[start:end]
+                outside = (target < vocab_start) | (target >= vocab_start + vocab_size)
+                local = (target - vocab_start).masked_fill_(outside, 0)
+                rows = torch.arange(end - start, device=logits.device)
+                work.neg_()
+                work[rows, local] += (~outside).to(dtype=work.dtype)
+                work.mul_(grad_log_prob[start:end].reshape(-1, 1))
+                del work
+                continue
             with torch.enable_grad():
                 chunk = logits[start:end].detach().requires_grad_()
                 values, entropies = _calculate_log_probs_and_entropy_chunk(
