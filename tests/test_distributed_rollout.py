@@ -1438,11 +1438,11 @@ async def _generate_locally(args, sample, sampling_params):
     return sample
 
 
-async def _score_fanout(args, samples):
-    for sample in samples:
-        assert "reward_calls" not in sample.metadata
-        sample.metadata["reward_calls"] = 1
-    return [float(sample.index % 2) for sample in samples]
+async def _score_fanout(args, sample: Sample):
+    assert not args.group_rm
+    assert "reward_calls" not in sample.metadata
+    sample.metadata["reward_calls"] = 1
+    return float(sample.index % 2)
 
 
 async def _score_group(args, samples):
