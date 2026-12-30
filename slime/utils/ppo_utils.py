@@ -585,7 +585,8 @@ def get_reinforce_plus_plus_returns(
         # Step 3: Compute returns on full response kl tensor.
         full_mask = loss_masks[i]
         assert full_mask.sum().item() > 0, f"Sequence at index {i} is fully masked."
-        masked_kl = full_kl_response * full_mask
+        # Zero times inf or NaN would contaminate returns even at unmasked positions.
+        masked_kl = torch.where(full_mask == 0, 0.0, full_kl_response * full_mask)
         rewards_for_seq = -kl_coef * masked_kl
         last_idx = full_mask.nonzero(as_tuple=True)[0][-1]
         rewards_for_seq[last_idx] += rewards[i]
