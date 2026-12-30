@@ -66,7 +66,12 @@ def test_responses_tool_replay_keeps_original_tokens_and_parallel_results(stream
                 assert [p["sequence_number"] for _, p in events] == list(range(len(events)))
                 assert events[0][0] == "response.created"
                 assert events[-1][0] == "response.completed"
-                assert any(kind == "response.output_text.delta" for kind, _ in events)
+                text_events = [
+                    p for kind, p in events if kind in {"response.output_text.delta", "response.output_text.done"}
+                ]
+                assert [p["type"] for p in text_events] == ["response.output_text.delta", "response.output_text.done"]
+                assert all(p["logprobs"] == [] for p in text_events)
+                assert text_events[0]["delta"] == text_events[1]["text"]
                 return events[-1][1]["response"]
 
             try:
