@@ -10,6 +10,7 @@ import json
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
@@ -62,6 +63,68 @@ def delta_module(monkeypatch):
 
     monkeypatch.setattr(module.torch, "empty", cpu_empty)
     return module
+
+
+@pytest.fixture
+def reload_updater(tmp_path, delta_module, monkeypatch):
+    monkeypatch.setattr(delta_module, "ray", SimpleNamespace(get=lambda refs: refs))
+    args = SimpleNamespace(
+        hf_checkpoint=str(tmp_path),
+        update_weight_disk_dir=str(tmp_path / "versions"),
+        update_weight_local_checkpoint_dir=str(tmp_path / "local"),
+        update_weight_delta_encoding="xor",
+        update_weight_delta_checksum="adler32",
+        custom_update_weight_post_write_path=None,
+        update_weight_start_version=0,
+        flush_cache_interval=3,
+    )
+    updater = delta_module.UpdateWeightFromDiskDelta(args, [], dict, model_name="test", quantization_config=None)
+    updater._iter_non_expert_chunks = lambda: iter([[("w", torch.tensor([updater.weight_version]))]])
+    updater._iter_expert_chunks = lambda: iter([])
+    updater._record_metrics = lambda: None
+    engine = Mock()
+    updater.connect_rollout_engines([engine], None)
+    return updater, engine
+
+
+def _check_reload(updater, engine, version, *, flush):
+    engine.reset_mock()
+    updater.update_weights()
+    assert engine.mock_calls == [
+        call.pull_weights.remote(version),
+        call.pause_generation.remote(mode="abort" if flush else "in_place"),
+        *([call.flush_cache.remote()] if flush else []),
+        call.update_weights_from_disk.remote(
+            model_path=updater.args.update_weight_local_checkpoint_dir,
+            weight_version=str(version),
+            flush_cache=flush,
+        ),
+        call.continue_generation.remote(),
+    ]
+
+
+@pytest.mark.parametrize("existing_version", [1, 7])
+@pytest.mark.parametrize("interval, flush_at_boundary", [(3, True), (0, False), (-1, False)])
+def test_cache_flush_after_skipping_versions(reload_updater, existing_version, interval, flush_at_boundary):
+    updater, engine = reload_updater
+    updater.args.flush_cache_interval = interval
+    (Path(updater.delta_dir) / f"weight_v{existing_version:06d}").mkdir()
+
+    _check_reload(updater, engine, existing_version + 1, flush=True)
+    _check_reload(updater, engine, existing_version + 2, flush=False)
+    _check_reload(updater, engine, existing_version + 3, flush=flush_at_boundary)
+
+
+def test_cache_flush_on_engine_replacement(reload_updater):
+    updater, engine = reload_updater
+    _check_reload(updater, engine, 1, flush=True)
+    updater.connect_rollout_engines([engine], None)
+    _check_reload(updater, engine, 2, flush=False)
+
+    replacement = Mock()
+    updater.connect_rollout_engines([replacement], None)
+    assert updater._needs_full_sync
+    _check_reload(updater, replacement, 3, flush=True)
 
 
 @pytest.mark.parametrize("encoding", ["xor", "overwrite"])
