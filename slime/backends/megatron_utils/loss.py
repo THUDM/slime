@@ -821,7 +821,8 @@ def compute_advantages_and_returns(args: Namespace, rollout_data: RolloutBatch) 
             kl=kl,
             kl_coef=args.kl_coef,
         )
-        returns = advantages
+        # OPD replaces entries in the advantage list. Preserve the unadjusted baseline returns.
+        returns = advantages.copy()
 
     else:
         raise NotImplementedError(f"advantage_estimator {args.advantage_estimator} is not supported. ")
