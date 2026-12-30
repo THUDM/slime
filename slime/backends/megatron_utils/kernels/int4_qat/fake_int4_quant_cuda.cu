@@ -42,10 +42,10 @@ void int4_quant_1x32_kernel(
     scalar_t* out_scale,
     scalar_t* out_zero,
     const int M, const int N,
-    const int stride_xm, const int stride_xn,
-    const int stride_om, const int stride_on,
-    const int stride_osm, const int stride_osn,
-    const int stride_ozm, const int stride_ozn,
+    const int64_t stride_xm, const int64_t stride_xn,
+    const int64_t stride_om, const int64_t stride_on,
+    const int64_t stride_osm, const int64_t stride_osn,
+    const int64_t stride_ozm, const int64_t stride_ozn,
     bool sym
 ) {
     constexpr int WARPS_PER_BLOCK = 8;
@@ -107,10 +107,10 @@ void int4_quant_32x1_kernel(
     scalar_t* out_scale,
     scalar_t* out_zero,
     const int M, const int N,
-    const int stride_xm, const int stride_xn,
-    const int stride_om, const int stride_on,
-    const int stride_osm, const int stride_osn,
-    const int stride_ozm, const int stride_ozn,
+    const int64_t stride_xm, const int64_t stride_xn,
+    const int64_t stride_om, const int64_t stride_on,
+    const int64_t stride_osm, const int64_t stride_osn,
+    const int64_t stride_ozm, const int64_t stride_ozn,
     bool sym
 ) {
     constexpr int WARPS_PER_BLOCK = 8;
@@ -171,10 +171,10 @@ __global__ void int4_quant_common_kernel(
     scalar_t* out_scale,
     scalar_t* out_zero,
     const int M, const int N,
-    const int stride_xm, const int stride_xn,
-    const int stride_om, const int stride_on,
-    const int stride_osm, const int stride_osn,
-    const int stride_ozm, const int stride_ozn,
+    const int64_t stride_xm, const int64_t stride_xn,
+    const int64_t stride_om, const int64_t stride_on,
+    const int64_t stride_osm, const int64_t stride_osn,
+    const int64_t stride_ozm, const int64_t stride_ozn,
     const int BLOCK_M, const int BLOCK_N,
     bool sym
 ) {
@@ -274,10 +274,10 @@ void launch_int4_quant_kernel(
     scalar_t* out_scale,
     scalar_t* out_zero,
     int M, int N,
-    const int stride_xm, const int stride_xn,
-    const int stride_om, const int stride_on,
-    const int stride_osm, const int stride_osn,
-    const int stride_ozm, const int stride_ozn,
+    const int64_t stride_xm, const int64_t stride_xn,
+    const int64_t stride_om, const int64_t stride_on,
+    const int64_t stride_osm, const int64_t stride_osn,
+    const int64_t stride_ozm, const int64_t stride_ozn,
     int block_m, int block_n,
     bool sym,
     cudaStream_t stream
