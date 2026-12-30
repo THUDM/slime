@@ -1,3 +1,4 @@
+import functools
 import os
 import torch
 
@@ -37,17 +38,19 @@ def register_ordered_topk_capture(module):
 
     _install_router_replay_bridge(module)
 
-    def pre_forward_hook(patched_module, *args, **kwargs):
-        del args, kwargs
-        _set_ordered_topk_capture_router(patched_module)
+    orig_forward = module.forward
 
-    def forward_hook(patched_module, *args, **kwargs):
-        del args, kwargs
-        if ORDERED_TOPK_CAPTURE_ROUTER is patched_module:
-            _set_ordered_topk_capture_router(None)
+    @functools.wraps(orig_forward)
+    def wrapped_forward(*args, **kwargs):
+        previous_router = ORDERED_TOPK_CAPTURE_ROUTER
+        _set_ordered_topk_capture_router(module)
+        try:
+            return orig_forward(*args, **kwargs)
+        finally:
+            if ORDERED_TOPK_CAPTURE_ROUTER is module:
+                _set_ordered_topk_capture_router(previous_router)
 
-    module.register_forward_pre_hook(pre_forward_hook)
-    module.register_forward_hook(forward_hook)
+    module.forward = wrapped_forward
     module._slime_ordered_topk_capture_registered = True
 
 
