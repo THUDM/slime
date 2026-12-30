@@ -1,4 +1,4 @@
-"""CPU regression for reference KL versus actor top-p replay."""
+"""CPU regressions for reference and OPD teacher scoring versus actor top-p replay."""
 
 import ast
 import math
@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from megatron.core import mpu
-from slime.backends.megatron_utils.loss import get_log_probs_and_entropy
+from slime.backends.megatron_utils.loss import apply_opd_kl_to_advantages, get_log_probs_and_entropy
 
 
 NUM_GPUS = 0
@@ -28,8 +28,8 @@ def _actor_methods():
     return {node.name: node for node in actor.body if isinstance(node, ast.FunctionDef)}
 
 
-@pytest.mark.unit
-def test_reference_log_probs_use_full_vocab_while_actor_replays_top_p(monkeypatch):
+@pytest.fixture
+def log_prob(monkeypatch):
     monkeypatch.setattr(mpu, "get_tensor_model_parallel_group", lambda: None, raising=False)
     monkeypatch.setattr(mpu, "get_tensor_model_parallel_rank", lambda: 0, raising=False)
 
@@ -73,13 +73,18 @@ def test_reference_log_probs_use_full_vocab_while_actor_replays_top_p(monkeypatc
     )
     tokens = [torch.tensor([0, 0])]
 
-    def log_prob(probs, *, replay, prefix=""):
+    def score_token(probs, *, replay, prefix=""):
         logits = torch.tensor([probs, probs], dtype=torch.float32).log().unsqueeze(0)
         actor = SimpleNamespace(args=args, model=logits)
         replay_option = {} if replay is None else {"use_rollout_top_p_replay": replay}
         result = compute_log_prob(actor, tokens, [1], store_prefix=prefix, **replay_option)
         return result[prefix + "log_probs"][0].item()
 
+    return score_token
+
+
+@pytest.mark.unit
+def test_reference_log_probs_use_full_vocab_while_actor_replays_top_p(log_prob):
     actor_log_prob = log_prob([0.2, 0.2, 0.6], replay=None)
     full_ref_a = log_prob([0.1, 0.2, 0.7], replay=False, prefix="ref_")
     full_ref_b = log_prob([0.2, 0.4, 0.4], replay=False, prefix="ref_")
@@ -93,27 +98,40 @@ def test_reference_log_probs_use_full_vocab_while_actor_replays_top_p(monkeypatc
     assert replay_ref_b == pytest.approx(replay_ref_a)
     assert actor_log_prob - full_ref_a == pytest.approx(math.log(5))
     assert actor_log_prob - replay_ref_a == pytest.approx(math.log(1.5))
+    assert _train_actor_replay_option("ref_") is False
 
-    # The training path must request full normalization for ref_log_probs.
+
+def _train_actor_replay_option(prefix):
+    # Let compute_log_prob use its default if the training call omits the flag.
     train_actor = _actor_methods()["train_actor"]
-    reference_calls = [
+    calls = [
         node
         for node in ast.walk(train_actor)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "compute_log_prob"
         and any(
-            keyword.arg == "store_prefix" and isinstance(keyword.value, ast.Constant) and keyword.value.value == "ref_"
+            keyword.arg == "store_prefix" and isinstance(keyword.value, ast.Constant) and keyword.value.value == prefix
             for keyword in node.keywords
         )
     ]
-    assert len(reference_calls) == 1
-    assert any(
-        keyword.arg == "use_rollout_top_p_replay"
-        and isinstance(keyword.value, ast.Constant)
-        and keyword.value.value is False
-        for keyword in reference_calls[0].keywords
-    )
+    assert len(calls) == 1
+    return next((ast.literal_eval(kw.value) for kw in calls[0].keywords if kw.arg == "use_rollout_top_p_replay"), None)
+
+
+@pytest.mark.unit
+def test_opd_teacher_uses_full_vocab_while_student_replays_top_p(log_prob):
+    # Top-p 0.85 retains A and B for the student. The teacher puts 60% of its mass on C.
+    student = log_prob([0.45, 0.45, 0.10], replay=_train_actor_replay_option(""))
+    teacher = log_prob([0.30, 0.10, 0.60], replay=_train_actor_replay_option("teacher_"), prefix="teacher_")
+    assert math.exp(student) == pytest.approx(0.50)
+    assert math.exp(teacher) == pytest.approx(0.30)  # Replaying the student support gives 0.75.
+
+    data = {"teacher_log_probs": [torch.tensor([teacher])]}
+    advantages = [torch.zeros(1)]
+    apply_opd_kl_to_advantages(Namespace(opd_kl_coef=1.0), data, advantages, [torch.tensor([student])])
+    assert data["opd_reverse_kl"][0].item() == pytest.approx(math.log(0.50 / 0.30))
+    assert advantages[0].item() == pytest.approx(-math.log(0.50 / 0.30))
 
 
 @pytest.mark.parametrize("top_p", [1.0, 0.95])

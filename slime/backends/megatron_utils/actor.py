@@ -481,6 +481,7 @@ class MegatronTrainRayActor(TrainRayActor):
                             data_iterator,
                             num_microbatches,
                             store_prefix="teacher_",
+                            use_rollout_top_p_replay=False,
                         )
                     )
 
