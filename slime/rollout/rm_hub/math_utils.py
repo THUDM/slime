@@ -135,10 +135,10 @@ def _strip_string(string):
     if string[0] == ".":
         string = "0" + string
 
-    # to consider: get rid of e.g. "k = " or "q = " at beginning
-    if len(string.split("=")) == 2:
-        if len(string.split("=")[0]) <= 2:
-            string = string.split("=")[1]
+    # Strip short assignments like "k = 2", but keep the operator in "x<=2".
+    lhs, sep, rhs = string.partition("=")
+    if sep and "=" not in rhs and len(lhs) <= 2 and not lhs.rstrip().endswith(("<", ">", "!")):
+        string = rhs
 
     # fix sqrt3 --> sqrt{3}
     string = _fix_sqrt(string)
