@@ -83,18 +83,25 @@ JsonDict = dict[str, Any]
 KwargsDict = dict[str, str | int | float | None]
 
 
-def _normalize_instruction_ids(raw_ids: Sequence[Any]) -> list[str]:
-    """Ensure instruction identifiers are clean strings."""
+def _normalize_instructions(raw_ids: Sequence[Any], raw_kwargs: Any) -> tuple[list[str], list[KwargsDict]]:
+    """Drop empty instruction IDs together with their positional arguments."""
 
     normalized: list[str] = []
-    for entry in raw_ids or []:
+    positions = []
+    for index, entry in enumerate(raw_ids):
         if entry is None:
             continue
         text = str(entry).strip()
         if not text:
             continue
         normalized.append(text)
-    return normalized
+        positions.append(index)
+
+    # Only a parallel list has a slot for each discarded ID. Shorter lists
+    # may already be compact, and a shared dict applies to all instructions.
+    if isinstance(raw_kwargs, list) and len(raw_kwargs) == len(raw_ids):
+        raw_kwargs = [raw_kwargs[index] for index in positions]
+    return normalized, _coerce_kwargs_list(raw_kwargs, len(normalized))
 
 
 def _coerce_kwargs_list(
@@ -129,7 +136,9 @@ def _coerce_kwargs_list(
 
 
 def _build_input_example(metadata: JsonDict) -> InputExample | None:
-    instruction_ids = _normalize_instruction_ids(metadata.get("instruction_id_list") or [])
+    instruction_ids, kwargs_list = _normalize_instructions(
+        metadata.get("instruction_id_list") or [], metadata.get("kwargs")
+    )
     if not instruction_ids:
         logger.debug("Missing instruction identifiers in metadata: %s", metadata)
         return None
@@ -139,9 +148,6 @@ def _build_input_example(metadata: JsonDict) -> InputExample | None:
         prompt_text = ""
     else:
         prompt_text = str(prompt_text)
-
-    raw_kwargs = metadata.get("kwargs")
-    kwargs_list = _coerce_kwargs_list(raw_kwargs, len(instruction_ids))
 
     return InputExample(
         key=int(metadata.get("record_id") or 0),
