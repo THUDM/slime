@@ -63,6 +63,10 @@ def test_responses_tool_replay_keeps_original_tokens_and_parallel_results(stream
                 if not stream:
                     return await response.json()
                 events = _parse_sse(await response.text())
+                created = events[0][1]["response"]
+                assert created["tools"] == payload["tools"]
+                assert created["parallel_tool_calls"] is payload.get("parallel_tool_calls", True)
+                assert created["tool_choice"] == payload.get("tool_choice", "auto")
                 assert [p["sequence_number"] for _, p in events] == list(range(len(events)))
                 assert events[0][0] == "response.created"
                 assert events[-1][0] == "response.completed"
@@ -71,6 +75,10 @@ def test_responses_tool_replay_keeps_original_tokens_and_parallel_results(stream
 
             try:
                 first = await post(body)
+                assert first["tools"] == body["tools"]
+                assert first["tool_choice"] == "auto"
+                assert first["parallel_tool_calls"] is True
+                assert first["usage"]["input_tokens_details"]["cache_write_tokens"] == 0
                 calls = [item for item in first["output"] if item["type"] == "function_call"]
                 assert len(calls) == 2  # No truncation to the first tool call.
                 replay = (
@@ -81,7 +89,9 @@ def test_responses_tool_replay_keeps_original_tokens_and_parallel_results(stream
                         for call, value in zip(reversed(calls), ["contents b", "contents a"], strict=True)
                     ]
                 )
-                second = await post({**body, "input": replay})
+                second = await post({**body, "input": replay, "parallel_tool_calls": False, "tool_choice": "none"})
+                assert second["parallel_tool_calls"] is False
+                assert second["tool_choice"] == "none"
                 assert second["output"][0]["content"][0]["text"] == "Fixed."
                 samples = await adapter.finish_session("sid", base_sample=Sample(index=0, prompt=""), reward=1)
             finally:

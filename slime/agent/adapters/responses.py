@@ -194,7 +194,9 @@ class ResponsesAdapter(OpenAIAdapter):
 
     async def _respond(self, request, body, reply, in_tok, out_tok, stream):
         parsed, finish = reply.wire
-        output = _output_items(parsed, body.get("tools"))
+        tools = body.get("tools") or []
+        output = _output_items(parsed, tools)
+        parallel = body.get("parallel_tool_calls")
         response = {
             "id": f"resp_{secrets.token_hex(12)}",
             "object": "response",
@@ -202,13 +204,16 @@ class ResponsesAdapter(OpenAIAdapter):
             "model": body.get("model", "slime-actor"),
             "status": "incomplete" if finish == "length" else "completed",
             "output": output,
+            "tools": tools,
+            "tool_choice": body.get("tool_choice") or "auto",
+            "parallel_tool_calls": True if parallel is None else parallel,
             "error": None,
             "incomplete_details": {"reason": "max_output_tokens"} if finish == "length" else None,
             "usage": {
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
                 "total_tokens": in_tok + out_tok,
-                "input_tokens_details": {"cached_tokens": 0},
+                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
                 "output_tokens_details": {"reasoning_tokens": 0},
             },
         }
