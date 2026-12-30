@@ -137,6 +137,45 @@ def test_generate_and_rm_default_generate_branch_is_stable(patch_generate_state,
     assert result.response == "default-generate"
 
 
+def test_eval_groups_samples_by_prompt_row(patch_generate_state, monkeypatch, tmp_path):
+    from slime.observability.rollout_metrics import _compute_zero_std_metrics
+    from slime.utils.eval_config import EvalDatasetConfig
+
+    rollout = patch_generate_state
+    path = tmp_path / "eval.jsonl"
+    path.write_text('{"text":"easy"}\n{"text":"hard"}\n')
+    cfg = EvalDatasetConfig(name="eval", path=str(path), input_key="text", n_samples_per_eval_prompt=2)
+    args = make_args(
+        hf_checkpoint="unused",
+        multimodal_keys=None,
+        apply_chat_template=False,
+        apply_chat_template_kwargs=None,
+        eval_max_prompt_len=None,
+        rollout_stop=None,
+        rollout_stop_token_ids=None,
+        rollout_skip_special_tokens=False,
+        reward_key=None,
+        eval_reward_key=None,
+        advantage_estimator="grpo",
+    )
+
+    async def generate(args, sample, sampling_params):
+        sample.reward = float(sample.prompt == "easy")
+        sample.status = Sample.Status.COMPLETED
+        return sample
+
+    monkeypatch.setattr(rollout, "EVAL_PROMPT_DATASET", {})
+    monkeypatch.setattr(rollout, "load_tokenizer", lambda *a, **kw: None)
+    monkeypatch.setattr(rollout, "load_processor", lambda *a, **kw: None)
+    monkeypatch.setattr(rollout, "generate", generate)
+
+    result = asyncio.run(rollout.eval_rollout_single_dataset(args, 0, cfg))
+    samples = result["eval"]["samples"]
+    assert [s.index for s in samples] == [0, 1, 2, 3]
+    assert [s.group_index for s in samples] == [0, 0, 1, 1]
+    assert _compute_zero_std_metrics(args, samples) == {"zero_std/count_1.0": 1, "zero_std/count_0.0": 1}
+
+
 def test_generate_and_rm_prefers_per_sample_generate_function(patch_generate_state):
     args = make_args(custom_generate_function_path=REFERENCE_CUSTOM_GENERATE_PATH)
     sample = Sample(index=0, prompt="prompt", generate_function_path=REFERENCE_CUSTOM_GENERATE_WITH_EVAL_PATH)
