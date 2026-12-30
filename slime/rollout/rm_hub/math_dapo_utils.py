@@ -140,17 +140,24 @@ REMOVED_EXPRESSIONS = [
 ]
 
 
-def normalize_final_answer(final_answer: str) -> str:
+def normalize_final_answer(final_answer: str, *, validate_commas: bool = False) -> str:
     """Normalize a final answer to a quantitative reasoning question.
 
     Args:
         final_answer: The answer string to normalize
+        validate_commas: Require thousands grouping for model predictions.
 
     Returns:
         Normalized answer string
     """
     final_answer = str(final_answer)
     final_answer = final_answer.split("=")[-1]
+
+    if validate_commas:
+        # Keep separators visible until grouping is checked, including in LaTeX.
+        final_answer = final_answer.replace("{,}", ",").replace(r",\!", ",")
+        # An explicit conjunction is never a thousands separator.
+        final_answer = re.sub(r"\\text\{\s*and\s*\}", "and", final_answer)
 
     # Apply substitutions and removals
     for before, after in SUBSTITUTIONS:
@@ -176,7 +183,10 @@ def normalize_final_answer(final_answer: str) -> str:
     final_answer = final_answer.replace("$", "")
 
     # Normalize numbers
-    if final_answer.replace(",", "").isdigit():
+    if validate_commas:
+        if re.fullmatch(r"-?\d{1,3}(?:,\d{3})+", final_answer):
+            final_answer = final_answer.replace(",", "")
+    elif final_answer.replace(",", "").isdigit():
         final_answer = final_answer.replace(",", "")
 
     return final_answer.strip()
@@ -199,7 +209,7 @@ def is_correct_minerva(
     # Extract answer from solution
     match = re.findall(answer_pattern, solution_str)
     extracted_answer = match[-1] if match else "[INVALID]"
-    pred = normalize_final_answer(extracted_answer)
+    pred = normalize_final_answer(extracted_answer, validate_commas=True)
 
     # Process ground truth
     if gt_need_extract:
