@@ -659,6 +659,7 @@ async def eval_rollout_single_dataset(
 
     cache_key = dataset_cfg.cache_key + (
         args.hf_checkpoint,
+        args.eval_max_prompt_len,
         eval_apply_chat_template,
         json.dumps(eval_multimodal_keys, sort_keys=True) if eval_multimodal_keys is not None else None,
         (
