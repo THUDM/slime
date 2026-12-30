@@ -240,24 +240,27 @@ class TrainingRecovery:
         self.journal = directory / (training_session_name(args).removeprefix("rollout:") + ".pt")
         if self.journal.exists():
             state = torch.load(self.journal, weights_only=False)
-            changed = [
-                name
-                for name in state["configuration"].keys() | self.configuration.keys()
-                if name not in state["configuration"]
-                or name not in self.configuration
-                or state["configuration"][name] != self.configuration[name]
-            ]
-            if changed:
-                raise ValueError("Retained rollout session requires unchanged configuration: " + ", ".join(changed))
             if retained_serving:
+                changed = [
+                    name
+                    for name in state["configuration"].keys() | self.configuration.keys()
+                    if name not in state["configuration"]
+                    or name not in self.configuration
+                    or state["configuration"][name] != self.configuration[name]
+                ]
+                if changed:
+                    raise ValueError(
+                        "Retained rollout session requires unchanged configuration: " + ", ".join(changed)
+                    )
                 # Reuse the journal only with its live serving/queue owner.
                 # Cold startup takes its progress from the checkpoint instead.
                 self.checkpoint = TrainingCheckpoint(**state.pop("resume_configuration"))
                 for name, value in state.items():
                     setattr(self, name, value)
             else:
-                # A new serving owner must load the checkpoint source/builder
-                # handoff instead of treating an old journal as a live queue.
+                # Publish the cold checkpoint boundary before releasing storage.
+                # A replacement manager may attach before the first source snapshot.
+                self.persist()
                 self._release_batch_storage(state["batches"], state["incarnation"])
 
     def persist(self):
