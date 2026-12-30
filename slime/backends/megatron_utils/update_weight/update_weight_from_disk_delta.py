@@ -5,7 +5,6 @@ import logging
 import os
 import queue
 from argparse import Namespace
-from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -271,7 +270,10 @@ class UpdateWeightFromDiskDelta(UpdateWeightFromDistributed):
                 self._checksums[name] = digest
 
         pool = ThreadPoolExecutor(max_workers=NUM_WORKERS)
-        inflight: deque = deque()
+        # A slow embedding must not hold up the gather when other tensors are ready.
+        # Workers only enqueue futures; the gather thread still owns all updates.
+        completed = queue.SimpleQueue()
+        inflight = 0
         try:
             for name, tensor in self._iter_hf_tensors():
                 flat = tensor.detach().contiguous().view(torch.uint8).reshape(-1)
@@ -284,11 +286,13 @@ class UpdateWeightFromDiskDelta(UpdateWeightFromDistributed):
                 else:
                     payload, pinned = flat.cpu().numpy(), False
                 self.total_bytes += nbytes
-                inflight.append(pool.submit(diff_and_compress, name, payload, nbytes, pinned))
-                if len(inflight) >= 2 * NUM_WORKERS:
-                    collect(inflight.popleft())
-            while inflight:
-                collect(inflight.popleft())
+                pool.submit(diff_and_compress, name, payload, nbytes, pinned).add_done_callback(completed.put)
+                inflight += 1
+                if inflight >= 2 * NUM_WORKERS:
+                    collect(completed.get())
+                    inflight -= 1
+            for _ in range(inflight):
+                collect(completed.get())
         finally:
             pool.shutdown()
 

@@ -9,6 +9,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from threading import Event
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
@@ -143,6 +144,51 @@ def test_restart_publishes_restored_weights_above_every_attempt(tmp_path, delta_
     assert versions == [8, 9, 10, 11, 12]
     assert (source / "weight_v000007").exists()
     assert (source / "weight_v000008/config.json").read_text() == (base / "config.json").read_text()
+
+
+@pytest.mark.parametrize("encoding", ["xor", "overwrite"])
+def test_delta_refills_before_the_oldest_finishes(delta_module, monkeypatch, encoding):
+    """With two workers and four slots, task 5 must run while task 1 is blocked."""
+    monkeypatch.setattr(delta_module, "NUM_WORKERS", 2)
+    fifth_started = Event()
+    checksum = delta_module.checksum
+
+    def gated_checksum(algorithm, new):
+        if new[0] == 1:
+            assert fifth_started.wait(timeout=5), "the oldest future blocked submission of task 5"
+        elif new[0] == 5:
+            fifth_started.set()
+        return checksum(algorithm, new)
+
+    monkeypatch.setattr(delta_module, "checksum", gated_checksum)
+    updater = object.__new__(delta_module.UpdateWeightFromDiskDelta)
+    updater.delta_encoding = encoding
+    updater.checksum_algorithm = "adler32"
+    tensors = {f"w{i}": torch.tensor([i, 0], dtype=torch.uint8) for i in range(1, 7)}
+    tensors["unchanged"] = torch.zeros(2, dtype=torch.uint8)
+    updater._snapshot = {name: np.zeros(2, dtype=np.uint8) for name in tensors}
+    updater._iter_hf_tensors = lambda: iter(tensors.items())
+    updater._encode_delta()
+
+    assert fifth_started.is_set()
+    assert updater.total_bytes == 14
+    assert updater.changed_bytes == 6
+    assert updater._delta.keys() == updater._checksums.keys() == tensors.keys() - {"unchanged"}
+    for name, value in tensors.items():
+        np.testing.assert_array_equal(updater._snapshot[name], value.numpy())
+        if name in updater._delta:
+            assert updater._checksums[name] == checksum("adler32", value.numpy())
+            decoded = zstandard.ZstdDecompressor().decompress(updater._delta[name])
+            expected = value.numpy()
+            if encoding == "overwrite":
+                expected = delta_module.overwrite_encode(expected, expected != 0)
+            assert decoded == expected.tobytes()
+
+    # The next publication must compare against the fully collected snapshot.
+    updater._iter_hf_tensors = lambda: ((name, value.clone()) for name, value in tensors.items())
+    updater._encode_delta()
+    assert updater.changed_bytes == 0
+    assert not updater._delta and not updater._checksums
 
 
 if __name__ == "__main__":
