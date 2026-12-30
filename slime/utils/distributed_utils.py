@@ -133,9 +133,11 @@ def distributed_masked_whiten(
     Returns:
         torch.Tensor: The locally whitened tensor using global statistics.
     """
-    # Calculate local intermediate statistics
-    local_sum = (values * mask).sum()
-    local_sum_sq = ((values**2) * mask).sum()
+    # Zero weights cannot cancel NaN or Inf, even on an otherwise empty rank.
+    padding = mask == 0
+    stats_values = values.masked_fill(padding, 0)
+    local_sum = (stats_values * mask).sum()
+    local_sum_sq = ((stats_values**2) * mask).sum()
     local_mask_sum = mask.sum()
 
     stats_tensor = torch.tensor(
@@ -168,4 +170,5 @@ def distributed_masked_whiten(
     if not shift_mean:
         whitened_values += global_mean
 
-    return whitened_values
+    # Keep the affine transform for finite padding, but avoid 0 * NaN in the loss.
+    return whitened_values.masked_fill(padding & ~torch.isfinite(whitened_values), 0)

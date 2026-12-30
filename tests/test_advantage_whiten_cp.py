@@ -188,5 +188,28 @@ def test_whitened_advantages_are_cp_invariant(dp_size, cp_size, tmp_path):
         )
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("shift_mean", [True, False])
+def test_whitening_ignores_nonfinite_padding(monkeypatch, shift_mean):
+    import torch
+
+    from slime.utils.distributed_utils import distributed_masked_whiten
+
+    # A single rank's all-reduce is the identity.
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, group: None)
+    values = torch.tensor([1.0, 3.0, float("nan"), float("inf"), -float("inf")])
+    mask = torch.tensor([1, 1, 0, 0, 0])
+    actual = distributed_masked_whiten(values, mask, shift_mean=shift_mean)
+    expected = torch.tensor([-1.0, 1.0]) / 2**0.5
+    if not shift_mean:
+        expected += 2
+    torch.testing.assert_close(actual[:2], expected)
+    torch.testing.assert_close(actual[2:], torch.zeros(3))
+
+    # Nonfinite values on valid tokens must still be visible.
+    mask[2] = 1
+    assert torch.isnan(distributed_masked_whiten(values, mask, shift_mean=shift_mean)[:2]).all()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
