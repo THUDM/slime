@@ -165,9 +165,7 @@ def centered_local_kl_batch(sampler_probs, reference_log_probs, advantage):
         rollout_topk_log_probs=[sampler_probs.log().expand(response_length, vocab_size)],
         rollout_log_probs=[sampler_probs.log().gather(0, targets)],
         ref_log_probs=[reference_log_probs.gather(0, targets)],
-        advantages=[
-            torch.cat([sampler_probs.new_full((vocab_size,), advantage), sampler_probs.new_tensor([1000.0])])
-        ],
+        advantages=[torch.cat([sampler_probs.new_full((vocab_size,), advantage), sampler_probs.new_tensor([1000.0])])],
     )
 
 
