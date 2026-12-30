@@ -332,10 +332,6 @@ class BatchBuilder:
         if samples[0].metadata and "round_number" in samples[0].metadata:
             train_data["round_number"] = [sample.metadata["round_number"] for sample in samples]
 
-        # Add rollout log probabilities for off-policy correction
-        if samples[0].rollout_log_probs is not None:
-            train_data["rollout_log_probs"] = [sample.rollout_log_probs for sample in samples]
-
         if getattr(self.args, "use_score_centering", False):
             from slime.utils.score_centering import validate_sampler_top_p, validate_sampler_topk
 
@@ -363,6 +359,28 @@ class BatchBuilder:
             else:
                 train_data["rollout_topk_token_ids"] = [sample.rollout_topk_token_ids for sample in samples]
                 train_data["rollout_topk_log_probs"] = [sample.rollout_topk_log_probs for sample in samples]
+
+        # Add rollout log probabilities for off-policy correction, after the stricter
+        # score-centering checks that require actual sampler metadata on every sample.
+        rollout_log_probs = [sample.rollout_log_probs for sample in samples]
+        present = [log_probs is not None for log_probs in rollout_log_probs]
+        if all(present):
+            train_data["rollout_log_probs"] = rollout_log_probs
+        elif any(present):
+            missing_trainable = [idx for idx, mask in enumerate(loss_masks) if not present[idx] and any(mask)]
+            has_trainable_logprobs = any(present[idx] and any(mask) for idx, mask in enumerate(loss_masks))
+            if missing_trainable and has_trainable_logprobs:
+                raise ValueError(
+                    f"Rollout logprobs are missing for trainable sample indices {missing_trainable[:32]}."
+                )
+            # When only fully masked samples supplied logprobs, leave the field absent.
+            # Otherwise fill missing entries only for fully masked samples. Their loss
+            # contributions are zero, but the trainer still needs aligned tensor shapes.
+            if not missing_trainable:
+                train_data["rollout_log_probs"] = [
+                    log_probs if log_probs is not None else [0.0] * sample.response_length
+                    for log_probs, sample in zip(rollout_log_probs, samples, strict=True)
+                ]
 
         if getattr(self.args, "rollout_top_p", 1.0) != 1.0:
             for sample in samples:
@@ -434,8 +452,22 @@ class BatchBuilder:
         if any(sample.multimodal_train_inputs is not None for sample in samples):
             train_data["multimodal_train_inputs"] = [sample.multimodal_train_inputs for sample in samples]
 
-        if samples[0].teacher_log_probs is not None:
-            train_data["teacher_log_probs"] = [sample.teacher_log_probs for sample in samples]
+        teacher_log_probs = [sample.teacher_log_probs for sample in samples]
+        if any(log_probs is not None for log_probs in teacher_log_probs):
+            missing_trainable = [
+                idx
+                for idx, (log_probs, mask) in enumerate(zip(teacher_log_probs, loss_masks, strict=True))
+                if log_probs is None and any(mask)
+            ]
+            if missing_trainable:
+                raise ValueError(
+                    f"Teacher logprobs are missing for trainable sample indices {missing_trainable[:32]}."
+                )
+            # Masked samples contribute no teacher signal but still need aligned tensor shapes.
+            train_data["teacher_log_probs"] = [
+                log_probs if log_probs is not None else [0.0] * sample.response_length
+                for log_probs, sample in zip(teacher_log_probs, samples, strict=True)
+            ]
 
         if samples[0].metadata is not None:
             train_data["source_names"] = [get_source(sample) for sample in samples]
