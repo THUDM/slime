@@ -9,6 +9,7 @@
    ../../examples/qwen3-4b-base-openhermes.md
    ../../_examples_synced/fully_async/README.md
    ../../_examples_synced/delta_weight_sync/README.md
+   ../../_examples_synced/nixl_weight_sync/README.md
    ../../_examples_synced/eval_multi_task/README.md
    ../../_examples_synced/on_policy_distillation/README.md
    ../../_examples_synced/train_infer_mismatch_helper/README.md

@@ -177,6 +177,14 @@ class RayTrainGroup:
 
     def update_weights(self) -> None:
         """Publish actor weights; disk reload is coordinated after all ranks save."""
+        if self._nixl_weight_update_enabled():
+            weight_version = self._disk_weight_version + 1
+            ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
+            self._disk_weight_version = weight_version
+            self._reload_rollout_weights_via_nixl(
+                str(Path(self.args.update_weight_nixl_dir) / f"v{weight_version}.json"), str(weight_version)
+            )
+            return
         if not self._full_disk_weight_update_enabled():
             ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
             return
@@ -244,6 +252,64 @@ class RayTrainGroup:
             and self.args.update_weight_mode == "full"
             and self.args.update_weight_transport == "disk"
         )
+
+    def _nixl_weight_update_enabled(self):
+        return (
+            self.role == "actor"
+            and self.args.update_weight_mode == "full"
+            and self.args.update_weight_transport == "nixl"
+        )
+
+    def _reload_rollout_weights_via_nixl(self, meta_path, weight_version):
+        """pause all engines -> every engine's NIXL receiver READs concurrently -> continue.
+        Any receiver failure raises (no silent fallback to stale weights)."""
+        assert self._rollout_manager is not None, "nixl weight update requires a rollout manager."
+        if self.args.offload_rollout:
+            ray.get(self._rollout_manager.onload_weights.remote())
+        engines, *_ = ray.get(self._rollout_manager.get_updatable_engines_and_lock.remote())
+        if not engines:
+            return
+        import json
+
+        with open(meta_path) as f:
+            published = json.load(f).get("version")
+        if str(published) != str(weight_version):
+            raise RuntimeError(f"NIXL index {meta_path} has version {published}, expected {weight_version}")
+        flush_cache = should_flush_cache(
+            self.args.flush_cache_interval, int(weight_version), getattr(self.args, "update_weight_start_version", 0)
+        )
+        ray.get([engine.pause_generation.remote(mode="abort" if flush_cache else "in_place") for engine in engines])
+        try:
+            if flush_cache:
+                ray.get([engine.flush_cache.remote() for engine in engines])
+            start = time.time()
+            results = ray.get(
+                [
+                    engine.nixl_update.remote(
+                        int(weight_version), meta_path, timeout=self.args.update_weight_nixl_timeout
+                    )
+                    for engine in engines
+                ]
+            )
+            print(
+                f"[nixl] weight_version={weight_version} engines={len(engines)} "
+                f"wall={time.time() - start:.2f}s results={results}",
+                flush=True,
+            )
+            engine_versions = ray.get([engine.get_weight_version.remote() for engine in engines])
+            mismatches = [
+                f"engine {idx}: {engine_version}"
+                for idx, engine_version in enumerate(engine_versions)
+                if str(engine_version) != str(weight_version)
+            ]
+            if mismatches:
+                raise RuntimeError(
+                    "Weight version mismatch after NIXL update! "
+                    f"Expected: {weight_version}; " + ", ".join(mismatches)
+                )
+        finally:
+            # resume even on failure so the engines are not left paused; the exception still fails the step
+            ray.get([engine.continue_generation.remote() for engine in engines])
 
     def _reload_rollout_weights_from_disk(self, disk_weight_dir, weight_version):
         assert self._rollout_manager is not None, "disk weight update requires a rollout manager."
