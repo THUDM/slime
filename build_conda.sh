@@ -118,7 +118,8 @@ fi
 cd "$BASE_DIR/sglang"
 git checkout ${SGLANG_COMMIT}
 pip install -e python --extra-index-url https://download.pytorch.org/whl/cu130
-pip install flash-linear-attention==0.5.2 tilelang==0.1.12
+# Match Docker's FLA pin and its long-convolution int64 offset fix (FLA #1082).
+pip install flash-linear-attention==0.6.2 tilelang==0.1.12
 # 0.3.13 corrupts RDMA payloads after KV memory is remapped; match Docker.
 pip install "mooncake-transfer-engine-cuda13==${MOONCAKE_VERSION}"
 # Keep FA4 for Blackwell and add FA3 for Hopper MLA/context-parallel training.
@@ -340,7 +341,7 @@ assert callable(deep_gemm.set_batch_invariant)
 import deep_ep
 assert hasattr(deep_ep, "Buffer")
 assert version("deep-ep") == "1.1.0+6845ffd"
-assert version("flash-linear-attention") == "0.5.2"
-assert version("fla-core") == "0.5.2"
+assert version("flash-linear-attention") == "0.6.2"
+assert version("fla-core") == "0.6.2"
 assert hasattr(torch.ops.torchvision, "nms")
 PY

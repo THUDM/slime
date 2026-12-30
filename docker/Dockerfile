@@ -43,7 +43,9 @@ ENTRYPOINT ["/opt/slime/entrypoint.sh"]
 # Preserve SGLang's CUDA 13/PyTorch stack during later resolving installs.
 RUN python -c 'import importlib.metadata as m; packages = ("torch", "torchvision", "torchaudio", "cuda-python", "cuda-bindings", "sglang-kernel", "sgl-deep-gemm", "flashinfer-python", "flashinfer-cubin", "transformers"); open("/opt/slime/constraints.txt", "w").write("".join(f"{p}=={m.version(p)}\n" for p in packages) + "pyarrow==25.0.1\n")'
 ENV PIP_CONSTRAINT=/opt/slime/constraints.txt
-RUN pip install flash-linear-attention==0.5.2 tilelang==0.1.12 scikit-build-core
+# FLA 0.5.2 can overflow in-sequence offsets for long GDN convolution.
+# 0.6.2 contains the int64 offset fix (FLA #1082).
+RUN pip install flash-linear-attention==0.6.2 tilelang==0.1.12 scikit-build-core
 # Keep FA4 for Blackwell and add FA3 for Hopper MLA/context-parallel training.
 RUN pip install --no-deps flash-attn-3==3.0.0 --index-url https://download.pytorch.org/whl/cu130
 # Use the FLA GDN backend on CUDA 13.
