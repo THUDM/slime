@@ -12,6 +12,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from slime.data.batch_builder import BatchBuilder  # noqa: E402
+from slime.observability.metric_utils import compute_pass_rate  # noqa: E402
 from slime.utils.types import Sample  # noqa: E402
 
 NUM_GPUS = 0
@@ -110,6 +111,20 @@ def test_conversion_aggregates_loss_denominators_over_original_rollout():
     assert data["rewards"] == pytest.approx([0.5, -0.5, 0.5])
     assert data["tokens"] == [sample.tokens for sample in samples]
     assert data["rollout_log_probs"] == [sample.rollout_log_probs for sample in samples]
+
+
+def test_conversion_keeps_scalar_raw_rewards_with_partial_metadata_overrides():
+    samples = [
+        segment(5, 2, {"accuracy": 0.25, "format": 1}),
+        segment(5, 3, {"accuracy": 1, "format": 0}),
+    ]
+    samples[0].metadata = {"raw_reward": 0}
+
+    data = builder(reward_key="accuracy").convert(samples)
+
+    assert data["raw_reward"] == [0, 1]
+    assert data["rewards"] == pytest.approx([-0.375, 0.375])
+    assert compute_pass_rate(data["raw_reward"], group_size=2) == {"pass@1": 0.5, "pass@2": 1.0}
 
 
 if __name__ == "__main__":
