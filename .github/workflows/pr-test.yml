@@ -1227,6 +1227,10 @@ jobs:
             },
             {
               "num_gpus": 0,
+              "test_file": "test_torch_dist_parallel_errors.py"
+            },
+            {
+              "num_gpus": 0,
               "test_file": "test_streaming_rollout.py"
             },
             {
