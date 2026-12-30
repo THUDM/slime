@@ -160,6 +160,39 @@ def test_anthropic_parallel_file_reads_keep_call_result_correspondence(split_mes
     assert [result["tool_use_id"] for result in results] == ["LogEI.py", "base.py", "EI.py", "PI.py"]
 
 
+@pytest.mark.parametrize(
+    "result_ids,expected",
+    [
+        (["b", "a"], ["second", "first"]),
+        (["a", "b"], ["first", "second"]),
+        (["b", "b"], ["first", "second"]),
+        (["b", None], ["first", "second"]),
+        (["b", "unknown"], ["first", "second"]),
+    ],
+)
+def test_openai_parallel_tool_results_follow_call_order(result_ids, expected):
+    calls = [{"id": key, "function": {"name": "read", "arguments": {"path": key}}} for key in ("a", "b")]
+    messages = [
+        {"role": "assistant", "tool_calls": calls},
+        {"role": "tool", "tool_call_id": result_ids[0], "content": "first"},
+        {"role": "tool", "tool_call_id": result_ids[1], "content": "second"},
+    ]
+    translated = openai._translate_messages(messages)
+    assert translated[1:] == [{"role": "tool", "content": text} for text in expected]
+    assert messages[1]["content"] == "first"
+
+
+def test_openai_parallel_results_do_not_cross_user_turns():
+    calls = [{"id": key, "function": {"name": "read"}} for key in ("a", "b")]
+    messages = [
+        {"role": "assistant", "tool_calls": calls},
+        {"role": "tool", "tool_call_id": "b", "content": "B"},
+        {"role": "user", "content": "continue"},
+        {"role": "tool", "tool_call_id": "a", "content": "A"},
+    ]
+    assert [m["content"] for m in openai._translate_messages(messages)[1:]] == ["B", "continue", "A"]
+
+
 def test_openai_translation_developer_to_system_and_tool_calls_to_dict():
     translated = openai._translate_messages(
         [
