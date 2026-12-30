@@ -101,11 +101,13 @@ class SGLangStreamAccumulator:
         chunk_text = chunk.get("text")
         if cumulative:
             if chunk_text is not None:
+                # A complete snapshot supersedes any earlier missing text.
                 self._cumulative_text = chunk_text
+                self._decode_text = False
             elif new_tokens:
                 self._decode_text = True
         else:
-            if chunk_text is None:
+            if chunk_text is None and new_tokens:
                 self._decode_text = True
             elif chunk_text:
                 self._text_chunks.append(chunk_text)

@@ -106,6 +106,27 @@ def test_merge_stream_chunks(output_mode, chunks, expected_updates, expected):
     assert decode_calls == int(chunks[-1]["text"] is None)
 
 
+@pytest.mark.parametrize(
+    ("mode", "first_text", "last_text", "extra_token", "expected"),
+    [
+        ("incremental", "answer", None, False, "answer"),
+        ("incremental", None, "answer", True, "<11><12>"),
+        ("cumulative", None, "answer", True, "answer"),
+        ("cumulative", None, "", False, ""),
+        ("cumulative", "answer", None, True, "<11><12>"),
+    ],
+)
+def test_stream_text_fallback(mode, first_text, last_text, extra_token, expected):
+    stream = SGLangStreamAccumulator(output_mode=mode)
+    first = [[-0.1, 11, None]]
+    stream.add(_chunk(first_text, first, 1))
+    last = [[-0.2, 12, None]] if extra_token else []
+    pairs = first + last if mode == "cumulative" else last
+    stream.add(_chunk(last_text, pairs, 1 + len(last), finish_reason={"type": "stop"}))
+
+    assert stream.response_text(lambda ids: "".join(f"<{i}>" for i in ids)) == expected
+
+
 def test_merge_stream_rejects_inconsistent_length():
     accumulator = SGLangStreamAccumulator(
         output_mode="incremental",
