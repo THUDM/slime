@@ -269,6 +269,9 @@ def log_rollout_data(
             }
 
         raw_rewards = rollout_data["local_raw_reward"]
+        # For sampled-token NLL, prefer actor log-probs. Single-step reuse and
+        # --use-rollout-logprobs can skip the separate actor forward before logging.
+        log_probs = rollout_data.get("log_probs", rollout_data.get("rollout_log_probs"))
         correct_response_lengths = []
         correct_total_lengths = []
         correct_loss_masks = []
@@ -278,7 +281,8 @@ def log_rollout_data(
                 correct_response_lengths.append(response_lengths[i])
                 correct_total_lengths.append(total_lengths[i])
                 correct_loss_masks.append(loss_masks[i])
-                correct_entropy.append(-rollout_data["log_probs"][i])
+                if log_probs is not None:
+                    correct_entropy.append(-log_probs[i])
         num_correct_responses = len(correct_total_lengths)
         rollout_data["correct_response_lengths"] = correct_response_lengths
         correct_response_length_percentile = quantile(
@@ -297,8 +301,8 @@ def log_rollout_data(
             )
             correct_entropy_value = sum_of_sample_mean(torch.cat(correct_entropy, dim=0))
             rollout_data["correct_entropy"] = [correct_entropy_value.item()] * num_correct_responses
-        else:
-            rollout_data["correct_entropy"] = [0] * num_correct_responses
+        elif not num_correct_responses:
+            rollout_data["correct_entropy"] = []
 
 
 def log_multi_turn_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatch) -> None:
