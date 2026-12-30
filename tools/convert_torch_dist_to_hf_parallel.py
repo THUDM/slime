@@ -305,7 +305,7 @@ def save_tensors(args, model_name, state_dict, output_dir, chunk_size, vocab_siz
     modeltensors = [{}]
     for converted_name, converted_param in all_converted_tensors:
         tensor_size = converted_param.numel() * converted_param.element_size()
-        if tensor_size + current_size > chunk_size:
+        if modeltensors[-1] and tensor_size + current_size > chunk_size:
             modeltensors.append({})
             current_size = 0
         modeltensors[-1][converted_name] = converted_param
