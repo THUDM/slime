@@ -2,6 +2,7 @@ import asyncio
 import json
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -56,6 +57,110 @@ def test_colocated_engine_retirement_waits_for_gpu_release(monkeypatch, shutdown
     # The handle is killed either way, so the slot is left for recover().
     assert group.all_engines == [None]
     assert events == ["wait for shutdown", "kill actor"]
+
+
+@pytest.fixture
+def retirement_rpc(monkeypatch):
+    from slime.backends.sglang_utils import engine_group
+
+    calls = Mock()
+    monkeypatch.setattr(engine_group, "unregister_worker", calls.unregister)
+    monkeypatch.setattr(engine_group.ray, "wait", calls.wait)
+    monkeypatch.setattr(engine_group.ray, "get", calls.get)
+    monkeypatch.setattr(engine_group.ray, "kill", calls.kill)
+    return calls
+
+
+def _retirement_group(actors, *, needs_offload=False, worker_type="regular"):
+    from slime.backends.sglang_utils.engine_group import ServerGroup
+
+    return ServerGroup(
+        args=SimpleNamespace(num_gpus_per_node=1),
+        pg=None,
+        all_engines=list(actors),
+        num_gpus_per_engine=len(actors),
+        num_new_engines=0,
+        worker_type=worker_type,
+        needs_offload=needs_offload,
+        router_ip="router",
+        router_port=8000,
+        engine_urls={0: "http://worker"},
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("nodes", [1, 2])
+@pytest.mark.parametrize("needs_offload", [False, True])
+@pytest.mark.parametrize("error", [None, requests.HTTPError, TimeoutError])
+def test_retire_engine_always_cleans_the_target_slots(retirement_rpc, caplog, nodes, needs_offload, error):
+    actors = [Mock() for _ in range(nodes)]
+    group = _retirement_group(actors, needs_offload=needs_offload)
+    neighbors = [Mock() for _ in range(nodes)]
+    group.all_engines[:0] = neighbors
+    group.engine_urls = {nodes: "http://target"}
+
+    if error is None:
+        group.retire_engine(1, timeout=0.5)
+    else:
+        failure = error("router unavailable")
+        retirement_rpc.unregister.side_effect = failure
+        with pytest.raises(error) as exc:
+            group.retire_engine(1, timeout=0.5)
+        assert exc.value is failure
+
+    retirement_rpc.unregister.assert_called_once_with("http://router:8000", "http://target", timeout=0.5)
+    for actor in actors:
+        actor.shutdown.remote.assert_called_once_with()
+    for neighbor in neighbors:
+        neighbor.shutdown.remote.assert_not_called()
+    refs = [actor.shutdown.remote.return_value for actor in actors]
+    retirement_rpc.wait.assert_called_once_with(refs, num_returns=nodes, timeout=0.5)
+    assert retirement_rpc.get.call_args_list == ([call(ref, timeout=0) for ref in refs] if needs_offload else [])
+    assert retirement_rpc.kill.call_args_list == [call(actor, no_restart=True) for actor in actors]
+    assert group.all_engines == neighbors + [None] * nodes
+    if error is not None:
+        assert "router unavailable" in caplog.text
+
+
+@pytest.mark.unit
+def test_retire_encoder_skips_router_and_empty_nodes(retirement_rpc):
+    actor = Mock()
+    group = _retirement_group([None, actor], worker_type="encoder")
+    group.retire_engine(0, timeout=0.5)
+
+    retirement_rpc.unregister.assert_not_called()
+    actor.shutdown.remote.assert_called_once_with()
+    retirement_rpc.wait.assert_called_once_with([actor.shutdown.remote.return_value], num_returns=1, timeout=0.5)
+    retirement_rpc.kill.assert_called_once_with(actor, no_restart=True)
+    assert group.all_engines == [None, None]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("router_fails", [False, True])
+@pytest.mark.parametrize("failure", ["submit", "wait", "get", "kill"])
+def test_retire_engine_reports_teardown_failure_after_cleaning_both_nodes(retirement_rpc, failure, router_fails):
+    first, second = Mock(), Mock()
+    group = _retirement_group([first, second], needs_offload=True)
+    if router_fails:
+        retirement_rpc.unregister.side_effect = requests.HTTPError("router unavailable")
+    calls = {
+        "submit": first.shutdown.remote,
+        "wait": retirement_rpc.wait,
+        "get": retirement_rpc.get,
+        "kill": retirement_rpc.kill,
+    }
+    calls[failure].side_effect = [RuntimeError(failure), None]
+
+    with pytest.raises(RuntimeError, match=failure):
+        group.retire_engine(0, timeout=0.5)
+
+    first.shutdown.remote.assert_called_once_with()
+    second.shutdown.remote.assert_called_once_with()
+    if failure == "submit":
+        retirement_rpc.wait.assert_called_once_with([second.shutdown.remote.return_value], num_returns=1, timeout=0.5)
+        retirement_rpc.get.assert_called_once_with(second.shutdown.remote.return_value, timeout=0)
+    assert retirement_rpc.kill.call_args_list == [call(first, no_restart=True), call(second, no_restart=True)]
+    assert group.all_engines == [None, None]
 
 
 def test_health_monitor_retires_failed_colocated_engines_and_keeps_running(monkeypatch):
