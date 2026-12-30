@@ -64,6 +64,13 @@ SNAPSHOT_ERRORS = (
 )
 
 
+def _reader_matches_generation(reader_id: str, generation: str | None) -> bool:
+    if generation:
+        return reader_id.startswith(f"{generation}:")
+    # QueueDataSource omits the separator for the default generation.
+    return ":" not in reader_id
+
+
 class RolloutQueueController:
     """Own a job's durable queue and checkpoint directory in one Ray actor.
 
@@ -621,7 +628,7 @@ class RolloutQueueController:
             delivered = self.codec.publish(excluded, submission_id=f"recover-manager:{uuid.uuid4().hex}")
         results = []
         for reader_id in sorted(self._active_readers):
-            if reader_id.startswith(generation + ":"):
+            if _reader_matches_generation(reader_id, generation):
                 ref = self.recover_reader_results(reader_id, delivered)
                 results.extend(self.codec.load(ref))
         return results

@@ -235,13 +235,45 @@ def test_generation_workers_cannot_claim_manager_collection_tasks(source_factory
     assert collection.assignments[0].task.task_id == task_id
 
 
-def test_manager_replacement_fences_readers_and_recovers_only_unused_results(source_factory):
+@pytest.mark.parametrize(
+    "generation, retired, active",
+    [
+        ("", ("owner", "r0", "r1"), ("gen2:owner", "gen2:r0")),
+        ("gen1", ("gen1:owner", "gen1:r0"), ("owner", "r0", "gen10:r0", "gen2:r0")),
+    ],
+    ids=["default", "prefixed"],
+)
+def test_recover_manager_readers_scopes_replay_and_fencing(source_factory, generation, retired, active):
+    from straw.errors import StaleAttempt
+
+    from slime.data.transport import pack_rollout_group
+
+    def accept(reader):
+        [group] = reader.get_samples(1)
+        return pack_rollout_group(group, reader.args, 0, controller=reader.controller).receipt.position
+
+    readers = {name: source_factory(name) for name in retired + active}
+    positions = {name: accept(reader) for name, reader in readers.items()}
+    excluded = accept(readers[retired[0]])
+
+    receipts = source_factory.controller.recover_manager_readers(generation, excluded=[excluded])
+
+    assert [receipt["position"] for receipt in receipts] == [positions[name] for name in retired]
+    for name in retired:
+        with pytest.raises(StaleAttempt):
+            readers[name].get_samples(1)
+    for name in active:
+        assert readers[name].get_samples(1)
+
+
+@pytest.mark.parametrize("generation", ["", None, "inc1"], ids=["default", "none", "prefixed"])
+def test_manager_replacement_fences_readers_and_recovers_only_unused_results(source_factory, generation):
     from straw.errors import StaleAttempt
 
     from slime.data.transport import pack_rollout_group
 
     args = source_factory.args
-    old = QueueDataSource(args, controller=_LocalHandle(source_factory.controller), reader_generation="old")
+    old = QueueDataSource(args, controller=_LocalHandle(source_factory.controller), reader_generation=generation)
     reader = old.reader_config("fully_async_0").open()
     groups = reader.get_samples(3)
     receipts = []
@@ -251,6 +283,7 @@ def test_manager_replacement_fences_readers_and_recovers_only_unused_results(sou
             sample.reward, sample.status = 1.0, Sample.Status.COMPLETED
         receipts.append(pack_rollout_group(group, args, 0, controller=reader.controller).receipt)
     state = old.manager_state()
+    assert state["reader_generation"] == generation
     rebuilt = QueueDataSource(args, controller=old.controller, reader_generation="new")
     rebuilt.restore_manager(state, excluded=[receipts[0].position])
     with pytest.raises(StaleAttempt):
