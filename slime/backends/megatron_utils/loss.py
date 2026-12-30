@@ -1209,13 +1209,17 @@ def policy_loss_function(
 
     # Compute OPSM mask if enabled
     if args.use_opsm:
-        opsm_mask, opsm_clipfrac = compute_opsm_mask(
+        opsm_mask, _ = compute_opsm_mask(
             args=args,
             full_log_probs=full_log_probs,
             full_old_log_probs=full_old_log_probs,
             advantages=batch["advantages"],
             loss_masks=batch["loss_masks"],
         )
+        # Reduce rejected tokens with the original loss masks and rollout denominators
+        # before TIS can replace the reducer. The helper's segment fractions cannot
+        # be summed across split rollouts or used as per-token counts.
+        opsm_clipfrac = sum_of_sample_mean(1 - opsm_mask)
 
     # Compute KL divergence (GSPO uses sequence-level KL, others use per-token KL)
     if args.advantage_estimator == "gspo":
