@@ -349,15 +349,18 @@ async def _render_stream(
     completion_id = f"chatcmpl_{secrets.token_hex(12)}"
     created = int(time.time())
 
-    async def emit(delta: dict[str, Any], finish_reason: str | None = None, usage: dict | None = None) -> None:
+    options = body.get("stream_options")
+    include_usage = options.get("include_usage") if isinstance(options, dict) else None
+
+    async def emit(delta: dict[str, Any] | None, finish_reason: str | None = None, usage: dict | None = None) -> None:
         chunk = {
             "id": completion_id,
             "object": "chat.completion.chunk",
             "created": created,
             "model": body.get("model", "slime-actor"),
-            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+            "choices": [] if delta is None else [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
         }
-        if usage is not None:
+        if usage is not None or include_usage is True:
             chunk["usage"] = usage
         await out.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
 
@@ -374,6 +377,9 @@ async def _render_stream(
     tool_calls = wire_message.get("tool_calls") or []
     if tool_calls:
         await emit({"tool_calls": [{**call, "index": idx} for idx, call in enumerate(tool_calls)]})
-    await emit({}, finish_reason=wire_finish, usage=_usage(in_tok, out_tok))
+    # Preserve inline usage for clients that did not specify a preference.
+    await emit({}, finish_reason=wire_finish, usage=_usage(in_tok, out_tok) if include_usage is None else None)
+    if include_usage is True:
+        await emit(None, usage=_usage(in_tok, out_tok))
     await out.write(b"data: [DONE]\n\n")
     return out
