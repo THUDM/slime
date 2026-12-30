@@ -242,14 +242,16 @@ class RolloutBuffer:
             self.not_empty.notify_all()
         return data
 
-    def read(self):
+    def read(self, clear_temp_data: bool = False):
         with self.not_empty:
             if len(self.buffer) == 0:
                 return {"data": [], "meta_info": {}}
 
-            # Don't clear temp_data for regular read operations
             result = self.buffer.get()
             self.total_read += len(result["data"])
+            if clear_temp_data and result["data"]:
+                # Start the next stats interval before releasing the lock to writers.
+                self.buffer.temp_data = {}
             return result
 
 
@@ -276,7 +278,7 @@ async def write_to_buffer(request: Request):
 
 @app.post("/get_rollout_data", response_model=BufferResponse)
 async def get_rollout_data(request: Request):
-    items = buffer.read()
+    items = buffer.read(clear_temp_data=True)
 
     if not items["data"]:
         return BufferResponse(
@@ -286,7 +288,6 @@ async def get_rollout_data(request: Request):
         )
 
     print(f"return {len(items['data'])} items and save them to local")
-    buffer.buffer.temp_data = {}
 
     return BufferResponse(
         success=True,
