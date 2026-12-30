@@ -93,7 +93,7 @@ SEARCH_R1_CONFIGS = {
     "return_logprob": True,  # Set to True to collect log probabilities (required for TIS)
 
     # ============== Reward Model Configuration ==============
-    "format_score": 0.2,
+    "format_score": 0.2,  # Set to 0 for exact-match-only scoring.
 }
 ```
 
