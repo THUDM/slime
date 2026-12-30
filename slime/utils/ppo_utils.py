@@ -207,7 +207,9 @@ def compute_approx_kl(
         # The non negative kl approximation in
         # http://joschu.net/blog/kl-approx.html
         # Besides non negative, it is also unbiased and have lower variance.
-        log_ratio = -log_ratio
+        # Clamp upper bound before exp() so float32 overflow (>88.72 -> +inf)
+        # cannot produce 0 * inf = NaN in backward when outer clamping or masking zeroes grad.
+        log_ratio = torch.clamp(-log_ratio, max=80.0)
         kl = log_ratio.exp() - 1 - log_ratio
     else:
         raise ValueError(f"Unknown kl_loss_type: {kl_loss_type}")
@@ -301,7 +303,9 @@ def compute_policy_loss(
     eps_clip_high: float,
     eps_clip_c: float | None = None,
 ):
-    ratio = (-ppo_kl).exp()
+    # Clamp upper bound before exp() so float32 overflow (-ppo_kl > 88.72 -> +inf)
+    # cannot produce 0 * inf = NaN in forward/backward on clipped or masked tokens.
+    ratio = torch.clamp(-ppo_kl, max=80.0).exp()
     pg_losses1 = -ratio * advantages
     pg_losses2 = -ratio.clamp(1 - eps_clip, 1 + eps_clip_high) * advantages
     clip_pg_losses1 = torch.maximum(pg_losses1, pg_losses2)
