@@ -38,6 +38,10 @@ def args(mode="none", **overrides):
         log_probs_chunk_size=2,
         entropy_coef=0.0,
         use_kl_loss=False,
+        use_centered_local_kl=False,
+        kl_loss_coef=0.0,
+        kl_coef=0.0,
+        ref_update_interval=None,
         use_rollout_logprobs=False,
         loss_type="policy_loss",
         advantage_estimator="grpo",
@@ -143,6 +147,176 @@ def make_batch():
         ],
         advantages=[torch.tensor([1.0, -3.0, -1.0]), torch.tensor([2.0, -0.5])],
     )
+
+
+def centered_local_kl_batch(sampler_probs, reference_log_probs, advantage):
+    """Enumerate sampler actions as masked response rows in one shared context."""
+    vocab_size = sampler_probs.numel()
+    actions = torch.arange(vocab_size, dtype=torch.long)
+    targets = torch.cat([actions, actions[-1:]])
+    response_length = targets.numel()
+    return dict(
+        total_lengths=[response_length + 1],
+        response_lengths=[response_length],
+        unconcat_tokens=[torch.cat([torch.zeros(1, dtype=torch.long), targets])],
+        loss_masks=[torch.cat([sampler_probs, sampler_probs.new_zeros(1)])],
+        rollout_mask_sums=[sampler_probs.new_tensor(1.0)],
+        rollout_topk_token_ids=[actions.expand(response_length, vocab_size)],
+        rollout_topk_log_probs=[sampler_probs.log().expand(response_length, vocab_size)],
+        rollout_log_probs=[sampler_probs.log().gather(0, targets)],
+        ref_log_probs=[reference_log_probs.gather(0, targets)],
+        advantages=[torch.cat([sampler_probs.new_full((vocab_size,), advantage), sampler_probs.new_tensor([1000.0])])],
+    )
+
+
+def centered_local_kl_args(**overrides):
+    config = dict(
+        use_centered_local_kl=True,
+        kl_loss_coef=0.2,
+        kl_coef=0.0,
+        use_kl_loss=False,
+        rollout_temperature=1.0,
+        rollout_top_p=1.0,
+        use_tis=False,
+        entropy_coef=0.0,
+    )
+    return args(**(config | overrides))
+
+
+def test_centered_local_kl_gradient_matches_no_baseline_oracle_and_masks(monkeypatch):
+    from megatron.core import mpu
+    from slime.backends.megatron_utils.cp_utils import get_sum_of_sample_mean
+    from slime.backends.megatron_utils.loss import policy_loss_function
+
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_group", lambda: None, raising=False)
+    sampler_probs = torch.tensor([0.1, 0.2, 0.3, 0.4])
+    reference_log_probs = torch.tensor([-0.8, 1.2, 0.3, -0.2]).log_softmax(-1)
+    policy_logits = torch.tensor([0.8, -0.4, 1.1, 0.0], requires_grad=True)
+    masked_logits = torch.tensor([-1.2, 2.1, -0.4, 0.3], requires_grad=True)
+    batch = centered_local_kl_batch(sampler_probs, reference_log_probs, advantage=0.7)
+    vocab_size = sampler_probs.numel()
+    logits = torch.cat(
+        [policy_logits.view(1, 1, vocab_size).expand(1, vocab_size, vocab_size), masked_logits.view(1, 1, vocab_size)],
+        dim=1,
+    )
+    a = centered_local_kl_args(kl_loss_coef=0.37, score_centering_top_k=vocab_size)
+    validate_score_centering_args(a)
+    reducer = get_sum_of_sample_mean(
+        batch["total_lengths"], batch["response_lengths"], batch["loss_masks"], batch["rollout_mask_sums"]
+    )
+
+    loss, metrics = policy_loss_function(a, batch, logits, reducer)
+    log_q = policy_logits.log_softmax(-1)
+    delta = log_q.detach() - reference_log_probs
+    centered_log_q = log_q - (sampler_probs * log_q).sum()
+    score_coefficient = (0.7 - a.kl_loss_coef * delta).detach()
+    oracle = -(sampler_probs * score_coefficient * centered_log_q).sum()
+    actual_grad, masked_grad = torch.autograd.grad(loss, (policy_logits, masked_logits))
+    expected_grad = torch.autograd.grad(oracle, policy_logits)[0]
+
+    torch.testing.assert_close(actual_grad, expected_grad, atol=2e-6, rtol=2e-6)
+    torch.testing.assert_close(masked_grad, torch.zeros_like(masked_grad), atol=0, rtol=0)
+    expected_mean_coefficient = 0.7 - a.kl_loss_coef * (sampler_probs * delta).sum()
+    assert metrics["centered_local_kl_reward"].item() == pytest.approx(0.7)
+    assert metrics["centered_local_kl_penalty"].item() == pytest.approx(
+        (a.kl_loss_coef * (sampler_probs * delta).sum()).item(), abs=1e-7
+    )
+    assert metrics["centered_local_kl_coefficient"].item() == pytest.approx(expected_mean_coefficient.item())
+    assert abs(expected_mean_coefficient.item() - 0.7) > 1e-3
+
+
+def test_centered_local_kl_lambda_zero_matches_score_centering(monkeypatch):
+    from megatron.core import mpu
+    from slime.backends.megatron_utils.cp_utils import get_sum_of_sample_mean
+    from slime.backends.megatron_utils.loss import policy_loss_function
+
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_group", lambda: None, raising=False)
+    sampler_probs = torch.tensor([0.1, 0.2, 0.3, 0.4])
+    reference_log_probs = torch.tensor([-0.8, 1.2, 0.3, -0.2]).log_softmax(-1)
+    batch = centered_local_kl_batch(sampler_probs, reference_log_probs, advantage=0.7)
+    vocab_size = sampler_probs.numel()
+    policy_logits = torch.tensor([0.8, -0.4, 1.1, 0.0], requires_grad=True)
+    masked_logits = torch.tensor([-1.2, 2.1, -0.4, 0.3], requires_grad=True)
+    logits = torch.cat(
+        [policy_logits.view(1, 1, vocab_size).expand(1, vocab_size, vocab_size), masked_logits.view(1, 1, vocab_size)],
+        dim=1,
+    )
+    reducer = get_sum_of_sample_mean(
+        batch["total_lengths"], batch["response_lengths"], batch["loss_masks"], batch["rollout_mask_sums"]
+    )
+    base_args = args(rollout_temperature=1.0, score_centering_top_k=vocab_size)
+    local_args = centered_local_kl_args(kl_loss_coef=0.0, score_centering_top_k=vocab_size)
+    validate_score_centering_args(local_args)
+
+    base_loss, _ = policy_loss_function(base_args, batch, logits, reducer)
+    local_loss, _ = policy_loss_function(local_args, batch, logits, reducer)
+    base_grad = torch.autograd.grad(base_loss, logits, retain_graph=True)[0]
+    local_grad = torch.autograd.grad(local_loss, logits)[0]
+    torch.testing.assert_close(local_loss, base_loss, atol=0, rtol=0)
+    torch.testing.assert_close(local_grad, base_grad, atol=0, rtol=0)
+
+
+def test_centered_local_kl_q_equals_reference_matches_score_centering(monkeypatch):
+    from megatron.core import mpu
+    from slime.backends.megatron_utils.cp_utils import get_sum_of_sample_mean
+    from slime.backends.megatron_utils.loss import policy_loss_function
+
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_group", lambda: None, raising=False)
+    sampler_probs = torch.tensor([0.1, 0.2, 0.3, 0.4])
+    policy_logits = torch.tensor([0.8, -0.4, 1.1, 0.0], requires_grad=True)
+    reference_log_probs = policy_logits.detach().log_softmax(-1)
+    batch = centered_local_kl_batch(sampler_probs, reference_log_probs, advantage=0.7)
+    vocab_size = sampler_probs.numel()
+    masked_logits = torch.tensor([-1.2, 2.1, -0.4, 0.3], requires_grad=True)
+    logits = torch.cat(
+        [policy_logits.view(1, 1, vocab_size).expand(1, vocab_size, vocab_size), masked_logits.view(1, 1, vocab_size)],
+        dim=1,
+    )
+    reducer = get_sum_of_sample_mean(
+        batch["total_lengths"], batch["response_lengths"], batch["loss_masks"], batch["rollout_mask_sums"]
+    )
+    base_args = args(rollout_temperature=1.0, score_centering_top_k=vocab_size)
+    local_args = centered_local_kl_args(kl_loss_coef=0.7, score_centering_top_k=vocab_size)
+    validate_score_centering_args(local_args)
+
+    base_loss, _ = policy_loss_function(base_args, batch, logits, reducer)
+    local_loss, metrics = policy_loss_function(local_args, batch, logits, reducer)
+    base_grad = torch.autograd.grad(base_loss, logits, retain_graph=True)[0]
+    local_grad = torch.autograd.grad(local_loss, logits)[0]
+    torch.testing.assert_close(local_loss, base_loss, atol=2e-6, rtol=2e-6)
+    torch.testing.assert_close(local_grad, base_grad, atol=2e-6, rtol=2e-6)
+    assert metrics["centered_local_kl_delta"].item() == pytest.approx(0.0, abs=1e-7)
+
+
+def test_centered_local_kl_is_opt_in_and_accepts_valid_configuration():
+    default = args()
+    assert default.use_centered_local_kl is False
+    assert default.kl_loss_coef == 0.0
+    assert default.kl_coef == 0.0
+    validate_score_centering_args(default)
+    validate_score_centering_args(centered_local_kl_args())
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"use_score_centering": False},
+        {"use_kl_loss": True},
+        {"kl_coef": 0.01},
+        {"kl_loss_coef": -0.01},
+        {"kl_loss_coef": float("nan")},
+        {"rollout_temperature": 0.8},
+        {"rollout_top_p": 0.9},
+        {"use_tis": True},
+        {"use_routing_replay": True},
+        {"entropy_coef": 0.01},
+        {"compute_advantages_and_returns": False},
+        {"ref_update_interval": 2},
+    ],
+)
+def test_centered_local_kl_rejects_unsupported_configuration(overrides):
+    with pytest.raises(ValueError):
+        validate_score_centering_args(centered_local_kl_args(**overrides))
 
 
 def reference_batch(logits, batch, a):

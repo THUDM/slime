@@ -962,6 +962,11 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--use-centered-local-kl",
+                action="store_true",
+                help="No-baseline centered local KL ablation; uses --kl-loss-coef. This is not full CREMA.",
+            )
+            parser.add_argument(
                 "--score-centering-top-k",
                 type=int,
                 default=128,
@@ -1113,7 +1118,10 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--kl-loss-coef",
                 type=float,
                 default=0.0,
-                help="KL penalty coefficient for the loss function. This is added to the final PPO loss.",
+                help=(
+                    "KL penalty coefficient. With --use-kl-loss it scales the separate KL loss; "
+                    "with --use-centered-local-kl it scales the detached sampled log-ratio."
+                ),
             )
             parser.add_argument(
                 "--use-unbiased-kl",
@@ -1929,8 +1937,8 @@ def slime_validate_args(args):
             "--rollout-temperature must be > 0; temperature 0 is greedy decoding and is not a valid RL policy."
         )
 
-    if args.kl_coef != 0 or args.use_kl_loss:
-        if not os.path.exists(args.ref_load):
+    if args.kl_coef != 0 or args.use_kl_loss or getattr(args, "use_centered_local_kl", False):
+        if not args.ref_load or not os.path.exists(args.ref_load):
             raise FileNotFoundError(f"ref_load {args.ref_load} does not exist, please check the path.")
 
         if not os.path.exists(os.path.join(args.ref_load, "latest_checkpointed_iteration.txt")):

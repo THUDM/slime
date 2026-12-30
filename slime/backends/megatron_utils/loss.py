@@ -1232,8 +1232,15 @@ def policy_loss_function(
         log_probs = torch.cat(log_probs, dim=0)
         ppo_kl = old_log_probs - log_probs
 
+    local_kl_delta = None
+    score_coefficient = advantages.detach()
+    if getattr(args, "use_centered_local_kl", False):
+        ref_log_probs = torch.cat(batch["ref_log_probs"], dim=0)
+        local_kl_delta = log_probs.detach() - ref_log_probs.detach()
+        score_coefficient = (advantages - args.kl_loss_coef * local_kl_delta).detach()
+
     if pg_loss_type == "reinforce":
-        pg_loss = -advantages.detach() * log_probs
+        pg_loss = -score_coefficient * log_probs
         pg_clipfrac = torch.zeros_like(log_probs)
     elif pg_loss_type == "cispo":
         pg_loss, pg_clipfrac = compute_cispo_loss(ppo_kl, log_probs, advantages, args.eps_clip, args.eps_clip_high)
@@ -1299,7 +1306,7 @@ def policy_loss_function(
         # Add the correction AFTER weighting the sampled score. The head/tail
         # coefficients already contain the same IS rule and must not be weighted twice.
         sc_terms = get_score_centering_terms(args, batch, logits)
-        pg_loss = pg_loss + advantages.detach() * sc_terms["sc_correction"]
+        pg_loss = pg_loss + score_coefficient * sc_terms["sc_correction"]
         with torch.no_grad():
             sampled_ratio = (log_probs - torch.cat(batch["rollout_log_probs"])).exp()
             sc_terms["sc_importance_weight"] = importance_weights(sampled_ratio, **get_score_centering_is_config(args))
@@ -1362,6 +1369,12 @@ def policy_loss_function(
 
     for key, value in sc_terms.items():
         reported_loss[key] = sum_of_sample_mean(value.detach())
+
+    if local_kl_delta is not None:
+        reported_loss["centered_local_kl_reward"] = sum_of_sample_mean(advantages.detach())
+        reported_loss["centered_local_kl_delta"] = sum_of_sample_mean(local_kl_delta)
+        reported_loss["centered_local_kl_penalty"] = sum_of_sample_mean(args.kl_loss_coef * local_kl_delta)
+        reported_loss["centered_local_kl_coefficient"] = sum_of_sample_mean(score_coefficient)
 
     if train_rollout_logprob_abs_diff is not None:
         reported_loss["train_rollout_logprob_abs_diff"] = train_rollout_logprob_abs_diff.clone().detach()
