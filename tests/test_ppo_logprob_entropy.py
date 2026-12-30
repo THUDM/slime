@@ -238,6 +238,27 @@ def _weighted_loss(
     return loss
 
 
+@pytest.mark.parametrize("with_mask", [False, True])
+def test_retained_backward_preserves_logprob_and_entropy_gradients(with_mask):
+    logits = _single_rank_logits().requires_grad_()
+    tokens = torch.tensor([3, 0, 1])
+    keep_mask = _single_rank_keep_mask() if with_mask else None
+    log_probs, entropy = calculate_log_probs_and_entropy(
+        logits, tokens, tp_group=None, with_entropy=True, log_prob_keep_mask=keep_mask
+    )
+    ref_log_probs, ref_entropy = _unfused_reference_logprob_entropy(logits, tokens, keep_mask, with_entropy=True)
+
+    # Probe each objective separately, then differentiate their joint loss on the same graph.
+    def gradients(logp, ent):
+        return (
+            torch.autograd.grad(logp.sum(), logits, retain_graph=True)[0],
+            torch.autograd.grad(ent.sum(), logits, retain_graph=True)[0],
+            torch.autograd.grad(logp.sum() + ent.sum(), logits)[0],
+        )
+
+    torch.testing.assert_close(gradients(log_probs, entropy), gradients(ref_log_probs, ref_entropy))
+
+
 @pytest.mark.parametrize("chunk_size", [-1, 1, 2, 8])
 @pytest.mark.parametrize("with_mask", [False, True])
 @pytest.mark.parametrize("with_entropy", [False, True])
