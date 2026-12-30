@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from unittest.mock import patch
 
 # Megatron stub must land in sys.modules before anything imports
 # slime.backends.megatron_utils. pytest's prepend importmode puts ``tests/`` on
@@ -85,9 +86,9 @@ def _whiten_worker(rank, world_size, cp_size, dp_size, master_port, result_dir):
         ]
 
         mpu.is_pipeline_last_stage = lambda: True
-        mpu.get_data_parallel_group = lambda with_context_parallel=False, **kw: (
-            dp_cp_group if with_context_parallel else dp_only_groups[cp_rank]
-        )
+
+        def get_data_parallel_group(with_context_parallel=False, **kw):
+            return dp_cp_group if with_context_parallel else dp_only_groups[cp_rank]
 
         from slime.backends.megatron_utils.cp_utils import get_logits_and_tokens_offset_with_cp
         from slime.backends.megatron_utils.loss import compute_advantages_and_returns
@@ -116,7 +117,10 @@ def _whiten_worker(rank, world_size, cp_size, dp_size, master_port, result_dir):
             "total_lengths": [SEQS[i][0] for i in my_samples],
         }
 
-        compute_advantages_and_returns(_Args(), rollout_data)
+        # A permanent stub on the module keeps the Gloo groups alive until
+        # interpreter shutdown, when their worker threads can still need the GIL.
+        with patch.object(mpu, "get_data_parallel_group", get_data_parallel_group, create=True):
+            compute_advantages_and_returns(_Args(), rollout_data)
 
         # grpo gives every token of a sample the same advantage, and whitening is
         # affine, so one value per sample fully describes the result. Ranks that
