@@ -178,7 +178,12 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
                 f"Model loaded step {result[0]}, but checkpoint restoration requires step {args.ckpt_step}. "
                 "The Megatron checkpoint loader must honor --ckpt-step (including zero)."
             )
-        if getattr(args, "use_stateless_adam", False) and not args.finetune and opt_param_scheduler is not None:
+        if (
+            getattr(args, "use_stateless_adam", False)
+            and not args.finetune
+            and opt_param_scheduler is not None
+            and not _is_release_checkpoint(load_path, args)
+        ):
             checkpoint = Path(load_path)
             if not re.fullmatch(r"iter_\d{7}", checkpoint.name):
                 checkpoint /= f"iter_{result[0]:07d}"
@@ -201,6 +206,19 @@ def _is_megatron_checkpoint(path: str | Path) -> bool:
     return (Path(path) / "latest_checkpointed_iteration.txt").is_file() or bool(
         re.fullmatch(r"iter_\d{7}", Path(path).name)
     )
+
+
+def _is_release_checkpoint(load_path: str | Path, args) -> bool:
+    # Megatron reports iteration zero for both a release and a step-zero resume.
+    if getattr(args, "ckpt_step", None) is not None:
+        return False
+
+    checkpoint = Path(load_path)
+    if checkpoint.name == "release" or re.fullmatch(r"iter_\d{7}", checkpoint.name):
+        return checkpoint.name == "release"
+
+    tracker = checkpoint / "latest_checkpointed_iteration.txt"
+    return tracker.is_file() and tracker.read_text().strip() == "release"
 
 
 def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str):

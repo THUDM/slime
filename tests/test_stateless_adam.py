@@ -179,6 +179,46 @@ def test_stateless_checkpoint_restores_scheduler_progress(checkpoint_module, ste
     assert restored_scheduler.get_last_lr() == expected_next_lr
 
 
+def test_stateless_release_checkpoint_keeps_fresh_scheduler(checkpoint_module, tmp_path):
+    module, args, native = checkpoint_module
+    (tmp_path / "release").mkdir()
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("release\n")
+    args.ckpt_step = None
+    scheduler = Mock()
+
+    assert module.load_checkpoint([], Mock(), scheduler, {}) == (0, 0)
+    native.load_checkpoint.assert_called_once()
+    assert args.no_load_optim
+    scheduler.load_state_dict.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "tracker, ckpt_step, step",
+    [("0", None, 0), ("7", None, 7), ("release", 0, 0), (None, None, 7)],
+)
+def test_stateless_iteration_checkpoint_requires_scheduler(checkpoint_module, tmp_path, tracker, ckpt_step, step):
+    module, args, native = checkpoint_module
+    args.ckpt_step = ckpt_step
+    native.load_checkpoint.return_value = (step, 0)
+    checkpoint = tmp_path / f"iter_{step:07d}"
+    checkpoint.mkdir()
+    (checkpoint / ".metadata").touch()
+    if tracker is None:
+        args.load = str(checkpoint)
+    else:
+        (tmp_path / "latest_checkpointed_iteration.txt").write_text(tracker)
+
+    scheduler = Mock()
+    with pytest.raises(FileNotFoundError, match="opt_param_scheduler"):
+        module.load_checkpoint([], Mock(), scheduler, {})
+    scheduler.load_state_dict.assert_not_called()
+
+    state = {"num_steps": 42}
+    torch.save(state, checkpoint / "opt_param_scheduler.pt")
+    assert module.load_checkpoint([], Mock(), scheduler, {}) == (step, 0)
+    scheduler.load_state_dict.assert_called_once_with(state)
+
+
 def test_stateless_resume_rejects_missing_scheduler_but_finetune_can_reset(checkpoint_module):
     module, args, native = checkpoint_module
     native.save_checkpoint(0)
