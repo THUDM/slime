@@ -106,34 +106,45 @@ class ServerGroup:
     def retire_engine(self, engine_id, *, timeout):
         """Remove one serving unit from routing and terminate all of its nodes."""
         first = engine_id * self.nodes_per_engine
-        if self.worker_type != "encoder":
-            unregister_worker(
-                f"http://{self.router_ip or self.args.sglang_router_ip}:{self.router_port or self.args.sglang_router_port}",
-                self.engine_urls[first],
-                timeout=timeout,
-            )
         engines = self.all_engines[first : first + self.nodes_per_engine]
-        shutdowns = [engine.shutdown.remote() for engine in engines if engine is not None]
         try:
-            if shutdowns:
-                if self.needs_offload:
-                    # Shared-GPU training must wait for confirmed server exit;
-                    # failed or timed-out shutdown must stop the handoff.
-                    ray.wait(shutdowns, num_returns=len(shutdowns), timeout=timeout)
-                    for shutdown in shutdowns:
-                        try:
-                            ray.get(shutdown, timeout=0)
-                        except ray.exceptions.ActorDiedError as error:
-                            # The server exits with its dead actor (parent-death signal).
-                            logger.warning("Engine actor died before shutdown; its server exits with it: %s", error)
-                else:
-                    ray.wait(shutdowns, num_returns=len(shutdowns), timeout=timeout)
+            if self.worker_type != "encoder":
+                unregister_worker(
+                    f"http://{self.router_ip or self.args.sglang_router_ip}:{self.router_port or self.args.sglang_router_port}",
+                    self.engine_urls[first],
+                    timeout=timeout,
+                )
+        except Exception as error:
+            logger.warning("Failed to unregister engine %s, continuing shutdown: %s", engine_id, error)
+            raise
         finally:
-            for engine in engines:
-                if engine is not None:
-                    ray.kill(engine, no_restart=True)
-            # A killed handle never serves again; only an empty slot is recovered.
-            self.all_engines[first : first + self.nodes_per_engine] = [None] * self.nodes_per_engine
+            # A failed shutdown must take precedence over a router error at the training handoff.
+            with Cleanup() as cleanup:
+                try:
+                    shutdowns = []
+                    for engine in engines:
+                        if engine is not None:
+                            ref = cleanup.run("request engine shutdown", engine.shutdown.remote)
+                            if ref is not None:
+                                shutdowns.append(ref)
+                    if shutdowns:
+                        ray.wait(shutdowns, num_returns=len(shutdowns), timeout=timeout)
+                    if self.needs_offload:
+                        # Shared-GPU training must wait for confirmed server exit.
+                        for shutdown in shutdowns:
+                            try:
+                                ray.get(shutdown, timeout=0)
+                            except ray.exceptions.ActorDiedError as error:
+                                # The server exits with its dead actor (parent-death signal).
+                                logger.warning(
+                                    "Engine actor died before shutdown; its server exits with it: %s", error
+                                )
+                finally:
+                    for engine in engines:
+                        if engine is not None:
+                            cleanup.run("terminate engine", ray.kill, engine, no_restart=True)
+                    # A killed handle never serves again; only an empty slot is recovered.
+                    self.all_engines[first : first + self.nodes_per_engine] = [None] * self.nodes_per_engine
 
     def parallel_config(self) -> dict[str, Any]:
         """Return the SGLang parallel args that affect rank-local expert routing."""
