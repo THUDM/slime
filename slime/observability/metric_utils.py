@@ -27,33 +27,20 @@ def compute_pass_rate(
     assert len(flat_rewards) == num_groups * group_size, f"{len(flat_rewards)=} {num_groups=} {group_size=}"
     rewards_of_group = np.array(flat_rewards).reshape(num_groups, group_size)
 
+    # Groups with the same number of successes have identical pass@k estimates.
+    correct = np.sum(rewards_of_group == 1, axis=1)
+    counts = np.bincount(correct, minlength=group_size + 1)
+    remaining = np.arange(group_size, 0, -1)
     log_dict = {}
     for k in pass_rate_name_list:
-        num_correct = np.sum(rewards_of_group == 1, axis=1)
-        num_samples = np.full(num_groups, group_size)
-
-        pass_k_estimates = _estimate_pass_at_k(num_samples, num_correct, k)
-
-        pass_k = np.mean(pass_k_estimates)
-        log_dict[f"pass@{k}"] = pass_k
+        # P(miss | c+1) = P(miss | c) * (1 - k / (group_size - c)).
+        # Once fewer than k failures remain, a hit is certain.
+        miss = np.zeros(group_size + 1)
+        miss[0] = 1.0
+        miss[1 : group_size - k + 1] = np.cumprod(1.0 - k / remaining[: group_size - k])
+        log_dict[f"pass@{k}"] = np.dot(counts, 1.0 - miss) / num_groups
 
     return log_dict
-
-
-def _estimate_pass_at_k(num_samples, num_correct, k):
-    """
-    Estimates pass@k of each problem and returns them in an array.
-    """
-
-    def estimator(n, c, k):
-        """
-        Calculates 1 - comb(n - c, k) / comb(n, k).
-        """
-        if n - c < k:
-            return 1.0
-        return 1.0 - np.prod(1.0 - k / np.arange(n - c + 1, n + 1))
-
-    return np.array([estimator(int(n), int(c), k) for n, c in zip(num_samples, num_correct, strict=False)])
 
 
 def compute_statistics(values: list[float]) -> dict[str, float]:
