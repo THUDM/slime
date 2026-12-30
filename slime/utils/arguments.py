@@ -2129,12 +2129,19 @@ def slime_validate_args(args):
             pass
         elif args.colocate and args.rollout_num_gpus is None:
             args.rollout_num_gpus = args.actor_num_gpus_per_node * args.actor_num_nodes
+        elif args.rollout_num_gpus is None:
+            raise ValueError(
+                "--debug-rollout-only requires --rollout-num-gpus when --colocate and "
+                "--rollout-external-engine-addrs are not set."
+            )
         elif args.rollout_num_gpus == 0:
             args.actor_num_gpus_per_node = 0
             args.actor_num_nodes = 0
         else:
             args.actor_num_gpus_per_node = min(8, args.rollout_num_gpus)
             args.actor_num_nodes = args.rollout_num_gpus // args.actor_num_gpus_per_node
+        args.critic_num_gpus_per_node = args.actor_num_gpus_per_node
+        args.critic_num_nodes = args.actor_num_nodes
         args.colocate = False
         args.offload_train = args.offload_rollout = False
 
@@ -2166,7 +2173,7 @@ def slime_validate_args(args):
     if args.offload_rollout is None:
         args.offload_rollout = False
 
-    if args.use_critic:
+    if args.use_critic and not args.debug_rollout_only:
         args.offload_train = True
 
     if args.offload_train:
