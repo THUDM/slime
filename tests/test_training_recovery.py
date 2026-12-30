@@ -483,8 +483,10 @@ def test_new_manager_restores_journal_without_health_checks(args, tmp_path, tran
             store.seal()
             store.collect_garbage()
 
-    rebuilt = TrainingRecovery(args, RestorePlan())
+    rebuilt = TrainingRecovery(args, RestorePlan(), retained_serving=True)
     assert rebuilt.incarnation == recovery.incarnation
+    assert rebuilt.checkpoint == recovery.checkpoint
+    assert rebuilt.batches == recovery.batches
     assert rebuilt.loaded and rebuilt.checkpoint_step == 1
     assert rebuilt.checkpoint.start_rollout_id == 2
     assert rebuilt.source_state == recovery.source_state
@@ -551,6 +553,51 @@ def test_new_serving_owner_uses_cold_checkpoint_handoff(args):
     assert rebuilt.source_state is None
     assert rebuilt.restore_plan.mode == "rewind"
     assert rebuilt.incarnation != recovery.incarnation
+
+    # The new manager can die before it persists its first source snapshot.
+    retry = TrainingRecovery(args, RestorePlan(), retained_serving=True)
+    assert retry.incarnation == rebuilt.incarnation
+    assert retry.restore_plan == rebuilt.restore_plan
+    assert not retry.loaded and not retry.batches
+    assert retry.source_state is None
+
+
+def test_cold_restart_accepts_changed_configuration_and_releases_old_batch(args, tmp_path):
+    args.rollout_data_transport = "object-store"
+    args.save_debug_rollout_data = str(tmp_path / "rollout_{rollout_id}.pt")
+    args.reward_key = "score_v1"
+    previous = TrainingRecovery(args, RestorePlan())
+    previous.initial_load_completed(3)
+    previous.remember_raw(3, args.save_debug_rollout_data)
+    previous.remember_converted(3, global_train_data(), "batch-3")
+    converted = Path(previous.batches[3].converted)
+    assert converted.exists()
+
+    updated = copy.copy(args)
+    updated.reward_key = "score_v2"
+    updated.load = "new-model"
+    cold = TrainingRecovery(updated, RestorePlan(), retained_serving=False)
+    assert not cold.loaded and not cold.batches
+    assert cold.configuration == retained_rollout_configuration(updated)
+    assert cold.checkpoint.load == updated.load
+    assert cold.checkpoint.start_rollout_id == updated.start_rollout_id
+    assert cold.incarnation != previous.incarnation
+    assert not converted.exists()
+
+    cold.source_state = {"sample_offset": 4}
+    cold.persist()
+    resumed = TrainingRecovery(updated, RestorePlan(), retained_serving=True)
+    assert resumed.incarnation == cold.incarnation
+    assert resumed.checkpoint == cold.checkpoint
+    assert resumed.source_state == cold.source_state
+
+
+def test_retained_restart_rejects_changed_reward_key(args):
+    args.reward_key = "score_v1"
+    TrainingRecovery(args, RestorePlan()).persist()
+    args.reward_key = "score_v2"
+    with pytest.raises(ValueError, match="^Retained rollout session requires unchanged configuration: reward_key$"):
+        TrainingRecovery(args, RestorePlan(), retained_serving=True)
 
 
 def test_cold_recovery_does_not_revalidate_unusable_initial_rollout(args, tmp_path):
