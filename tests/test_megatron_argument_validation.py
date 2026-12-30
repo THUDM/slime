@@ -526,6 +526,14 @@ def test_flush_cache_interval_defaults_to_existing_behavior(monkeypatch):
     assert args.rollout_function_path == args.eval_function_path == "slime.rollout.sglang_rollout.generate_rollout"
 
 
+def test_rollout_ignore_eos_defaults_to_false_and_can_be_enabled(monkeypatch):
+    module = load_slime_arguments_module(monkeypatch)
+    parser = module.get_slime_extra_args_provider()(argparse.ArgumentParser())
+
+    assert parser.parse_args(["--rollout-batch-size", "1"]).rollout_ignore_eos is False
+    assert parser.parse_args(["--rollout-batch-size", "1", "--rollout-ignore-eos"]).rollout_ignore_eos is True
+
+
 @pytest.mark.parametrize("interval", [-1, -100])
 def test_negative_flush_cache_interval_disables_training_flush(monkeypatch, interval):
     module = load_slime_arguments_module(monkeypatch)

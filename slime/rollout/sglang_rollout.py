@@ -101,6 +101,7 @@ class GenerateState(metaclass=SingletonMeta):
             top_p=args.rollout_top_p,
             top_k=args.rollout_top_k,
             max_new_tokens=args.rollout_max_response_len,
+            ignore_eos=getattr(args, "rollout_ignore_eos", False),
             stop=args.rollout_stop,
             stop_token_ids=args.rollout_stop_token_ids,
             skip_special_tokens=args.rollout_skip_special_tokens,
