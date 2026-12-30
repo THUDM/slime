@@ -29,8 +29,8 @@ from slime.backends.megatron_utils.cp_utils import (  # noqa: E402
     get_sum_of_sample_mean,
 )
 from slime.observability.train_metric_utils import (  # noqa: E402
+    get_rollout_log_metric_reducer,
     reduce_train_step_metrics,
-    rollout_log_metric_contribution,
 )
 
 NUM_GPUS = 0
@@ -189,34 +189,21 @@ def _simulate_rollout_report(samples_per_rank):
     per-token metric branch.
 
     Each "rank" applies the reducer once over its full sample subset, then
-    ``rollout_log_metric_contribution`` (the same helper the reporter uses) emits
+    ``get_rollout_log_metric_reducer`` (the same helper the reporter uses) emits
     the ``(per_rank_sum, count)`` tuple. We aggregate via
     ``Σsum / Σcount`` — the same shape ``gather_log_data`` uses.
     """
-    dp_size = len(samples_per_rank)
     pairs: list[tuple[float, float]] = []
     for indices in samples_per_rank:
         if not indices:
-            pairs.append(
-                rollout_log_metric_contribution(
-                    0.0, cp_size=1, num_rollouts_in_rollout=_FIXED_STEP_GBS, dp_size=dp_size
-                )
-            )
             continue
         tl = [_FIXED_TOTAL_LENGTHS[i] for i in indices]
         rl = [_FIXED_RESPONSE_LENGTHS[i] for i in indices]
         masks = [_FIXED_LOSS_MASKS[i] for i in indices]
         denoms = torch.tensor([_FIXED_ROLLOUT_DENOMS[i] for i in indices], dtype=torch.float32)
         x = torch.cat([_FIXED_X_PER_SAMPLE[i] for i in indices])
-        reducer = get_sum_of_sample_mean(tl, rl, masks, denoms)
-        pairs.append(
-            rollout_log_metric_contribution(
-                reducer(x).item(),
-                cp_size=1,
-                num_rollouts_in_rollout=_FIXED_STEP_GBS,
-                dp_size=dp_size,
-            )
-        )
+        reducer = get_rollout_log_metric_reducer(tl, rl, masks, denoms, cp_size=1)
+        pairs.append(reducer(x))
     total_sum = sum(p[0] for p in pairs)
     total_count = sum(p[1] for p in pairs)
     return total_sum / total_count
@@ -246,6 +233,14 @@ def test_rollout_report_matches_train_report_in_single_step(dp_partition):
     """
     rollout_report = _simulate_rollout_report(dp_partition)
     assert rollout_report == pytest.approx(_EXPECTED_PER_ROLLOUT_MEAN_REPORT)
+
+
+@pytest.mark.unit
+def test_rollout_report_without_precomputed_mask_sums():
+    masks = [torch.tensor([1, 0]), torch.tensor([0, 0])]
+    reducer = get_rollout_log_metric_reducer([3, 3], [2, 2], masks, None, cp_size=1)
+    total, count = reducer(torch.tensor([-2.0, -10.0, -10.0, -10.0]))
+    assert total / count == -2.0
 
 
 @pytest.mark.unit

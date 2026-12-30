@@ -12,7 +12,7 @@ Mapping to the production train_one_step / log_rollout_data flows:
         (which calls ``dist.all_reduce`` over the dp-with-cp group and
         applies the cp_size cancellation for the per-token-loss path).
   - ``_rollout_log_distributed_worker`` mirrors ``log_rollout_data``:
-        per-rank reducer → ``rollout_log_metric_contribution`` →
+        ``get_rollout_log_metric_reducer`` →
         ``gather_and_reduce_log_dict`` (which calls ``dist.gather_object``
         and applies per-key reductions).
 
@@ -197,14 +197,12 @@ def _rollout_log_distributed_worker(
 
     dp_group = init_worker_process_group(rank, world_size, master_port)
     try:
-        from slime.backends.megatron_utils.cp_utils import get_sum_of_sample_mean
-        from slime.observability.train_metric_utils import gather_and_reduce_log_dict, rollout_log_metric_contribution
+        from slime.observability.train_metric_utils import gather_and_reduce_log_dict, get_rollout_log_metric_reducer
 
         all_total_lengths = FOUR_ROLLOUT_TOTAL_LENGTHS
         all_response_lengths = FOUR_ROLLOUT_RESPONSE_LENGTHS
         all_loss_masks = [torch.ones(r, dtype=torch.float32) for r in all_response_lengths]
         all_x = [torch.tensor(v) for v in FOUR_ROLLOUT_X_VALUES]
-        num_rollouts_in_rollout = 4
 
         my_indices = [i for i in range(4) if i % dp_size == dp_rank]
         my_tl = [all_total_lengths[i] for i in my_indices]
@@ -220,19 +218,13 @@ def _rollout_log_distributed_worker(
                 [cp_chunk_response_tensor(x, tl, rl) for tl, rl, x in zip(my_tl, my_rl, my_x, strict=True)]
             )
 
-        reducer = get_sum_of_sample_mean(my_tl, my_rl, my_masks, my_denoms)
-        per_rank_reducer_sum = reducer(x_for_rank).item()
+        reducer = get_rollout_log_metric_reducer(my_tl, my_rl, my_masks, my_denoms, cp_size=cp_size)
 
         # Exercise every reduction mode the production log_rollout_data emits.
         log_dict = {
-            # per-rollout-mean: (sum, count) via rollout_log_metric_contribution.
+            # per-rollout-mean: (sum, count) from the masked reducer.
             # gather: Σsum / Σcount = sum_DP_full / num_rollouts.
-            "logp_per_rollout": rollout_log_metric_contribution(
-                per_rank_reducer_sum,
-                cp_size=cp_size,
-                num_rollouts_in_rollout=num_rollouts_in_rollout,
-                dp_size=dp_size,
-            ),
+            "logp_per_rollout": reducer(x_for_rank),
             # per-sample-mean: (Σval, num_samples) — matches the
             # ``total_lengths`` style in log_rollout_data. gather: Σsum/Σcount
             # = total / total_samples = per-sample mean of total_lengths.
@@ -260,7 +252,7 @@ def test_rollout_log_real_distributed_multi_key(dp_size, cp_size, tmp_path):
     """End-to-end multi-process for ``gather_and_reduce_log_dict``.
 
     Covers the three key shapes ``log_rollout_data`` produces:
-      - per-rollout-mean ((sum, count) via ``rollout_log_metric_contribution``)
+      - per-rollout-mean ((sum, count) via ``get_rollout_log_metric_reducer``)
       - per-sample-mean ((Σval, num_samples) tuple — e.g. ``total_lengths``)
       - mean-across-ranks (plain float — e.g. multi_turn stats)
 
@@ -291,6 +283,62 @@ def test_rollout_log_real_distributed_multi_key(dp_size, cp_size, tmp_path):
     assert reduced["total_lengths_per_sample"] == pytest.approx(12.0)
     # mean-across-ranks: every rank's local mean is 12, so cross-rank mean is 12.
     assert reduced["rank_local_mean"] == pytest.approx(12.0)
+
+
+def _masked_rollout_log_worker(rank, port):
+    from argparse import Namespace
+    from unittest.mock import patch
+
+    from megatron.core import mpu
+
+    from slime.observability import train_metric_utils
+
+    group = init_worker_process_group(rank, 2, port)
+    try:
+        mpu.get_tensor_model_parallel_rank = lambda: 0
+        mpu.is_pipeline_last_stage = lambda: True
+        mpu.get_data_parallel_world_size = lambda **kwargs: 2
+        mpu.get_data_parallel_src_rank = lambda **kwargs: 0
+        mpu.get_data_parallel_group_gloo = lambda **kwargs: group
+        args = Namespace(
+            ci_test=False,
+            log_multi_turn=False,
+            log_passrate=False,
+            log_correct_samples=False,
+            wandb_always_use_train_step=False,
+        )
+        # Rollout A spans both ranks (one token of value 2, two of value 5).
+        # B lives on rank 0 and C on rank 1.
+        segment_masks = [[1, 0], [1, 1]] if rank == 0 else [[1, 1], [1, 1]]
+        values = [2.0, 8.0] if rank == 0 else [5.0, 12.0]
+        for keep_c, all_masked, expected in [(True, False, 8.0), (False, False, 6.0), (False, True, 0.0)]:
+            masks = [torch.tensor(mask) for mask in segment_masks]
+            if rank == 1 and not keep_c:
+                masks[1].zero_()
+            if all_masked:
+                for mask in masks:
+                    mask.zero_()
+            data = {
+                "response_lengths": [2, 2],
+                "total_lengths": [3, 3],
+                "global_batch_sizes": [3],
+                "loss_masks": masks,
+                "rollout_mask_sums": torch.tensor([0 if all_masked else 3, masks[1].sum()]),
+                "returns": [torch.full((2,), v) for v in values],
+            }
+            with patch.object(train_metric_utils.logging_utils, "log") as tracker:
+                train_metric_utils.log_rollout_data(0, args, data)
+                if rank == 0:
+                    metrics = tracker.call_args.args[1]
+                    assert metrics["rollout/returns"] == pytest.approx(expected), metrics
+                    assert metrics["rollout/response_lengths"] == 2
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.unit
+def test_log_rollout_data_excludes_fully_masked_rollouts():
+    torch.multiprocessing.spawn(_masked_rollout_log_worker, args=(free_port(),), nprocs=2)
 
 
 # Keep an explicit reference to silence "unused import" complaints while

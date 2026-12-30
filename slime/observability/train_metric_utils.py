@@ -1,5 +1,6 @@
 import logging
 from argparse import Namespace
+from collections.abc import Callable
 from copy import deepcopy
 
 import numpy as np
@@ -59,28 +60,30 @@ def reduce_train_step_metrics(
     return {key: value * cp_factor / num_samples_or_tokens for key, value in zip(keys, values[1:], strict=False)}
 
 
-def rollout_log_metric_contribution(
-    per_rank_reducer_sum: float,
+def get_rollout_log_metric_reducer(
+    total_lengths: list[int],
+    response_lengths: list[int],
+    loss_masks: list[torch.Tensor],
+    rollout_mask_sums: torch.Tensor | None,
     *,
     cp_size: int,
-    num_rollouts_in_rollout: int,
-    dp_size: int,
-) -> tuple[float, float]:
-    """``(sum, count)`` tuple for a per-rollout-mean metric.
+) -> Callable[[torch.Tensor], tuple[float, float]]:
+    """Report the local sum and count of rollouts with trainable tokens."""
+    from slime.backends.megatron_utils.cp_utils import get_sum_of_sample_mean
 
-    Sum across DP*CP ranks of ``count`` lands on ``num_rollouts_in_rollout``
-    (``dp_size`` here is the no-CP DP width; the gather covers ``dp_size *
-    cp_size`` ranks, and each rank emits the same ``count``, so the totals
-    cancel out the ``cp_size`` in the sum). Result: ``Σsum / Σcount =
-    sum_DP_full / num_rollouts`` — the same number ``train_one_step`` reports
-    for the same samples (when ``num_steps_per_rollout == 1``).
+    sample_mask_sums = torch.stack([mask.sum() for mask in loss_masks])
+    if rollout_mask_sums is None:
+        rollout_mask_sums = sample_mask_sums
+    # Segments of a rollout can live on different DP ranks. Their shares
+    # sum to one for a valid rollout and zero for a fully masked rollout.
+    count = (sample_mask_sums / rollout_mask_sums.clamp_min(1)).sum().item()
+    sum_of_sample_mean = get_sum_of_sample_mean(total_lengths, response_lengths, loss_masks, rollout_mask_sums)
 
-    Pair with :func:`gather_and_reduce_log_dict` to do the full end-to-end
-    in tests.
-    """
-    sum_value = cp_size * per_rank_reducer_sum
-    count = num_rollouts_in_rollout / dp_size
-    return sum_value, count
+    def reduce(tensor: torch.Tensor) -> tuple[float, float]:
+        # Every CP rank sees the full masks but only its slice of the values.
+        return cp_size * sum_of_sample_mean(tensor).item(), count
+
+    return reduce
 
 
 def gather_and_reduce_log_dict(
@@ -156,8 +159,6 @@ def log_rollout_data(
         loss_masks = rollout_data["loss_masks"]
         total_lengths = rollout_data["total_lengths"]
         rollout_mask_sums = rollout_data.get("rollout_mask_sums", None)
-        dp_world = mpu.get_data_parallel_world_size(with_context_parallel=False)
-        num_rollouts_in_rollout = sum(rollout_data["global_batch_sizes"])
 
         ignored_keys = {
             "tokens",
@@ -188,7 +189,7 @@ def log_rollout_data(
             "teacher_log_probs",
             "opd_reverse_kl",
         }
-
+        reduce_rollout_metric = None
         for key, value in rollout_data.items():
             if key in ignored_keys:
                 continue
@@ -197,19 +198,11 @@ def log_rollout_data(
                 if isinstance(value[0], torch.Tensor):
                     tensor = torch.cat(value).clone().detach()
                     if key in per_rollout_mean_keys:
-                        sum_of_sample_mean = get_sum_of_sample_mean(
-                            total_lengths,
-                            response_lengths,
-                            loss_masks,
-                            rollout_mask_sums,
-                        )
-                        sum_value, count = rollout_log_metric_contribution(
-                            sum_of_sample_mean(tensor).item(),
-                            cp_size=cp_size,
-                            num_rollouts_in_rollout=num_rollouts_in_rollout,
-                            dp_size=dp_world,
-                        )
-                        log_dict[key] = (sum_value, count)
+                        if reduce_rollout_metric is None:
+                            reduce_rollout_metric = get_rollout_log_metric_reducer(
+                                total_lengths, response_lengths, loss_masks, rollout_mask_sums, cp_size=cp_size
+                            )
+                        log_dict[key] = reduce_rollout_metric(tensor)
                         continue
                     per_rank_sum = tensor.mean() * cp_size * count
                     sum_value = per_rank_sum.item()
