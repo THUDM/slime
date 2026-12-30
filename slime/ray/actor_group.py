@@ -10,6 +10,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from slime.ray.training_recovery import configure_recovery_checkpoint, training_recovery_enabled
 from slime.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, add_default_ray_env_vars
+from slime.utils.cleanup import Cleanup
 from slime.utils.weight_sync import should_flush_cache
 
 
@@ -246,50 +247,76 @@ class RayTrainGroup:
         )
 
     def _reload_rollout_weights_from_disk(self, disk_weight_dir, weight_version):
-        assert self._rollout_manager is not None, "disk weight update requires a rollout manager."
-        if self.args.offload_rollout:
-            ray.get(self._rollout_manager.onload_weights.remote())
-        engines, *_ = ray.get(self._rollout_manager.get_updatable_engines_and_lock.remote())
-        if not engines:
+        engines_to_resume = []
+        reloaded = False
+        try:
+            assert self._rollout_manager is not None, "disk weight update requires a rollout manager."
+            if self.args.offload_rollout:
+                ray.get(self._rollout_manager.onload_weights.remote())
+            engines, *_ = ray.get(self._rollout_manager.get_updatable_engines_and_lock.remote())
+            engines = [engine for engine in engines if engine is not None]
+            if not engines:
+                return
+
+            if self.args.update_weight_local_checkpoint_dir:
+                # Pull onto local disk before pausing so generation can continue during the copy.
+                ray.get([engine.pull_weights.remote(int(weight_version)) for engine in engines])
+                model_path = self.args.update_weight_local_checkpoint_dir
+            else:
+                model_path = str(disk_weight_dir)
+            flush_cache = should_flush_cache(
+                self.args.flush_cache_interval,
+                int(weight_version),
+                getattr(self.args, "update_weight_start_version", 0),
+            )
+
+            # A dispatch or its reply can fail after earlier engines have paused.
+            pauses = []
+            for engine in engines:
+                engines_to_resume.append(engine)
+                pauses.append(engine.pause_generation.remote(mode="abort" if flush_cache else "in_place"))
+            ray.get(pauses)
+            if flush_cache:
+                ray.get([engine.flush_cache.remote() for engine in engines])
+            ray.get(
+                [
+                    engine.update_weights_from_disk.remote(
+                        model_path=model_path,
+                        weight_version=weight_version,
+                        flush_cache=flush_cache,
+                    )
+                    for engine in engines
+                ]
+            )
+            if self.args.ci_test:
+                engine_versions = ray.get([engine.get_weight_version.remote() for engine in engines])
+                mismatches = [
+                    f"engine {idx}: {engine_version}"
+                    for idx, engine_version in enumerate(engine_versions)
+                    if str(engine_version) != str(weight_version)
+                ]
+                if mismatches:
+                    raise RuntimeError(
+                        "Weight version mismatch after disk reload! "
+                        f"Expected: {weight_version}; " + ", ".join(mismatches)
+                    )
+            reloaded = True
+        finally:
             if not self.args.update_weight_disk_keep_files:
                 shutil.rmtree(disk_weight_dir, ignore_errors=True)
-            return
-        if self.args.update_weight_local_checkpoint_dir:
-            # each host pulls the published checkpoint onto local disk (e.g. NVMe) and
-            # the engines reload from there; the pull is disk-only, so it runs before
-            # pause and overlaps generation
-            ray.get([engine.pull_weights.remote(int(weight_version)) for engine in engines])
-            model_path = self.args.update_weight_local_checkpoint_dir
-        else:
-            model_path = str(disk_weight_dir)
-        flush_cache = should_flush_cache(
-            self.args.flush_cache_interval, int(weight_version), getattr(self.args, "update_weight_start_version", 0)
-        )
-        ray.get([engine.pause_generation.remote(mode="abort" if flush_cache else "in_place") for engine in engines])
-        if flush_cache:
-            ray.get([engine.flush_cache.remote() for engine in engines])
-        ray.get(
-            [
-                engine.update_weights_from_disk.remote(
-                    model_path=model_path,
-                    weight_version=weight_version,
-                    flush_cache=flush_cache,
-                )
-                for engine in engines
-            ]
-        )
-        if self.args.ci_test:
-            engine_versions = ray.get([engine.get_weight_version.remote() for engine in engines])
-            mismatches = [
-                f"engine {idx}: {engine_version}"
-                for idx, engine_version in enumerate(engine_versions)
-                if str(engine_version) != str(weight_version)
-            ]
-            if mismatches:
-                raise RuntimeError(
-                    "Weight version mismatch after disk reload! "
-                    f"Expected: {weight_version}; " + ", ".join(mismatches)
-                )
-        if not self.args.update_weight_disk_keep_files:
-            shutil.rmtree(disk_weight_dir, ignore_errors=True)
-        ray.get([engine.continue_generation.remote() for engine in engines])
+            if reloaded:
+                ray.get([engine.continue_generation.remote() for engine in engines_to_resume])
+            elif engines_to_resume:
+                self._resume_after_failed_disk_reload(engines_to_resume)
+
+    def _resume_after_failed_disk_reload(self, engines):
+        # Submit every resume before waiting. A dead engine must not strand
+        # its peers or replace the original reload error.
+        cleanup = Cleanup(getattr(self.args, "rollout_cleanup_timeout", 60))
+        resumes = []
+        for engine in engines:
+            ref = cleanup.run("resume rollout generation", lambda engine=engine: engine.continue_generation.remote())
+            if ref is not None:
+                resumes.append(ref)
+        for ref in resumes:
+            cleanup.run("wait for rollout engine to resume", ray.get, ref, timeout=cleanup.remaining)

@@ -1097,6 +1097,185 @@ def test_disk_weight_updates_do_not_require_actor_return_values(tmp_path, monkey
     assert reloaded == expected
 
 
+@pytest.fixture
+def disk_reload(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from slime.ray.actor_group import RayTrainGroup
+
+    # A remote call can fail at dispatch or return a ref that fails only at ray.get.
+    def get(refs, *, timeout=None):
+        if isinstance(refs, list):
+            return [get(ref) for ref in refs]
+        if isinstance(refs, Exception):
+            raise refs
+        return refs
+
+    monkeypatch.setattr("slime.ray.actor_group.ray.get", get)
+    args = SimpleNamespace(
+        offload_rollout=False,
+        update_weight_disk_keep_files=False,
+        update_weight_local_checkpoint_dir=None,
+        flush_cache_interval=0,
+        ci_test=True,
+    )
+    group = RayTrainGroup(args, 1, 1, pg=None)
+    group._rollout_manager = Mock()
+    engine = Mock()
+    engine.get_weight_version.remote.return_value = "1"
+    group._rollout_manager.get_updatable_engines_and_lock.remote.return_value = ([engine], None)
+    directory = tmp_path / "weight_v000001"
+    directory.mkdir()
+    (directory / "weights").touch()
+    return group, engine, directory
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_disk_reload_skips_retired_slots(disk_reload, keep):
+    from unittest.mock import call
+
+    group, engine, directory = disk_reload
+    group.args.update_weight_disk_keep_files = keep
+    group.args.update_weight_local_checkpoint_dir = "/local/weights"
+    group._rollout_manager.get_updatable_engines_and_lock.remote.return_value = ([engine, None], None)
+
+    group._reload_rollout_weights_from_disk(directory, "1")
+
+    assert engine.mock_calls == [
+        call.pull_weights.remote(1),
+        call.pause_generation.remote(mode="abort"),
+        call.flush_cache.remote(),
+        call.update_weights_from_disk.remote(model_path="/local/weights", weight_version="1", flush_cache=True),
+        call.get_weight_version.remote(),
+        call.continue_generation.remote(),
+    ]
+    assert directory.exists() == keep
+
+
+@pytest.mark.parametrize("slots", [[], [None, None]])
+@pytest.mark.parametrize("keep", [False, True])
+def test_disk_reload_without_live_engines(disk_reload, slots, keep):
+    from unittest.mock import call
+
+    group, _, directory = disk_reload
+    group.args.update_weight_disk_keep_files = keep
+    group._rollout_manager.get_updatable_engines_and_lock.remote.return_value = (slots, None)
+
+    group._reload_rollout_weights_from_disk(directory, "1")
+
+    assert group._rollout_manager.mock_calls == [call.get_updatable_engines_and_lock.remote()]
+    assert directory.exists() == keep
+
+
+@pytest.mark.parametrize("keep", [False, True])
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "onload_weights",
+        "get_updatable_engines_and_lock",
+        "pull_weights",
+        "pause_generation",
+        "flush_cache",
+        "update_weights_from_disk",
+        "get_weight_version",
+    ],
+)
+def test_disk_reload_rpc_failure(disk_reload, stage, keep):
+    group, engine, directory = disk_reload
+    group.args.offload_rollout = True
+    group.args.update_weight_local_checkpoint_dir = "/local/weights"
+    group.args.update_weight_disk_keep_files = keep
+    failure = RuntimeError(stage)
+    target = group._rollout_manager if stage in ("onload_weights", "get_updatable_engines_and_lock") else engine
+    getattr(target, stage).remote.return_value = failure
+
+    with pytest.raises(RuntimeError) as exc:
+        group._reload_rollout_weights_from_disk(directory, "1")
+
+    assert exc.value is failure
+    if stage in ("onload_weights", "get_updatable_engines_and_lock", "pull_weights"):
+        engine.pause_generation.remote.assert_not_called()
+        engine.continue_generation.remote.assert_not_called()
+    else:
+        engine.continue_generation.remote.assert_called_once_with()
+    assert directory.exists() == keep
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_disk_reload_version_mismatch(disk_reload, keep):
+    group, engine, directory = disk_reload
+    group.args.update_weight_disk_keep_files = keep
+    engine.get_weight_version.remote.return_value = "0"
+
+    with pytest.raises(RuntimeError, match="Weight version mismatch.*Expected: 1; engine 0: 0"):
+        group._reload_rollout_weights_from_disk(directory, "1")
+
+    engine.continue_generation.remote.assert_called_once_with()
+    assert directory.exists() == keep
+
+
+def test_disk_reload_partial_pause_dispatch(disk_reload):
+    from unittest.mock import Mock
+
+    group, engine, directory = disk_reload
+    peer = Mock()
+    untouched = Mock()
+    peer.pause_generation.remote.side_effect = RuntimeError("pause failed")
+    group._rollout_manager.get_updatable_engines_and_lock.remote.return_value = ([engine, peer, untouched], None)
+
+    with pytest.raises(RuntimeError, match="pause failed"):
+        group._reload_rollout_weights_from_disk(directory, "1")
+
+    engine.pause_generation.remote.assert_called_once_with(mode="abort")
+    engine.continue_generation.remote.assert_called_once_with()
+    engine.update_weights_from_disk.remote.assert_not_called()
+    assert not untouched.mock_calls
+    assert not directory.exists()
+
+
+@pytest.mark.parametrize("dispatch_error", [False, True])
+def test_disk_reload_preserves_original_error_and_resumes_peers(disk_reload, dispatch_error, caplog):
+    from unittest.mock import Mock
+
+    group, engine, directory = disk_reload
+    peer = Mock()
+    group._rollout_manager.get_updatable_engines_and_lock.remote.return_value = ([engine, peer], None)
+    failure = RuntimeError("reload failed")
+    engine.update_weights_from_disk.remote.return_value = failure
+    if dispatch_error:
+        engine.continue_generation.remote.side_effect = RuntimeError("resume failed")
+    else:
+        engine.continue_generation.remote.return_value = RuntimeError("resume failed")
+
+    with pytest.raises(RuntimeError) as exc:
+        group._reload_rollout_weights_from_disk(directory, "1")
+
+    assert exc.value is failure
+    engine.continue_generation.remote.assert_called_once_with()
+    peer.continue_generation.remote.assert_called_once_with()
+    assert "resume failed" in caplog.text
+    assert not directory.exists()
+
+
+def test_disk_reload_propagates_resume_error_after_success(disk_reload):
+    group, engine, directory = disk_reload
+    group.args.ci_test = False
+    failure = RuntimeError("resume failed")
+    engine.continue_generation.remote.return_value = failure
+
+    with pytest.raises(RuntimeError) as exc:
+        group._reload_rollout_weights_from_disk(directory, "2")
+
+    assert exc.value is failure
+    engine.pause_generation.remote.assert_called_once_with(mode="in_place")
+    engine.flush_cache.remote.assert_not_called()
+    engine.update_weights_from_disk.remote.assert_called_once_with(
+        model_path=str(directory), weight_version="2", flush_cache=False
+    )
+    engine.get_weight_version.remote.assert_not_called()
+    assert not directory.exists()
+
+
 @pytest.mark.parametrize("mode", ["straw", "object-store", "critic-only", "debug-train", "debug-rollout"])
 def test_checkpoint_helper_preserves_save_modes(tmp_path, monkeypatch, mode):
     from unittest.mock import Mock
