@@ -72,8 +72,11 @@ class Geo3kEnv(BaseInteractionEnv):
         if payload is None:
             return None
 
-        name = payload.get("name") or payload.get("function", {}).get("name")
-        arguments = payload.get("arguments") or payload.get("function", {}).get("arguments") or {}
+        function = payload.get("function")
+        if not isinstance(function, dict):
+            function = {}
+        name = payload.get("name") or function.get("name")
+        arguments = payload.get("arguments") or function.get("arguments") or {}
         if isinstance(arguments, str):
             try:
                 arguments = json.loads(arguments)
@@ -81,7 +84,7 @@ class Geo3kEnv(BaseInteractionEnv):
                 logger.warning("Tool call arguments are not valid JSON; rejecting tool call.")
                 return None
 
-        if not name:
+        if not isinstance(name, str) or not name:
             return None
         return {"name": name, "arguments": arguments}
 
@@ -207,7 +210,7 @@ class Geo3kEnv(BaseInteractionEnv):
             info["tool_executed"] = False
             return obs, is_final_turn, info
 
-        raw_answer = arguments.get("answer", None)
+        raw_answer = arguments.get("answer") if isinstance(arguments, dict) else None
         parsed_answer = "" if raw_answer is None else str(raw_answer)
         if not parsed_answer.strip():
             obs = {
