@@ -117,5 +117,99 @@ def test_large_grading_command_avoids_exec_argument_limit(tmp_path, monkeypatch,
     assert (repo / "result.txt").read_text() == payload
 
 
+@pytest.fixture
+def model_patch(tmp_path, monkeypatch):
+    # The evaluator runs git config --global and uses a sandbox-private /tmp.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    repo = tmp_path / "grader"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    (repo / "code.py").write_text("def answer():\n    return 1\n")
+    (repo / "tox.ini").write_text("[tox]\nenvlist = py\n\n[testenv]\ncommands = pytest\n")
+    git(repo, "add", ".")
+    patch = tmp_path / "model.diff"
+
+    class GraderShell(LocalShell):
+        async def exec(self, command, **kwargs):
+            return await super().exec(command.replace("/tmp/patch.diff", shlex.quote(str(patch))), **kwargs)
+
+    def apply():
+        return asyncio.run(swe._apply_model_patch(GraderShell(), str(repo)))
+
+    return repo, patch, apply
+
+
+def require_gnu_patch():
+    if not shutil.which("patch") or "GNU patch" not in subprocess.getoutput("patch --version"):
+        pytest.skip("SWE-bench fallback requires GNU patch")
+
+
+def test_model_patch_fallback_preserves_fix_and_image_changes(model_patch):
+    require_gnu_patch()
+    repo, patch, apply = model_patch
+    code, tox = repo / "code.py", repo / "tox.ini"
+    fixed = "def answer():\n    return 2\n"
+    code.write_text(fixed)
+    tox.write_text(tox.read_text().replace("pytest", "pytest -x"))
+    patch.write_text(git(repo, "diff") + "\n")
+    git(repo, "checkout", "--", ".")
+
+    # Only the second file needs fuzzy matching. --reject used to apply
+    # code.py first, then GNU patch silently reversed it while fixing tox.ini.
+    image = tox.read_text().replace("py\n", "py311\n")
+    tox.write_text(image)
+    (repo / "image.txt").write_text("keep me")
+    assert subprocess.run(["git", "apply", "--check", str(patch)], cwd=repo).returncode != 0
+    assert apply()
+    assert code.read_text() == fixed
+    assert tox.read_text() == image.replace("pytest", "pytest -x")
+    assert (repo / "image.txt").read_text() == "keep me"
+    assert not list(repo.glob("*.rej"))
+    assert not list(repo.glob("*.orig"))
+
+
+def test_model_patch_does_not_reverse_existing_fix(model_patch):
+    require_gnu_patch()
+    repo, patch, apply = model_patch
+    code = repo / "code.py"
+    fixed = "def answer():\n    return 2\n"
+    code.write_text(fixed)
+    patch.write_text(git(repo, "diff") + "\n")
+    assert not apply()
+    assert code.read_text() == fixed
+
+
+def test_model_patch_empty_and_git_only_changes(model_patch):
+    repo, patch, apply = model_patch
+    patch.write_text("")
+    assert apply()
+    assert git(repo, "diff") == ""
+
+    baseline = git(repo, "write-tree")
+    git(repo, "mv", "code.py", "renamed.py")
+    git(repo, "rm", "-f", "tox.ini")
+    (repo / "data.bin").write_bytes(b"\x00binary\xff")
+    git(repo, "add", "data.bin")
+    # Generate a Git-only patch against the original staged files.
+    patch.write_text(git(repo, "diff", "--cached", "--binary", baseline) + "\n")
+    git(repo, "read-tree", "--reset", "-u", baseline)
+    assert apply()
+    assert not (repo / "code.py").exists()
+    assert not (repo / "tox.ini").exists()
+    assert (repo / "renamed.py").read_text() == "def answer():\n    return 1\n"
+    assert (repo / "data.bin").read_bytes() == b"\x00binary\xff"
+
+
+def test_model_patch_unresolvable_conflict(model_patch):
+    require_gnu_patch()
+    repo, patch, apply = model_patch
+    code = repo / "code.py"
+    code.write_text("def answer():\n    return 2\n")
+    patch.write_text(git(repo, "diff") + "\n")
+    code.write_text("def answer():\n    return 3\n")
+    assert not apply()
+    assert code.read_text() == "def answer():\n    return 3\n"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
