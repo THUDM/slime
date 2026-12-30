@@ -112,5 +112,20 @@ def test_conversion_aggregates_loss_denominators_over_original_rollout():
     assert data["rollout_log_probs"] == [sample.rollout_log_probs for sample in samples]
 
 
+@pytest.mark.parametrize("offset", [16.0, 32.0])
+@pytest.mark.parametrize("std", [False, True])
+def test_small_reward_gap_survives_common_offset(offset, std):
+    # The gap passes dynamic sampling, but float32 rounds away either
+    # the midpoint (16) or the gap itself (32).
+    gap = 2**-19
+    samples = [segment(1, 1, offset), segment(1, 2, offset + gap)]
+    raw, advantages = builder(grpo_std_normalization=std)._post_process_rewards(samples)
+    assert raw == [offset, offset + gap]
+    magnitude = gap / 2
+    if std:
+        magnitude /= gap / math.sqrt(2) + 1e-6
+    assert advantages == pytest.approx([-magnitude, magnitude])
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
