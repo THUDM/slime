@@ -77,10 +77,11 @@ def _translate_input(items, instructions=None):
         # Parallel tool results may arrive in completion order. Templates use
         # positional correspondence, so restore call order before dropping IDs.
         for call_id in call_order:
-            if call_id in results:
-                messages.append({"role": "tool", "content": results.pop(call_id)})
+            if call_id not in results:
+                break
+            messages.append({"role": "tool", "content": results.pop(call_id)})
         if results:
-            raise web.HTTPBadRequest(text="Tool output has no matching call_id")
+            raise web.HTTPBadRequest(text="Cannot align parallel results: missing earlier tool output")
         assistant, call_order, results = None, [], {}
 
     for item in items:

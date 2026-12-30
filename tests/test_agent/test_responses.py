@@ -133,6 +133,21 @@ def test_custom_namespaced_tool_roundtrip():
     assert history[1] == {"role": "tool", "content": "applied"}
 
 
+def test_parallel_tool_replay_does_not_shift_outputs_across_a_missing_result():
+    calls = [
+        {"type": "function_call", "name": "read", "call_id": "a", "arguments": "{}"},
+        {"type": "custom_tool_call", "name": "edit", "call_id": "b", "input": "patch"},
+    ]
+    first = {"type": "function_call_output", "call_id": "a", "output": "contents"}
+    second = {"type": "custom_tool_call_output", "call_id": "b", "output": "applied"}
+
+    # A trailing call may still be pending, but a gap would pair "applied" with read.
+    assert _translate_input([*calls, first])[-1] == {"role": "tool", "content": "contents"}
+    with pytest.raises(web.HTTPBadRequest) as exc:
+        _translate_input([*calls, second])
+    assert "missing earlier tool output" in exc.value.text
+
+
 @pytest.mark.parametrize(
     "item",
     [
