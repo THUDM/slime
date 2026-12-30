@@ -14,6 +14,7 @@ with a negative bound resolve against the real row count; parsing itself.
 from __future__ import annotations
 
 import json
+import weakref
 
 import pytest
 
@@ -70,6 +71,10 @@ def test_non_negative_slices(jsonl_path, suffix, expected):
         ("@[:-2]", [0, 1, 2, 3, 4, 5, 6, 7]),
         ("@[1:-1]", [1, 2, 3, 4, 5, 6, 7, 8]),
         ("@[-5:-2]", [5, 6, 7]),
+        ("@[-5:8]", [5, 6, 7]),
+        ("@[-5:3]", []),
+        ("@[-100:3]", [0, 1, 2]),
+        ("@[:-100]", []),
     ],
 )
 def test_negative_slices(jsonl_path, suffix, expected):
@@ -80,6 +85,29 @@ def test_negative_slices(jsonl_path, suffix, expected):
 def test_negative_slice_larger_than_file(jsonl_path):
     # "@[-100:]" on a 10-row file is simply the whole file, like list slicing.
     assert _ids(jsonl_path + "@[-100:]") == list(range(10))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("suffix,expected", [("@[-2:]", [8, 9]), ("@[1:-2]", list(range(1, 8)))])
+def test_negative_slices_release_earlier_rows(jsonl_path, monkeypatch, suffix, expected):
+    # Observe decoded rows during the read, before a temporary list could be sliced and discarded.
+    class Row(dict):
+        pass
+
+    loads = json.loads
+    live = weakref.WeakValueDictionary()
+    live_counts = []
+
+    def track_row(line):
+        row = Row(loads(line))
+        live[row["id"]] = row
+        live_counts.append(len(live))
+        return row
+
+    monkeypatch.setattr(json, "loads", track_row)
+    assert _ids(jsonl_path + suffix) == expected
+    # Two buffered rows, the row being decoded, and possibly one held by the caller.
+    assert max(live_counts) <= 4
 
 
 if __name__ == "__main__":
