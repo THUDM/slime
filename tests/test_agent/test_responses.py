@@ -106,6 +106,13 @@ def test_responses_tool_replay_keeps_original_tokens_and_parallel_results(stream
     asyncio.run(run())
 
 
+def test_custom_tool_null_description_matches_omitted_description():
+    tool = {"type": "custom", "name": "patch", "format": {"type": "text"}}
+    assert _translate_tools([{**tool, "description": None}]) == _translate_tools([tool])
+    described = _translate_tools([{**tool, "description": "Apply a patch."}])
+    assert described[0]["function"]["description"].startswith("Apply a patch.\n")
+
+
 def test_custom_namespaced_tool_roundtrip():
     from slime.agent.adapters.responses import _output_items
     from slime.agent.parsing import ParsedModelOutput

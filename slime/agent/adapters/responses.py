@@ -35,7 +35,7 @@ def _translate_tools(tools):
     for name, tool, _ in _tool_specs(tools):
         description = tool.get("description", "")
         if tool.get("type") == "custom":
-            description += "\nPass the tool's raw text as the input string."
+            description = (description or "") + "\nPass the tool's raw text as the input string."
             if tool.get("format"):
                 description += "\nInput format: " + json.dumps(tool["format"], ensure_ascii=False)
             parameters = {
