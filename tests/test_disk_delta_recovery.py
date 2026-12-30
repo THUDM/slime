@@ -69,7 +69,8 @@ def test_restart_publishes_restored_weights_above_every_attempt(tmp_path, delta_
     base = tmp_path / "base"
     base.mkdir()
     (base / "config.json").write_text('{"model_type":"test"}')
-    safetensors.torch.save_file({"w": torch.zeros(4)}, base / "model.safetensors")
+    initial = {"w": torch.zeros(4), "scale": torch.tensor(0.0, dtype=torch.bfloat16), "bias": torch.zeros(1)}
+    safetensors.torch.save_file(initial, base / "model.safetensors")
     source = tmp_path / "versions"
     source.mkdir()
     # Version 7 reached a serving host before the old trainer lost its reply.
@@ -81,7 +82,11 @@ def test_restart_publishes_restored_weights_above_every_attempt(tmp_path, delta_
         update_weight_delta_checksum="adler32",
         custom_update_weight_post_write_path=None,
     )
-    current = {"w": torch.arange(4, dtype=torch.float32) + 5}
+    current = {
+        "w": torch.arange(4, dtype=torch.float32) + 5,
+        "scale": torch.tensor(0.5, dtype=torch.bfloat16),
+        "bias": torch.arange(2, dtype=torch.float32)[::2],
+    }
     applied = {}
     versions = []
 
@@ -102,7 +107,8 @@ def test_restart_publishes_restored_weights_above_every_attempt(tmp_path, delta_
                 applied.clear()
                 for filename in set(index["weight_map"].values()):
                     for name, value in safetensors.torch.load_file(directory / filename).items():
-                        applied[name] = value.view(torch.uint8).numpy().reshape(-1).copy()
+                        assert value.shape == current[name].shape
+                        applied[name] = value.reshape(-1).view(torch.uint8).numpy().copy()
             else:
                 assert int(index["metadata"]["base_version"]) == versions[-2]
                 for filename in set(index["weight_map"].values()):
@@ -114,7 +120,9 @@ def test_restart_publishes_restored_weights_above_every_attempt(tmp_path, delta_
                             count = int(np.frombuffer(delta[:4], dtype="<u4")[0])
                             positions = np.frombuffer(delta[4 : 4 + count * 4], dtype="<u4")
                             applied[name][positions] = delta[4 + count * 4 :]
-            np.testing.assert_array_equal(applied["w"], current["w"].view(torch.uint8).numpy())
+            for name, tensor in current.items():
+                restored = torch.from_numpy(applied[name]).view(tensor.dtype).reshape(tensor.shape)
+                torch.testing.assert_close(restored, tensor, rtol=0, atol=0)
 
         updater._reload_engines = reload
         return updater
@@ -122,6 +130,8 @@ def test_restart_publishes_restored_weights_above_every_attempt(tmp_path, delta_
     updater = make_updater()
     updater.update_weights()
     assert versions == [8]  # Publish actual restored weights, not the original HF baseline.
+    current["scale"].add_(0.25)
+    current["bias"].add_(4)
     current["w"].add_(3)
     updater.update_weights()
     assert versions == [8, 9]
