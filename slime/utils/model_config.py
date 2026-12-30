@@ -33,8 +33,15 @@ def sglang_model_config_overrides(path, overrides):
     values = json.loads(overrides or "{}")
     text = config_dict.get("text_config", config_dict)
     text_override = values.get("text_config", {})
-    linear = {**text.get("linear_attn_config", {}), **text_override.get("linear_attn_config", {})}
-    if "safe_gate" not in linear or "gate_lower_bound" in linear:
+    linear_override = text_override.get("linear_attn_config", {})
+    linear = {**text.get("linear_attn_config", {}), **linear_override}
+    if "safe_gate" not in linear or "gate_lower_bound" in linear_override:
+        return overrides
+    if "safe_gate" in linear_override:
+        # An explicit safe_gate override selects the gate formula. Drop a bound
+        # inherited from the checkpoint unless the caller overrides it too.
+        linear.pop("gate_lower_bound", None)
+    if "gate_lower_bound" in linear:
         return overrides
     _normalize_glm5_next_gate({"linear_attn_config": linear})
     values["text_config"] = {**text_override, "linear_attn_config": linear}
