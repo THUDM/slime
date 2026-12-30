@@ -193,6 +193,38 @@ class EvalDatasetConfig:
         if self.min_eval_samples is not None and self.min_eval_samples <= 0:
             raise ValueError("min_eval_samples must be positive when set.")
 
+        # Validate the resolved values here: a dataset can override only one
+        # side of a token budget inherited from defaults or CLI arguments.
+        for field_name, minimum in (("n_samples_per_eval_prompt", 1), ("min_new_tokens", 0), ("max_response_len", 0)):
+            value = getattr(self, field_name)
+            if value is not None and (type(value) is not int or value < minimum):
+                raise ValueError(f"{self.name}: {field_name} must be an integer >= {minimum}, got {value!r}")
+        if self.min_new_tokens is not None and self.max_response_len is not None:
+            if self.min_new_tokens > self.max_response_len:
+                raise ValueError(
+                    f"{self.name}: min_new_tokens ({self.min_new_tokens}) exceeds max_response_len ({self.max_response_len})"
+                )
+
+        if self.top_k is not None and (type(self.top_k) is not int or (self.top_k != -1 and self.top_k < 1)):
+            raise ValueError(f"{self.name}: top_k must be -1 or a positive integer, got {self.top_k!r}")
+        for field_name, upper in (("top_p", 1), ("repetition_penalty", 2)):
+            value = getattr(self, field_name)
+            if value is not None and (type(value) not in (int, float) or not 0 < value <= upper):
+                raise ValueError(f"{self.name}: {field_name} must be in (0, {upper}], got {value!r}")
+
+        if self.stop is not None and not isinstance(self.stop, str):
+            if not isinstance(self.stop, (list, tuple)) or not all(isinstance(s, str) for s in self.stop):
+                raise ValueError(f"{self.name}: stop must be a string or a list of strings")
+        if self.stop_token_ids is not None and (
+            not isinstance(self.stop_token_ids, (list, tuple))
+            or any(type(i) is not int or i < 0 for i in self.stop_token_ids)
+        ):
+            raise ValueError(f"{self.name}: stop_token_ids must contain non-negative integers")
+        for field_name in ("skip_special_tokens", "no_stop_trim"):
+            value = getattr(self, field_name)
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(f"{self.name}: {field_name} must be a boolean, got {value!r}")
+
     @property
     def cache_key(self) -> tuple[Any, ...]:
         """Return a tuple uniquely identifying dataset config for caching."""

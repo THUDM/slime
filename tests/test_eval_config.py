@@ -114,3 +114,41 @@ def test_spec_fields_still_fall_back_to_args():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("n_samples_per_eval_prompt", 0),
+        ("n_samples_per_eval_prompt", True),
+        ("top_k", 0),
+        ("top_k", 1.5),
+        ("top_p", 0.0),
+        ("top_p", float("nan")),
+        ("repetition_penalty", 2.1),
+        ("min_new_tokens", -1),
+        ("max_response_len", -1),
+        ("stop", ["end", 42]),
+        ("stop_token_ids", [-1]),
+        ("stop_token_ids", [True]),
+        ("skip_special_tokens", "false"),
+        ("no_stop_trim", "false"),
+    ],
+)
+def test_reject_invalid_eval_sampling_field(field, value):
+    with pytest.raises(ValueError, match=f"aime.*{field}"):
+        build_eval_dataset_configs(_args(), [{"name": "aime", "path": "/d", field: value}], {})
+
+
+@pytest.mark.unit
+def test_eval_token_budget_checked_after_resolution():
+    dataset = {"name": "aime", "path": "/d", "max_response_len": 8}
+    with pytest.raises(ValueError, match="aime.*min_new_tokens.*max_response_len"):
+        build_eval_dataset_configs(_args(eval_min_new_tokens=9), [dataset], {})
+    (cfg,) = build_eval_dataset_configs(
+        _args(eval_min_new_tokens=9),
+        [dict(dataset, min_new_tokens=8, stop="end", top_k=-1, top_p=1, repetition_penalty=2)],
+        {"min_new_tokens": 10},
+    )
+    assert cfg.min_new_tokens == cfg.max_response_len == 8
