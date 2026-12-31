@@ -5,7 +5,6 @@ import logging
 import os
 import queue
 from argparse import Namespace
-from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -28,6 +27,23 @@ from ..hf_checkpoint_saver import _copy_hf_assets, _finalize_distributed_shards,
 from .update_weight_from_distributed import UpdateWeightFromDistributed
 
 logger = logging.getLogger(__name__)
+
+# Bound pinned staging to p95 tensor size in [1 MiB, 512 MiB] with a 4 GiB pool budget,
+# so rare oversized tensors (e.g. embed_tokens / lm_head) do not trigger power-of-2
+# host-allocator rounding across every slot.
+_MIN_PINNED_SLOT_BYTES = 1 << 20
+_MAX_PINNED_SLOT_BYTES = 512 << 20
+_PINNED_POOL_BUDGET_BYTES = 4 << 30
+
+
+def _choose_pinned_slot_bytes(sizes: Sequence[int]) -> int:
+    """Pick a power-of-2 pinned slot size in [1 MiB, 512 MiB] covering p95 tensors."""
+    positive = sorted(s for s in sizes if s > 0)
+    if not positive:
+        return 0
+    p95 = positive[min(len(positive) - 1, (len(positive) * 95 - 1) // 100)]
+    clamped = max(_MIN_PINNED_SLOT_BYTES, min(_MAX_PINNED_SLOT_BYTES, p95))
+    return 1 << (clamped - 1).bit_length()
 
 
 class UpdateWeightFromDiskDelta(UpdateWeightFromDistributed):
@@ -88,7 +104,10 @@ class UpdateWeightFromDiskDelta(UpdateWeightFromDistributed):
 
     @torch.no_grad()
     def update_weights(self) -> None:
-        if self._needs_full_sync:
+        # Mark full sync needed until publication and reload finish; any mid-sync
+        # failure (mkdir, partial snapshot update, or engine reload) then reseeds cleanly.
+        full, self._needs_full_sync = self._needs_full_sync, True
+        if full:
             # A failed update may have reached host-local checkpoints without
             # reaching GPU weights. Publish above every attempted disk version,
             # so pull() cannot mistake that stale local checkpoint for this one.
@@ -108,7 +127,7 @@ class UpdateWeightFromDiskDelta(UpdateWeightFromDistributed):
         self._version_dir = os.path.join(self.delta_dir, f"weight_v{self.weight_version:06d}")
         if self._is_pp_src_rank:
             os.makedirs(self._version_dir, exist_ok=True)
-        if self._needs_full_sync:
+        if full:
             self._publish_full()
         else:
             self._publish()
@@ -229,68 +248,157 @@ class UpdateWeightFromDiskDelta(UpdateWeightFromDistributed):
         self._checksums: dict[str, str] = {}  # changed tensor name -> new-state checksum
         self.changed_bytes = self.total_bytes = 0
 
-        # Pinned host-buffer pool: a pinned non_blocking GPU->CPU copy is far faster than .cpu().
-        max_bytes = max((int(v.nbytes) for v in snapshot.values()), default=0)
+        slot_bytes = _choose_pinned_slot_bytes([int(v.nbytes) for v in snapshot.values()])
         free_q: queue.Queue = queue.Queue()
-        use_pinned = True
-        try:
-            for _ in range(max(4, min(2 * NUM_WORKERS, (32 << 30) // max(max_bytes, 1)))):
-                free_q.put(torch.empty(max_bytes, dtype=torch.uint8, pin_memory=True))
-        except RuntimeError as e:  # low memlock limit
-            logger.warning("pinned host buffers unavailable (%s); using pageable .cpu()", e)
-            use_pinned = False
+        pinned_bufs: list[torch.Tensor] = []
+        if slot_bytes > 0:
+            num_bufs = min(
+                len(snapshot),
+                max(4, min(2 * NUM_WORKERS, _PINNED_POOL_BUDGET_BYTES // slot_bytes)),
+            )
+            try:
+                pinned_bufs = [torch.empty(slot_bytes, dtype=torch.uint8, pin_memory=True) for _ in range(num_bufs)]
+            except RuntimeError as e:  # low memlock limit or CPU-only runner
+                logger.warning("pinned host buffers unavailable (%s); using pageable .cpu()", e)
 
-        def diff_and_compress(name, buf, nbytes, pinned):
-            if pinned:  # copy out and free the pinned buffer before the heavy diff/compress
-                new = np.empty(nbytes, dtype=np.uint8)
-                np.copyto(new, buf.numpy()[:nbytes])
-                free_q.put(buf)
-            else:
-                new = buf
-            old = snapshot[name]
-            if self.delta_encoding == "xor":
-                diff = new ^ old
-                changed = int(np.count_nonzero(diff))
-            elif self.delta_encoding == "overwrite":
-                mask = new != old
-                changed = int(np.count_nonzero(mask))
-                diff = overwrite_encode(new, mask)
-            else:
-                raise ValueError(f"unknown delta encoding {self.delta_encoding!r}")
-            if not changed:
-                return name, new, None, None, 0
+        use_pinned = bool(pinned_bufs)
+        selected_accelerator = accelerator.initialize_accelerator() if use_pinned else None
+        use_async_d2h = (
+            selected_accelerator is not None
+            and selected_accelerator.supports("streams")
+            and selected_accelerator.supports("events")
+        )
+        device = accelerator.current_device() if use_async_d2h else None
+        d2h_stream = accelerator.new_stream() if use_async_d2h else None
+        for buf in pinned_bufs:
+            free_q.put((buf, accelerator.new_event() if use_async_d2h else None))
+
+        def diff_and_compress(name, payload, nbytes, pinned):
+            try:
+                if pinned:
+                    buf, ev = payload
+                    if ev is not None:
+                        ev.synchronize()
+                    view = buf.numpy()[:nbytes]
+                else:
+                    view = payload
+
+                old = snapshot[name]
+                if self.delta_encoding == "xor":
+                    diff = np.bitwise_xor(view, old)
+                    changed = int(np.count_nonzero(diff))
+                elif self.delta_encoding == "overwrite":
+                    mask = view != old
+                    changed = int(np.count_nonzero(mask))
+                    diff = overwrite_encode(view, mask) if changed else None
+                else:
+                    raise ValueError(f"unknown delta encoding {self.delta_encoding!r}")
+
+                if not changed:
+                    return name, None, None, None, 0
+
+                if pinned:
+                    np.copyto(old, view)
+                    target = old
+                    new_to_store = None
+                else:
+                    target = view
+                    new_to_store = view
+            finally:
+                if pinned:
+                    free_q.put(payload)
+
             compressed = np.frombuffer(zstandard.ZstdCompressor(level=1).compress(diff), dtype=np.uint8)
-            return name, new, compressed, checksum(self.checksum_algorithm, new), changed
+            return name, new_to_store, compressed, checksum(self.checksum_algorithm, target), changed
 
         def collect(fut):
-            name, new, compressed, digest, changed = fut.result()
-            snapshot[name] = new  # becomes the next sync's base
+            name, new_to_store, compressed, digest, changed = fut.result()
+            if new_to_store is not None:
+                snapshot[name] = new_to_store
             if changed:
                 self.changed_bytes += changed
                 self._delta[name] = compressed
                 self._checksums[name] = digest
 
-        pool = ThreadPoolExecutor(max_workers=NUM_WORKERS)
-        inflight: deque = deque()
+        completed: queue.SimpleQueue = queue.SimpleQueue()
+        inflight = 0
+
+        def acquire_slot():
+            nonlocal inflight
+            while True:
+                try:
+                    return free_q.get(timeout=0.01)
+                except queue.Empty:
+                    # Drain completed futures so worker/initializer failures raise instead of
+                    # deadlocking when pinned slot count < 2 * NUM_WORKERS.
+                    while not completed.empty():
+                        collect(completed.get_nowait())
+                        inflight -= 1
+                    if inflight == 0 and free_q.empty():
+                        raise RuntimeError("pinned buffer pool exhausted with no inflight delta tasks") from None
+
+        pool = ThreadPoolExecutor(
+            max_workers=NUM_WORKERS,
+            initializer=(lambda: accelerator.set_device(device)) if device is not None else None,
+        )
         try:
             for name, tensor in self._iter_hf_tensors():
                 flat = tensor.detach().contiguous().view(torch.uint8).reshape(-1)
                 nbytes = int(flat.numel())
-                if use_pinned and nbytes <= max_bytes:
-                    buf = free_q.get()  # blocks when all buffers are in flight -> backpressures the gather
-                    buf[:nbytes].copy_(flat, non_blocking=True)
-                    accelerator.current_stream().synchronize()
-                    payload, pinned = buf, True
+                self.total_bytes += nbytes
+                if nbytes == 0:
+                    payload, pinned = np.empty(0, dtype=np.uint8), False
+                elif flat.device.type == "cpu":
+                    # Copy CPU inputs so workers never race with or alias caller-owned weights.
+                    payload, pinned = flat.numpy().copy(), False
+                elif use_pinned and nbytes <= slot_bytes:
+                    item = acquire_slot()
+                    buf, ev = item
+                    if use_async_d2h:
+                        d2h_stream.wait_stream(accelerator.current_stream())
+                        with accelerator.stream(d2h_stream):
+                            buf[:nbytes].copy_(flat, non_blocking=True)
+                            ev.record(d2h_stream)
+                        flat.record_stream(d2h_stream)
+                    else:
+                        buf[:nbytes].copy_(flat, non_blocking=False)
+                    payload, pinned = item, True
+                elif use_pinned:
+                    # Stream tensors larger than one slot in chunks.
+                    payload = np.empty(nbytes, dtype=np.uint8)
+                    item = acquire_slot()
+                    buf, ev = item
+                    try:
+                        if use_async_d2h:
+                            d2h_stream.wait_stream(accelerator.current_stream())
+                        for off in range(0, nbytes, slot_bytes):
+                            end = min(off + slot_bytes, nbytes)
+                            chunk_len = end - off
+                            if use_async_d2h:
+                                with accelerator.stream(d2h_stream):
+                                    buf[:chunk_len].copy_(flat[off:end], non_blocking=True)
+                                    ev.record(d2h_stream)
+                                ev.synchronize()
+                            else:
+                                buf[:chunk_len].copy_(flat[off:end], non_blocking=False)
+                            np.copyto(payload[off:end], buf.numpy()[:chunk_len])
+                    finally:
+                        free_q.put(item)
+                    pinned = False
                 else:
                     payload, pinned = flat.cpu().numpy(), False
-                self.total_bytes += nbytes
-                inflight.append(pool.submit(diff_and_compress, name, payload, nbytes, pinned))
-                if len(inflight) >= 2 * NUM_WORKERS:
-                    collect(inflight.popleft())
-            while inflight:
-                collect(inflight.popleft())
+
+                pool.submit(diff_and_compress, name, payload, nbytes, pinned).add_done_callback(completed.put)
+                inflight += 1
+                if inflight >= 2 * NUM_WORKERS:
+                    collect(completed.get())
+                    inflight -= 1
+            for _ in range(inflight):
+                collect(completed.get())
         finally:
             pool.shutdown()
+            if d2h_stream is not None:
+                d2h_stream.synchronize()
 
     def _record_metrics(self) -> None:
         """All-reduce the byte counts and record changed-fraction / wire size; the actor drains
