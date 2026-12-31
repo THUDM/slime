@@ -165,15 +165,31 @@ def first_fit_pack(total_lengths, max_tokens_per_bin):
     """
     bins: list[list[int]] = []
     bin_sums: list[int] = []
+    # A complete block can be skipped only if even its lightest bin is too full.
+    # Scan the unfinished tail directly so small packs need no index.
+    block_size = 32
+    block_mins: list[int] = []
     for idx, length in enumerate(total_lengths):
-        for j in range(len(bins)):
+        start = 0
+        for minimum in block_mins:
+            if minimum + length <= max_tokens_per_bin:
+                break
+            start += block_size
+
+        for j in range(start, len(bins)):
             if bin_sums[j] + length <= max_tokens_per_bin:
                 bins[j].append(idx)
+                old_sum = bin_sums[j]
                 bin_sums[j] += length
+                block = start // block_size
+                if block < len(block_mins) and old_sum == block_mins[block]:
+                    block_mins[block] = min(bin_sums[start : start + block_size])
                 break
         else:
             bins.append([idx])
             bin_sums.append(length)
+            if len(bins) % block_size == 0:
+                block_mins.append(min(bin_sums[-block_size:]))
     return bins
 
 

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from slime.utils.dp_schedule import build_dp_schedule
-
+from slime.utils.seqlen_balancing import first_fit_pack
 
 NUM_GPUS = 0
 
@@ -188,6 +188,23 @@ def test_dynamic_uniform():
         total_lengths=total_lengths,
         max_per_bin=10,
     )
+
+
+@pytest.mark.unit
+def test_first_fit_preserves_bin_order_across_blocks():
+    # Each initial sample needs its own bin. Smaller samples revisit earlier
+    # blocks, including ties, an oversized sample and the unfinished tail.
+    lengths = [8, 7, 9, 11] * 25 + [3, 2, 1] * 40 + [0, 10, 1]
+    expected = []
+    for i, length in enumerate(lengths):
+        for group in expected:
+            if sum(lengths[j] for j in group) + length <= 10:
+                group.append(i)
+                break
+        else:
+            expected.append([i])
+
+    assert first_fit_pack(lengths, 10) == expected
 
 
 @pytest.mark.unit
