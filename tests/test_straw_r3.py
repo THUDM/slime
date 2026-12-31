@@ -217,5 +217,39 @@ def test_lazy_prefetch_reloads_between_forward_and_backward(monkeypatch, tmp_pat
     assert len(loads) == 2
 
 
+@pytest.mark.unit
+def test_r3_prefetch_advances_once_per_resident_microbatch(monkeypatch):
+    from slime.utils import routed_experts as routed_experts_module
+
+    monkeypatch.setattr(routed_experts_module.accelerator, "current_device", lambda: torch.device("cpu"))
+    prefetcher = RoutedExpertsMicrobatchPrefetcher(prefetch_microbatches=1)
+    sources = [RoutedExpertsMicrobatch([], [], consumer_count=2, prepare_kwargs={}) for _ in range(2)]
+    for source in sources:
+        monkeypatch.setattr(source, "_load_and_prepare", _routes)
+        prefetcher.add(source)
+
+    advances = []
+    advance = prefetcher.prefetch_after
+
+    def track(index):
+        advances.append(index)
+        advance(index)
+
+    monkeypatch.setattr(prefetcher, "prefetch_after", track)
+    try:
+        for release_stage in ("forward", "backward"):
+            prefetcher.begin_pass(release_stage)
+            for source in sources:
+                for layer in (3, 4):
+                    torch.testing.assert_close(source.layer_to_cuda(layer, "forward"), _routes()[:, layer].int())
+            if release_stage == "backward":
+                for source in sources:
+                    for layer in (4, 3):
+                        torch.testing.assert_close(source.layer_to_cuda(layer, "backward"), _routes()[:, layer].int())
+        assert advances == [0, 1, 0, 1]
+    finally:
+        prefetcher.close()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
