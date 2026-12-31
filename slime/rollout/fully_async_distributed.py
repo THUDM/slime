@@ -97,6 +97,7 @@ class RolloutScheduler:
 
     def _run(self):
         configurations = self.configurations
+        next_worker = 0
         try:
             while True:
                 with self.condition:
@@ -116,11 +117,18 @@ class RolloutScheduler:
                         self.controls[ref] = (i, desired)
                     # One outstanding result request per worker. These requests
                     # only consume results; workers refill their pools locally.
+                    # When training frees one prefetch slot at a time, always
+                    # starting at the same worker can starve the other queues.
                     waiting = set(self.pending.values())
-                    for i in self.running_workers - waiting:
+                    start = next_worker
+                    for offset in range(len(self.workers)):
                         if not self.paused and len(self.pending) + len(self.ready) >= self.demand + self.prefetch:
                             break
+                        i = (start + offset) % len(self.workers)
+                        if i not in self.running_workers or i in waiting:
+                            continue
                         self.pending[self.workers[i].next.remote()] = i
+                        next_worker = i + 1
                     refs = [*self.controls, *self.pending]
                     if not refs:
                         self.condition.notify_all()
