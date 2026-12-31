@@ -25,14 +25,17 @@ def _glm53_scaled_weights(checkpoint):
     return frozenset(name.removesuffix("_scale_inv") for name in weight_map if name.endswith(".weight_scale_inv"))
 
 
-def quantize_params_fp8(args, megatron_name, converted_named_params, quantization_config, transform_ue8m0=True):
+def quantize_params_fp8(
+    args, megatron_name, converted_named_params, quantization_config, transform_ue8m0=True, *, model_name=None
+):
     assert quantization_config["quant_method"] == "fp8"
     fmt = quantization_config.get("fmt", "e4m3")
     assert fmt == "e4m3", f"Unsupported FP8 format: {fmt}"
     assert quantization_config["activation_scheme"] == "dynamic"
     weight_block_size = quantization_config.get("weight_block_size", None)
     force_ue8m0_scale = getattr(args, "force_fp8_ue8m0_scale", False)
-    model = (getattr(args, "model_name", None) or "").lower().replace("_", "").replace("-", "")
+    # The actor can infer the name from the HF config without setting args.model_name.
+    model = (model_name or getattr(args, "model_name", None) or "").lower().replace("_", "").replace("-", "")
 
     if ("glm5next" in model or "glm53" in model) and weight_block_size is not None:
         # Q and KV can be emitted together. KDA also has o_proj, but keeps it in BF16.
