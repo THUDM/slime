@@ -130,8 +130,10 @@ class RolloutHealthMonitor:
             if self._stop_event.wait(self._check_interval):
                 break
 
-    def check_once(self) -> None:
+    def check_once(self, *, resident_only=False) -> None:
         """Check at the rollout boundary, regardless of interval or warmup grace."""
+        if resident_only and self._server_group.needs_offload:
+            return
         self._run_health_checks(force=True)
 
     def _run_health_checks(self, *, force=False) -> None:
