@@ -243,8 +243,10 @@ class RoutedExpertsMicrobatch:
             with self._lock:
                 self._cpu_tensor = tensor
                 self._future = None
-        if self.prefetcher is not None:
-            self.prefetcher.prefetch_after(self.index)
+            # All layer views share this buffer until release. Advance the
+            # lookahead window on materialization, not on each layer replay.
+            if self.prefetcher is not None:
+                self.prefetcher.prefetch_after(self.index)
         return tensor
 
     def layer_to_cuda(self, layer_id: int, stage: str) -> torch.Tensor:
