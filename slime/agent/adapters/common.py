@@ -90,6 +90,48 @@ def _render_token_ids(
     return list(ids)
 
 
+def _replayed_suffix(messages, tokenizer, tools, kwargs, depth, end_id):
+    """Encode from the terminating special token when it isolates the new text."""
+    if not getattr(tokenizer, "is_fast", False) or getattr(tokenizer, "split_special_tokens", False):
+        return None
+    # Options like truncation and padding apply to the complete prompt.
+    if kwargs.keys() - {"enable_thinking", "preserve_thinking"}:
+        return None
+    added = getattr(tokenizer, "added_tokens_decoder", {})
+    token = added.get(end_id)
+    if not token or not token.special or token.normalized or token.single_word or token.lstrip or token.rstrip:
+        return None
+
+    # An added token starting before the marker could consume part of it.
+    # Require its first character to occur only at added-token boundaries.
+    if not token.content or any(token.content[0] in other.content[1:] for other in added.values()):
+        return None
+
+    def render(history, generate):
+        return tokenizer.apply_chat_template(
+            history, tools=tools, tokenize=False, add_generation_prompt=generate, **kwargs
+        )
+
+    anchor = render(messages[:depth], False)
+    full = render(messages, True)
+    if not isinstance(anchor, str) or not isinstance(full, str) or not full.startswith(anchor):
+        return None
+    boundary = anchor.rstrip()
+    if not boundary.endswith(token.content):
+        return None
+
+    # Keep the marker in both encodings. Whitespace after it can merge with
+    # the next message, in which case the original token-prefix check must run.
+    start = len(boundary) - len(token.content)
+    tail = tokenizer.encode(anchor[start:], add_special_tokens=False)
+    extended = tokenizer.encode(full[start:], add_special_tokens=False)
+    if not tail or tail[0] != end_id or extended[: len(tail)] != tail:
+        return None
+    if tokenizer.decode(tail[1:], skip_special_tokens=False).strip():
+        return None
+    return extended[1:]
+
+
 def _session_prompt_ids(messages, tokenizer, *, tools, session: Session) -> list[int]:
     """Extend a replayed assistant message using its original model tokens.
 
@@ -100,7 +142,7 @@ def _session_prompt_ids(messages, tokenizer, *, tools, session: Session) -> list
     cannot prove that boundary, leave its normal rendering intact.
     """
     kwargs = session.apply_chat_template_kwargs
-    rendered = _render_token_ids(messages, tokenizer, tools=tools, apply_chat_template_kwargs=kwargs)
+    rendered = None
     special_ids = set(getattr(tokenizer, "all_special_ids", ()))
     for prefix in sorted(session.prompt_prefixes, key=lambda p: len(p.messages), reverse=True):
         turn = prefix.turn
@@ -124,6 +166,11 @@ def _session_prompt_ids(messages, tokenizer, *, tools, session: Session) -> list
             for other in session.prompt_prefixes
         ):
             continue
+        if rendered is None:
+            suffix = _replayed_suffix(messages, tokenizer, tools, kwargs, depth, turn.output_ids[-1])
+            if suffix is not None:
+                return turn.prompt_ids + turn.output_ids + suffix
+            rendered = _render_token_ids(messages, tokenizer, tools=tools, apply_chat_template_kwargs=kwargs)
         anchor = _render_token_ids(
             messages[:depth], tokenizer, tools=tools, add_generation_prompt=False, apply_chat_template_kwargs=kwargs
         )
@@ -133,6 +180,8 @@ def _session_prompt_ids(messages, tokenizer, *, tools, session: Session) -> list
         if end is None or tokenizer.decode(anchor[end + 1 :], skip_special_tokens=False).strip():
             continue
         return turn.prompt_ids + turn.output_ids + rendered[end + 1 :]
+    if rendered is None:
+        rendered = _render_token_ids(messages, tokenizer, tools=tools, apply_chat_template_kwargs=kwargs)
     return rendered
 
 
