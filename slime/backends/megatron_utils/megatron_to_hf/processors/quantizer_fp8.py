@@ -1,4 +1,7 @@
+import json
 import re
+from functools import lru_cache
+from pathlib import Path
 
 import torch
 
@@ -7,13 +10,60 @@ from slime.backends.megatron_utils.kernels.fp8_kernel import blockwise_cast_to_f
 from ...sglang import quant_weight_ue8m0, should_deepgemm_weight_requant_ue8m0, transform_scale_ue8m0
 
 
-def quantize_params_fp8(args, megatron_name, converted_named_params, quantization_config, transform_ue8m0=True):
+@lru_cache(maxsize=4)
+def _glm53_scaled_weights(checkpoint):
+    """Read the HF scale map once per local checkpoint in each worker."""
+    index = Path(checkpoint) / "model.safetensors.index.json"
+    if index.is_file():
+        with index.open(encoding="utf-8") as stream:
+            weight_map = json.load(stream)["weight_map"]
+    else:
+        # Single-file checkpoints may omit the index. Inspect headers without loading tensors.
+        from ...hf_to_megatron.common import SafetensorReader
+
+        weight_map = SafetensorReader(checkpoint).weight_map
+    return frozenset(name.removesuffix("_scale_inv") for name in weight_map if name.endswith(".weight_scale_inv"))
+
+
+def quantize_params_fp8(
+    args, megatron_name, converted_named_params, quantization_config, transform_ue8m0=True, *, model_name=None
+):
     assert quantization_config["quant_method"] == "fp8"
     fmt = quantization_config.get("fmt", "e4m3")
     assert fmt == "e4m3", f"Unsupported FP8 format: {fmt}"
     assert quantization_config["activation_scheme"] == "dynamic"
     weight_block_size = quantization_config.get("weight_block_size", None)
     force_ue8m0_scale = getattr(args, "force_fp8_ue8m0_scale", False)
+    # The actor can infer the name from the HF config without setting args.model_name.
+    model = (model_name or getattr(args, "model_name", None) or "").lower().replace("_", "").replace("-", "")
+
+    if ("glm5next" in model or "glm53" in model) and weight_block_size is not None:
+        # Q and KV can be emitted together. KDA also has o_proj, but keeps it in BF16.
+        projection = (
+            r"model\.language_model\.layers\.\d+\.self_attn\."
+            r"(?:q_a_proj|kv_a_proj_with_mqa|q_b_proj|o_proj)\.weight"
+        )
+        checkpoint = getattr(args, "hf_checkpoint", None)
+        if (
+            checkpoint
+            and converted_named_params
+            and all(re.fullmatch(projection, name) for name, _ in converted_named_params)
+        ):
+            scaled = _glm53_scaled_weights(str(checkpoint))
+            payload = []
+            for name, param in converted_named_params:
+                if name not in scaled:
+                    payload.append((name, param))
+                    continue
+                payload.extend(
+                    _quantize_param(
+                        name, param, weight_block_size, transform_ue8m0, force_ue8m0_scale=force_ue8m0_scale
+                    )
+                )
+            return payload
+
+        # Normalize the GLM wrapper for the existing dense and expert dispatch below.
+        megatron_name = re.sub(r"^module\.module\.language_model\.", "module.module.", megatron_name)
 
     decoder_layers_pattern = r"module\.module\.decoder\.layers\.(\d+)\.(.+)"
     match = re.match(decoder_layers_pattern, megatron_name)
