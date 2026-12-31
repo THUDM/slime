@@ -1,6 +1,7 @@
 import importlib.util
 import sys
 import types
+import weakref
 from pathlib import Path
 
 import pytest
@@ -178,6 +179,85 @@ def _load_update_weight_module(monkeypatch):
     assert spec.loader is not None
     spec.loader.exec_module(module)
     return module, dist_state
+
+
+@pytest.fixture
+def bucket_updater(monkeypatch):
+    module, _ = _load_update_weight_module(monkeypatch)
+    updater = module.UpdateWeightFromTensor.__new__(module.UpdateWeightFromTensor)
+    updater.args = types.SimpleNamespace(overlap_weight_update_buckets=True)
+    updater.use_distribute = False
+    updater.quantization_config = None
+    updater._expert_transfer_plan = []
+    monkeypatch.setattr(module.accelerator, "empty_cache", lambda: None, raising=False)
+    return updater, module
+
+
+@pytest.mark.parametrize("mode", ["serial", "overlap", "distributed", "quantized", "expert"])
+def test_colocated_bucket_preparation_order(monkeypatch, bucket_updater, mode):
+    updater, module = bucket_updater
+    if mode == "serial":
+        updater.args.overlap_weight_update_buckets = False
+    elif mode == "distributed":
+        updater.use_distribute = True
+    elif mode == "quantized":
+        updater.quantization_config = {}
+    elif mode == "expert":
+        updater._expert_transfer_plan = [object()]
+    events = []
+
+    def chunks():
+        for i in range(3):
+            events.append(f"prepare{i}")
+            yield [i] if i else []  # Empty local buckets must still participate in the gather.
+
+    def send(chunk):
+        i = chunk[0] if chunk else 0
+        events.append(f"post{i}")
+        return [i], object()
+
+    updater._send_hf_params = send
+    monkeypatch.setattr(module.ray, "get", lambda refs: events.append(f"wait{refs[0]}"), raising=False)
+    monkeypatch.setattr(module.accelerator, "ipc_collect", lambda: events.append("collect"))
+    updater._send_weight_chunks(iter(()))
+    assert not events
+    updater._send_weight_chunks(chunks())
+    if mode == "overlap":
+        assert events[:5] == ["prepare0", "post0", "prepare1", "wait0", "collect"]
+        assert events[5:9] == ["post1", "prepare2", "wait1", "collect"]
+        assert events[9:] == ["post2", "wait2", "collect"]
+    else:
+        assert events == [e for i in range(3) for e in (f"prepare{i}", f"post{i}", f"wait{i}", "collect")]
+
+
+@pytest.mark.parametrize("failure", ["prepare", "wait"])
+def test_colocated_overlap_drains_on_failure(monkeypatch, bucket_updater, failure):
+    updater, module = bucket_updater
+    events = []
+
+    def chunks():
+        yield [0]
+        events.append("prepare1")
+        if failure == "prepare":
+            raise RuntimeError("prepare failed")
+        yield [1]
+
+    def send(chunk):
+        events.append(f"post{chunk[0]}")
+        buffer = _FakeFlattenedTensorBucket(flattened_tensor=chunk)
+        return [weakref.ref(buffer)], buffer
+
+    def wait(refs):
+        assert refs[0]() is not None  # The sender still owns the IPC buffer.
+        events.append("wait0")
+        if failure == "wait":
+            raise RuntimeError("wait failed")
+
+    updater._send_hf_params = send
+    monkeypatch.setattr(module.ray, "get", wait, raising=False)
+    with pytest.raises(RuntimeError, match=f"{failure} failed"):
+        updater._send_weight_chunks(chunks())
+    assert events == ["post0", "prepare1", "wait0"]
 
 
 def test_empty_colocated_bucket_still_participates_in_gather(monkeypatch):

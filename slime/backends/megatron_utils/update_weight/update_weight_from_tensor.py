@@ -315,18 +315,11 @@ class UpdateWeightFromTensor:
         param_info_buckets = (
             self._non_expert_param_info_buckets if self._expert_transfer_plan else self._full_param_info_buckets
         )
-        for hf_named_tensors in self._hf_weight_iterator.get_hf_weight_chunks(
+        chunks = self._hf_weight_iterator.get_hf_weight_chunks(
             megatron_local_weights,
             param_info_buckets=param_info_buckets,
-        ):
-            refs, long_lived_tensors = self._send_hf_params(hf_named_tensors)
-            ray.get(refs)
-            # Free GPU tensors so the caching allocator can reuse the blocks,
-            # then release CUDA IPC cache entries whose consumers (sglang engines)
-            # have already closed their IPC handles.
-            del refs, long_lived_tensors, hf_named_tensors
-            accelerator.ipc_collect()
-            accelerator.empty_cache()
+        )
+        self._send_weight_chunks(chunks)
 
         if self._expert_transfer_plan:
             self._update_expert_weights(megatron_local_weights)
@@ -348,6 +341,29 @@ class UpdateWeightFromTensor:
                 )
             ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
         dist.barrier(group=get_gloo_group())
+
+    def _send_weight_chunks(self, chunks) -> None:
+        overlap = (
+            getattr(self.args, "overlap_weight_update_buckets", False)
+            and not self.use_distribute
+            and self.quantization_config is None
+            and not self._expert_transfer_plan
+        )
+        chunks = iter(chunks)
+        current = next(chunks, None)
+        while current is not None:
+            refs, long_lived_tensors = self._send_hf_params(current)
+            # Preparing the next bucket runs the Megatron collectives and HF
+            # conversion. Only post it once the engine finishes this bucket.
+            try:
+                following = next(chunks, None) if overlap else None
+            finally:
+                # Keep the IPC buffers alive even if preparation raises.
+                ray.get(refs)
+            del refs, long_lived_tensors, current
+            accelerator.ipc_collect()
+            accelerator.empty_cache()
+            current = following if overlap else next(chunks, None)
 
     def _send_hf_params(self, hf_named_tensors) -> tuple[list[ObjectRef], Any]:
         all_refs = []

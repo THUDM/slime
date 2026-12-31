@@ -601,6 +601,15 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--overlap-weight-update-buckets",
+                action="store_true",
+                help=(
+                    "Prepare one bucket ahead during colocated tensor weight updates. "
+                    "Requires GPU memory for an extra bucket. Distributed, quantized and "
+                    "expert-routed updates keep the serial schedule."
+                ),
+            )
+            parser.add_argument(
                 "--rollout-data-postprocess-path",
                 type=str,
                 default=None,
