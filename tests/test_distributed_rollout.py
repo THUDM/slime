@@ -787,6 +787,24 @@ def test_distributed_rollout_rejects_all_samples_hook_before_starting_workers():
         DistributedRollout(args, None)
 
 
+def test_scheduler_rotates_workers_when_prefetch_frees_one_slot(scheduler_factory):
+    scheduler, _, _ = scheduler_factory(1, [1, 1, 1])
+    scheduler.generate(0, prefetch=3)
+    owners = []
+    for rollout_id in range(1, 10):
+        # Model a slow consumer: every batch frees exactly one slot in a full window.
+        with scheduler.condition:
+            assert scheduler.condition.wait_for(
+                lambda: len(scheduler.running_workers) == 3 and len(scheduler.ready) == 3,
+                timeout=5,
+            )
+        result = scheduler.generate(rollout_id, prefetch=3)
+        owners.append(result.samples[0][0].metadata["worker"])
+
+    # The initial window can fill before all workers have started.
+    assert sorted(owners[3:]) == [0, 0, 1, 1, 2, 2]
+
+
 def test_async_scheduler_fast_worker_fills_batch_without_waiting_for_slow_worker(
     scheduler_factory,
 ):
