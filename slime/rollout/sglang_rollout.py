@@ -15,12 +15,7 @@ from tqdm import tqdm
 from slime.backends.sglang_utils.server_control import abort_servers_until_idle, get_live_router_workers
 from slime.data.transport import discard_rollout_group, publish_rollout_async
 from slime.observability.trace_utils import build_sglang_meta_trace_attrs, trace_function, trace_span
-from slime.rollout.base_types import (
-    RolloutFnEvalOutput,
-    RolloutFnTrainOutput,
-    finalize_rollout_groups,
-    iter_samples,
-)
+from slime.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput, finalize_rollout_groups, iter_samples
 from slime.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter, should_drop_dynamic_filter_output
 from slime.rollout.sample_hooks import apply_rollout_sample_hooks
 from slime.utils.async_utils import AsyncPacer, run
