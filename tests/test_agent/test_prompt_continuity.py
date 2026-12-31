@@ -77,6 +77,57 @@ def scripted_model_parser(monkeypatch):
     monkeypatch.setattr("slime.agent.adapters.common.parse_model_output", parse)
 
 
+def test_replayed_prompt_tokenizes_only_the_tail(tokenizer, monkeypatch):
+    session = Session()
+    history, first = completed_prefix(tokenizer, session, [{"role": "user", "content": "long prompt " * 400}])
+    history.append({"role": "tool", "content": "result <|im_end|> inside tool output"})
+    canonical = _render_token_ids(history, tokenizer, tools=None)
+    anchor = _render_token_ids(history[:-1], tokenizer, tools=None, add_generation_prompt=False)
+    end = max(i for i, token in enumerate(anchor) if token == first.output_ids[-1])
+    expected = first.prompt_ids + first.output_ids + canonical[end + 1 :]
+
+    render = tokenizer.apply_chat_template
+    calls = []
+
+    def record_render(*args, **kwargs):
+        calls.append(kwargs["tokenize"])
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(tokenizer, "apply_chat_template", record_render)
+    assert _session_prompt_ids(history, tokenizer, tools=None, session=session) == expected
+    assert calls and not any(calls)
+
+
+def test_replayed_prompt_falls_back_when_template_rewrites_history(tokenizer):
+    session = Session()
+    tokenizer.chat_template = "{{ messages|length }}" + tokenizer.chat_template
+    history, _ = completed_prefix(tokenizer, session, [{"role": "user", "content": "first"}])
+    history.append({"role": "tool", "content": "second"})
+    assert _session_prompt_ids(history, tokenizer, tools=None, session=session) == _render_token_ids(
+        history, tokenizer, tools=None
+    )
+
+
+def test_replayed_prompt_falls_back_for_overlapping_added_tokens(tokenizer):
+    tokenizer.add_tokens(["Reading.<|im_end|>"], special_tokens=True)
+    session = Session()
+    history, _ = completed_prefix(tokenizer, session, [{"role": "user", "content": "first"}])
+    history.append({"role": "tool", "content": "second"})
+    assert _session_prompt_ids(history, tokenizer, tools=None, session=session) == _render_token_ids(
+        history, tokenizer, tools=None
+    )
+
+
+def test_replayed_prompt_keeps_whole_prompt_truncation(tokenizer):
+    opts = {"truncation": True, "max_length": 6}
+    session = Session(apply_chat_template_kwargs=opts)
+    history, _ = completed_prefix(tokenizer, session, [{"role": "user", "content": "long prompt " * 50}])
+    history.append({"role": "tool", "content": "result"})
+    assert _session_prompt_ids(history, tokenizer, tools=None, session=session) == _render_token_ids(
+        history, tokenizer, tools=None, apply_chat_template_kwargs=opts
+    )
+
+
 def test_reasoning_and_noncanonical_whitespace_are_reused_before_sampling(tokenizer):
     session = Session()
     history, first = completed_prefix(tokenizer, session, [{"role": "user", "content": "Read the files."}])
