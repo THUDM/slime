@@ -15,14 +15,12 @@ SLIME_HOST_IP_ENV = "SLIME_HOST_IP"
 
 
 def find_available_port(base_port: int):
-    port = base_port + random.randint(100, 1000)
-    while True:
+    port = max(1, min(base_port + random.randint(100, 1000), 65535))
+    for _ in range(65535):
         if is_port_available(port):
             return port
-        if port < 60000:
-            port += 42
-        else:
-            port -= 43
+        port = port % 65535 + 1
+    raise RuntimeError("No available port found")
 
 
 def is_port_available(port):
