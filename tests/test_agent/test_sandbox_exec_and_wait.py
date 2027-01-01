@@ -250,9 +250,7 @@ def test_completion_poll_preserves_time_for_final_read_when_poll_is_slow(marker_
             return "7\n" if marker_clock.elapsed >= 1 else ""
 
     result = asyncio.run(
-        sandbox_mod._await_done_marker(
-            Sandbox(), "/tmp/.run.done", user="agent", time_budget_sec=5.2
-        )
+        sandbox_mod._await_done_marker(Sandbox(), "/tmp/.run.done", user="agent", time_budget_sec=5.2)
     )
 
     assert result == 7
