@@ -127,7 +127,11 @@ def save_tensors(args, model_name, state_dict, output_dir, chunk_size, vocab_siz
 
     if origin_hf_dir is not None:
         index_path = os.path.join(origin_hf_dir, "model.safetensors.index.json")
-        if os.path.isfile(index_path):
+        single_file_path = os.path.join(origin_hf_dir, "model.safetensors")
+        if os.path.isfile(single_file_path):
+            # Match Transformers' loading precedence if a stale sharded index remains.
+            shard_keys = {"model.safetensors": None}
+        elif os.path.isfile(index_path):
             # Use the authoritative index so leftover shards cannot shadow current weights.
             with open(index_path, encoding="utf-8") as index_file:
                 weight_map = json.load(index_file)["weight_map"]

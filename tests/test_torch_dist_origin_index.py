@@ -16,8 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("indexed", [False, True], ids=["unindexed", "indexed"])
-def test_serial_export_backfills_origin_weights(tmp_path, indexed):
+@pytest.mark.parametrize("origin_layout", ["unindexed", "indexed", "single_with_stale_index"])
+def test_serial_export_backfills_origin_weights(tmp_path, origin_layout):
     checkpoint = tmp_path / "checkpoint"
     trained = torch.tensor([1.0, 2.0])
     frozen = torch.tensor([3.0, 4.0])
@@ -27,7 +27,7 @@ def test_serial_export_backfills_origin_weights(tmp_path, indexed):
     origin = tmp_path / "origin"
     origin.mkdir()
     stale = torch.zeros_like(frozen)
-    if indexed:
+    if origin_layout == "indexed":
         save_file({"model.visual.weight": stale, "stale.weight": stale.clone()}, origin / "old.safetensors")
         save_file(
             {"model.norm.weight": stale, "model.visual.weight": frozen, "unlisted.weight": stale.clone()},
@@ -42,6 +42,12 @@ def test_serial_export_backfills_origin_weights(tmp_path, indexed):
                     }
                 }
             )
+        )
+    elif origin_layout == "single_with_stale_index":
+        save_file({"model.norm.weight": stale, "model.visual.weight": frozen}, origin / "model.safetensors")
+        save_file({"stale.weight": stale.clone()}, origin / "old.safetensors")
+        (origin / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"stale.weight": "old.safetensors"}})
         )
     else:
         save_file({"model.norm.weight": stale, "model.visual.weight": frozen}, origin / "model.safetensors")
