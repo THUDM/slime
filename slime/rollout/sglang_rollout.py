@@ -140,19 +140,19 @@ class GenerateState(metaclass=SingletonMeta):
         self.cancellable_tasks = set()
         self.active_server_generations = 0
 
-    def submit_generate_tasks(self, samples: list[list[Sample]]) -> None:
+    def submit_generate_tasks(self, samples: list[list[Sample]], *, on_done: Callable | None = None) -> None:
         for group in samples:
-            self.pendings.add(
-                asyncio.create_task(
-                    # submit a group of samples as a single task.
-                    generate_and_rm_group(
-                        self.args,
-                        group,
-                        sampling_params=self.sampling_params.copy(),
-                        evaluation=False,
-                    )
+            task = asyncio.create_task(
+                generate_and_rm_group(
+                    self.args,
+                    group,
+                    sampling_params=self.sampling_params.copy(),
+                    evaluation=False,
                 )
             )
+            self.pendings.add(task)
+            if on_done is not None:
+                task.add_done_callback(on_done)
         self.remaining_batch_size += len(samples)
 
 
@@ -527,6 +527,9 @@ async def generate_rollout_async(
     keep_all_samples = args.rollout_all_samples_process_path is not None
     do_print = True
     pbar = tqdm(total=target_data_size * args.n_samples_per_prompt, desc="Rollout generation")
+    # Subscribe once per group. Repeated FIRST_COMPLETED waits install and
+    # remove callbacks on every unfinished task for each wave of completions.
+    completed = asyncio.Queue()
     while len(data) < target_data_size:
         while state.remaining_batch_size < target_data_size:
             # get samples from the buffer and submit the generation requests.
@@ -534,10 +537,13 @@ async def generate_rollout_async(
                 samples = await reader.get_samples_async(args.over_sampling_batch_size)
             else:
                 samples = data_source(args.over_sampling_batch_size)
-            state.submit_generate_tasks(samples)
+            state.submit_generate_tasks(samples, on_done=completed.put_nowait)
 
-        # wait for the generation to finish
-        done, state.pendings = await asyncio.wait(state.pendings, return_when=asyncio.FIRST_COMPLETED)
+        # Process all ready groups together before deciding whether to refill.
+        done = {await completed.get()}
+        while not completed.empty():
+            done.add(completed.get_nowait())
+        state.pendings.difference_update(done)
         for task in done:
             group: list[Sample] = task.result()
 
@@ -585,7 +591,11 @@ async def generate_rollout_async(
         f"Finish rollout: {[str(sample.prompt) + sample.response]}, label: {str(sample.label)[:100]}, reward: {sample.reward}",
     )
 
-    # there are still some unfinished requests, abort them
+    # Abort owns any remaining tasks. Do not retain their results in the
+    # completion queue while waiting for the last generation to drain.
+    for task in state.pendings:
+        task.remove_done_callback(completed.put_nowait)
+    del completed
     aborted_samples = await abort(args, rollout_id)
 
     assert len(data) == args.rollout_batch_size, f"Got {len(data)} samples, expected {args.rollout_batch_size}"
