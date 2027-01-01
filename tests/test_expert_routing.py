@@ -8,6 +8,7 @@ from slime.backends.megatron_utils.update_weight.expert_routing import (
     _build_expert_transfer_plan,
     _expert_transfer_size,
     _ExpertParam,
+    _local_expert_transfer_plan,
 )
 from slime.utils.types import ParamInfo
 
@@ -74,6 +75,26 @@ def test_transfer_plan_splits_same_rank_experts_at_expert_boundaries():
     assert {(param.expert, param.info.name) for transfer in transfers for param in transfer.params} == {
         (param.expert, param.info.name) for param in params
     }
+
+
+def test_local_expert_plan_preserves_order_and_empty_batches():
+    # Three bundles share a source with room for only two at a time.
+    params = [
+        replace(
+            _param(expert=expert, projection=projection, source_rank=0, target_rank=targets[0], size=60),
+            target_ranks=targets,
+        )
+        for expert, targets in enumerate([(0, 2), (1, 3), (1, 3)])
+        for projection in (1, 2)
+    ]
+    plan = _build_expert_transfer_plan(params, buffer_size=240)
+    (first, second), (third,) = plan[0]
+
+    assert _local_expert_transfer_plan(plan, 0) == plan
+    assert _local_expert_transfer_plan(plan, 1) == [((second,), (third,))]
+    assert _local_expert_transfer_plan(plan, 2) == [((first,), ())]
+    assert _local_expert_transfer_plan(plan, 3) == [((second,), (third,))]
+    assert _local_expert_transfer_plan(plan, 4) == [((), ())]
 
 
 def test_transfer_plan_rejects_one_expert_larger_than_buffer():

@@ -198,14 +198,13 @@ class UpdateWeightFromTensor:
         megatron_local_weights: Mapping[str, torch.Tensor],
         staging_buffers: dict[tuple[torch.dtype, tuple[int, ...]], list[torch.Tensor]],
     ) -> list[tuple[str, torch.Tensor]]:
+        """Stage a rank-local batch, joining the shared fence even when the batch is empty."""
         local_params = []
         p2p_ops = []
         buffer_offsets: dict[tuple[torch.dtype, tuple[int, ...]], int] = defaultdict(int)
         for transfer in transfers:
             for expert_param in transfer.params:
                 info = expert_param.info
-                if self.rank != transfer.source_rank and self.rank not in transfer.target_ranks:
-                    continue
                 key = (info.dtype, tuple(info.shape))
                 pool = staging_buffers.setdefault(key, [])
                 offset = buffer_offsets[key]
