@@ -126,6 +126,54 @@ def test_rollout_takes_target_groups_and_leaves_surplus_queued(monkeypatch):
 
 
 @pytest.mark.unit
+def test_local_collector_stops_when_closed_without_a_full_batch(monkeypatch):
+    worker = _make_worker(monkeypatch)
+    monkeypatch.setattr(fa, "_get_worker", lambda args, data_buffer: worker)
+    args = SimpleNamespace(
+        rollout_batch_size=1, rollout_data_transport="object-store", rollout_sample_filter_path=None
+    )
+
+    async def collect():
+        # Close on the first yield after the consumer observes an empty queue.
+        asyncio.get_running_loop().call_soon(worker.close)
+        with pytest.raises(RuntimeError, match="closed"):
+            await asyncio.wait_for(fa._generate_rollout_async(args, 0, None), timeout=2)
+
+    asyncio.run(collect())
+
+
+@pytest.mark.unit
+def test_cancelled_local_wait_leaves_completed_group_for_next_collection(monkeypatch):
+    worker = _make_worker(monkeypatch)
+    monkeypatch.setattr(fa, "_get_worker", lambda args, data_buffer: worker)
+    args = SimpleNamespace(
+        rollout_batch_size=1, rollout_data_transport="object-store", rollout_sample_filter_path=None
+    )
+
+    async def collect():
+        loop = asyncio.get_running_loop()
+        waiting = asyncio.Event()
+        wait = worker.wait_for_output
+
+        def signal_wait():
+            loop.call_soon_threadsafe(waiting.set)
+            wait()
+
+        monkeypatch.setattr(worker, "wait_for_output", signal_wait)
+        task = asyncio.create_task(fa._generate_rollout_async(args, 0, None))
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        group = _make_group(7)
+        worker._make_done_cb(7, group)(SimpleNamespace(result=lambda: group))
+
+    # asyncio.run joins the executor, including any wait still in flight.
+    asyncio.run(collect())
+    assert [gid for gid, _ in worker.get_completed_groups()] == [7]
+
+
+@pytest.mark.unit
 def test_get_completed_groups_limit(monkeypatch):
     worker = _make_worker(monkeypatch)
     for gid in range(5):
