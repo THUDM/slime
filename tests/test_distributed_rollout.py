@@ -596,6 +596,93 @@ def test_legacy_reader_local_checkpoint_requires_explicit_migration(source_facto
         reader.load_state_dict(saved)
 
 
+async def _queue_refills(reader, sizes, *, cancel=None):
+    # Hold the reader busy until all refills are queued, independent of thread timing.
+    start = threading.Event()
+    reader._reader.submit(start.wait, 10)
+    try:
+        slots = [asyncio.create_task(reader.get_samples_async(n)) for n in sizes]
+        await asyncio.sleep(0)
+        if cancel is not None:
+            slot = slots.pop(cancel)
+            slot.cancel()
+            await asyncio.gather(slot, return_exceptions=True)
+        return slots
+    finally:
+        start.set()
+
+
+def test_concurrent_refills_share_acquires_and_preserve_order(source_factory):
+    counts = []
+
+    def take(reader, count):
+        counts.append(count)
+        return source_factory.controller.take(reader, count)
+
+    reader = source_factory("burst", take)
+
+    async def exercise():
+        slots = await _queue_refills(reader, [1] * 10, cancel=4)
+        results = await asyncio.gather(*slots)
+        assert [group[0].group_index for [group] in results] == list(range(9))
+        assert len(reader._leases) == 9
+
+    asyncio.run(exercise())
+    # One of the first eight requests was cancelled. The second batch may span pages.
+    assert counts[:2] == [7, 2]
+
+
+def test_concurrent_refills_deliver_short_page_before_later_failure(source_factory):
+    release = threading.Event()
+    counts = []
+
+    def take(reader, count):
+        counts.append(count)
+        if len(counts) == 1:
+            return source_factory.controller.take(reader, 1)
+        if not release.wait(10):
+            raise TimeoutError("first group was held behind later reads")
+        raise RuntimeError("acquire failed")
+
+    reader = source_factory("short-page", take)
+
+    async def exercise():
+        slots = await _queue_refills(reader, [1, 1, 1])
+        try:
+            [first] = await asyncio.wait_for(slots[0], timeout=5)
+            assert first[0].group_index == 0
+        finally:
+            release.set()
+        for slot in slots[1:]:
+            with pytest.raises(RuntimeError, match="acquire failed"):
+                await slot
+
+    asyncio.run(exercise())
+    assert counts == [3, 2]
+
+
+def test_concurrent_refills_respect_explicit_batches_and_drain(source_factory):
+    from straw.protocol import AcquireResult
+
+    counts = []
+
+    def take(reader, count):
+        counts.append(count)
+        if len(counts) > 2:
+            return AcquireResult("draining")
+        return source_factory.controller.take(reader, count)
+
+    reader = source_factory("drain", take)
+
+    async def exercise():
+        slots = await _queue_refills(reader, [1, 2, 1, 1])
+        results = await asyncio.gather(*slots)
+        assert [[group[0].group_index for group in groups] for groups in results] == [[0], [1, 2], [], []]
+
+    asyncio.run(exercise())
+    assert counts == [1, 2, 2]
+
+
 def test_slow_task_acquire_does_not_block_async_generation(source_factory):
     entered, release = threading.Event(), threading.Event()
 

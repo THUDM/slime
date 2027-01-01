@@ -17,7 +17,8 @@ import os
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -51,6 +52,7 @@ from slime.rollout.base_types import iter_samples
 from slime.utils.types import Sample
 
 logger = logging.getLogger(__name__)
+_MIN_REFILL_GROUPS = 8
 SNAPSHOT_ERRORS = (
     OSError,
     ValueError,
@@ -499,7 +501,7 @@ class RolloutQueueController:
                 source.dataset.shuffle(source.epoch_id)
             start = source.sample_group_index
             # Bounded refill, without unused index reservations held in readers.
-            count = min(max(count, 8), 64)
+            count = min(max(count, _MIN_REFILL_GROUPS), 64)
             groups = source.get_samples(count)
             group_ids = [next(iter_samples(group)).group_index for group in groups]
             task_ids = [f"prompt:{group_id}" for group_id in group_ids]
@@ -1014,6 +1016,7 @@ class QueueReader(DataSource):
         self._leases = {}
         self._closed = False
         self._lock = threading.RLock()
+        self._pending_reads = None
         self._reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="queue-input")
         self._stop = threading.Event()
         self._heartbeat_error = None
@@ -1054,19 +1057,21 @@ class QueueReader(DataSource):
         Within each stage it applies the stored scheduling key and FIFO order.
         Payloads are read directly from shared storage; RPC carries references.
         """
+        return list(self._read_groups(num_samples))
+
+    def _read_groups(self, num_samples):
         if num_samples < 0:
             raise ValueError("num_samples must be nonnegative")
         if self._closed:
             raise RuntimeError("Queue reader is closed")
         if self._heartbeat_error:
             raise RuntimeError("Queue lease heartbeat failed") from self._heartbeat_error
-        groups = []
-        while len(groups) < num_samples:
+        while num_samples > 0:
             if self._closed:
                 raise RuntimeError("Queue reader is closed")
             if self._heartbeat_error:
                 raise RuntimeError("Queue lease heartbeat failed") from self._heartbeat_error
-            page = ray.get(self.controller.take.remote(self.reader_id, min(num_samples - len(groups), 64)))
+            page = ray.get(self.controller.take.remote(self.reader_id, min(num_samples, 64)))
             if page.status in {"end_of_input", "draining"}:
                 break
             if not page.assignments:
@@ -1096,12 +1101,46 @@ class QueueReader(DataSource):
                         sample._queue_source_positions = assignment.task.metadata.get("source_positions", [])
                     with self._lock:
                         self._leases[lease.task_id] = lease
-                    groups.append(group)
-        return groups
+                    num_samples -= 1
+                    yield group
 
     async def get_samples_async(self, num_samples):
-        """Run blocking queue/file reads on the reader thread, keeping asyncio responsive."""
-        return await asyncio.get_running_loop().run_in_executor(self._reader, self.get_samples, num_samples)
+        """Share an acquire across single-slot refills already waiting for the reader."""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Queue reader is closed")
+            if num_samples != 1:
+                # Keep explicit batch reads in submission order.
+                self._pending_reads = None
+                request = self._reader.submit(self.get_samples, num_samples)
+            else:
+                request = Future()
+                # Bound the work before the first reply to the refill the
+                # controller already performs for a single empty-queue read.
+                if self._pending_reads is None or len(self._pending_reads) == _MIN_REFILL_GROUPS:
+                    batch = []
+                    self._reader.submit(self._read_singles, batch)
+                    self._pending_reads = batch
+                self._pending_reads.append(request)
+        return await asyncio.wrap_future(request)
+
+    def _read_singles(self, batch):
+        with self._lock:
+            if self._pending_reads is batch:
+                self._pending_reads = None
+        # Skip callers cancelled before dispatch. Return each group immediately:
+        # a short page may need a consumer to progress before the next acquire.
+        pending = deque(request for request in batch if request.set_running_or_notify_cancel())
+        batch.clear()  # Do not retain delivered groups while waiting for later pages.
+        try:
+            for group in self._read_groups(len(pending)):
+                pending.popleft().set_result([group])
+        except BaseException as error:
+            for request in pending:
+                request.set_exception(error)
+        else:
+            for request in pending:
+                request.set_result([])
 
     def add_samples(self, groups):
         """Persist returned groups and make them claimable by any reader.
