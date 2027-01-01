@@ -226,7 +226,7 @@ def is_correct_strict_box(pred: str, gt: str, pause_tokens_index: list[int] | No
     # Extract the relevant part of the prediction
     if pause_tokens_index is not None:
         assert len(pause_tokens_index) == 4
-        pred = pred[pause_tokens_index[-1] - 100 :]
+        pred = pred[max(0, pause_tokens_index[-1] - 100) :]
     else:
         pred = pred[-100:]
 
@@ -277,6 +277,10 @@ def compute_score(
         Reward score (1.0 for correct, -1.0 for incorrect)
     """
     # Limit solution length for efficiency
+    if strict_box_verify and pause_tokens_index is not None:
+        # Pause offsets refer to the original solution, not the retained suffix.
+        dropped = max(0, len(solution_str) - 300)
+        pause_tokens_index = [idx - dropped for idx in pause_tokens_index]
     solution_str = solution_str[-300:]  # The longest answer in MATH-500 has 159 characters
 
     # Verify the solution

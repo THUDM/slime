@@ -229,5 +229,24 @@ def test_compute_score_only_uses_last_300_chars():
     assert out["score"] == -1.0  # truncated away → not found
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("offset", [40, 500])
+def test_strict_box_pause_window_uses_original_offsets(offset):
+    # A pause near the start must not wrap around. A late pause is relative to the full solution.
+    solution = "x" * offset + r"\boxed{42}" + " " * 120
+    pauses = [1, 2, 3, offset]
+    result = compute_score(solution, "42", strict_box_verify=True, pause_tokens_index=pauses)
+    assert result == {"score": 1.0, "acc": True, "pred": "42"}
+
+
+@pytest.mark.unit
+def test_strict_box_pause_window_excludes_earlier_guess():
+    solution = "x" * 400 + r"\boxed{42}" + " " * 160
+    pauses = [1, 2, 3, 550]
+    result = compute_score(solution, "42", strict_box_verify=True, pause_tokens_index=pauses)
+    assert result["score"] == -1.0
+    assert pauses == [1, 2, 3, 550]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
