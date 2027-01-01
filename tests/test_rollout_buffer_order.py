@@ -46,6 +46,44 @@ def test_buffer_sort_is_opt_in_and_explicit_filter_takes_precedence(monkeypatch,
     assert source.buffer_filter is pop_first
 
 
+@pytest.mark.unit
+def test_staleness_order_reused_until_add_or_restore(monkeypatch):
+    import slime.data.data_source as module
+
+    args = SimpleNamespace(
+        prompt_data=None,
+        buffer_filter_path=None,
+        n_samples_per_prompt=1,
+        buffer_sort_by_staleness=True,
+        rollout_shuffle=False,
+    )
+    source = RolloutDataSourceWithBuffer(args)
+
+    def group(index, version):
+        return [Sample(index=index, weight_versions=[version])]
+
+    # Save an unordered buffer with the same size as the tail we will restore over.
+    source.add_samples([group(0, "default"), group(1, "2")])
+    saved = source.state_dict()
+    source.add_samples([group(2, "2"), group(3, "1")])
+    visits = []
+    original = module.iter_samples
+
+    def trace(group):
+        visits.append(group[0].index)
+        yield from original(group)
+
+    monkeypatch.setattr(module, "iter_samples", trace)
+    assert source.get_samples(1)[0][0].index == 3
+    assert source.get_samples(1)[0][0].index == 1
+    assert len(visits) == 4
+
+    source.add_samples([group(4, "-1"), group(5, "2")])
+    assert [g[0].index for g in source.get_samples(2)] == [4, 2]
+    source.load_state_dict(saved)
+    assert [g[0].index for g in source.get_samples(2)] == [1, 0]
+
+
 def test_data_source_reads_and_checkpoints_without_global_dataset_flag(monkeypatch, tmp_path):
     import slime.data.data_source as module
 

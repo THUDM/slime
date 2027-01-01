@@ -192,6 +192,7 @@ class RolloutDataSourceWithBuffer(RolloutDataSource):
     def __init__(self, args):
         super().__init__(args)
         self.buffer = []
+        self._ordered_buffer_size = 0
         if self.args.buffer_filter_path is None:
             self.buffer_filter = pop_oldest if getattr(args, "buffer_sort_by_staleness", False) else pop_first
         else:
@@ -211,12 +212,23 @@ class RolloutDataSourceWithBuffer(RolloutDataSource):
         samples += super().get_samples(num_samples=num_samples)
         return samples
 
+    def load_state_dict(self, state):
+        super().load_state_dict(state)
+        # A restored buffer can have the same size but a different order.
+        self._ordered_buffer_size = 0
+
     def _get_samples_from_buffer(self, num_samples: int) -> list[list[Sample]]:
         if len(self.buffer) == 0 or num_samples == 0:
             return []
 
-        samples = self.buffer_filter(self.args, None, self.buffer, num_samples)
-        return samples
+        if self.args.buffer_filter_path is None and self.buffer_filter is pop_oldest:
+            # Popping a prefix preserves the sorted tail. add_samples only
+            # appends, so a size change requires a fresh stable sort.
+            take = pop_first if len(self.buffer) == self._ordered_buffer_size else pop_oldest
+            samples = take(self.args, None, self.buffer, num_samples)
+            self._ordered_buffer_size = len(self.buffer)
+            return samples
+        return self.buffer_filter(self.args, None, self.buffer, num_samples)
 
     def add_samples(self, samples: list[list[Sample]]):
         """
