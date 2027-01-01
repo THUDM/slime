@@ -104,7 +104,8 @@ async def _await_done_marker(sb: Sandbox, done_file: str, *, user: str, time_bud
             return EXIT_TIME_BUDGET_EXCEEDED
         if (out or "").strip():
             return int(out.strip())
-        delay = 5 if remaining > 5 else min(1, time_budget_sec / 5)
+        fine_interval = min(1, time_budget_sec / 5)
+        delay = min(5, max(fine_interval, remaining - 5))
         await asyncio.sleep(min(delay, remaining))
     return EXIT_TIME_BUDGET_EXCEEDED
 

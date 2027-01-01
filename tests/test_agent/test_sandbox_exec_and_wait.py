@@ -243,6 +243,22 @@ def test_completion_marker_written_in_final_poll_interval(marker_clock, budget, 
     assert written_at <= marker_clock.elapsed < budget
 
 
+def test_completion_poll_preserves_time_for_final_read_when_poll_is_slow(marker_clock):
+    class Sandbox:
+        async def read_file(self, path, *, user):
+            marker_clock.elapsed += 0.15
+            return "7\n" if marker_clock.elapsed >= 1 else ""
+
+    result = asyncio.run(
+        sandbox_mod._await_done_marker(
+            Sandbox(), "/tmp/.run.done", user="agent", time_budget_sec=5.2
+        )
+    )
+
+    assert result == 7
+    assert marker_clock.elapsed < 5.2
+
+
 def test_marker_from_after_budget_is_not_accepted(marker_clock):
     class Sandbox:
         async def read_file(self, path, *, user):
