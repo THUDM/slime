@@ -250,6 +250,18 @@ def _build_expert_transfer_plan(
     return transfer_plan
 
 
+def _local_expert_transfer_plan(plan: Sequence[_ExpertTransferGroup], rank: int) -> list[_ExpertTransferGroup]:
+    """Filter only after global packing so all ranks keep the same batch boundaries."""
+    # Empty local batches still participate in the per-batch fences and IPC gather.
+    return [
+        tuple(
+            tuple(transfer for transfer in batch if rank == transfer.source_rank or rank in transfer.target_ranks)
+            for batch in group
+        )
+        for group in plan
+    ]
+
+
 def _expert_transfer_size(transfer: _ExpertTransfer) -> int:
     return sum(param.info.size for param in transfer.params)
 
@@ -365,7 +377,8 @@ def configure_expert_routing(
         _log_disabled_expert_routing(str(exc))
         return None, []
 
-    if dist.get_rank() == 0:
+    rank = dist.get_rank()
+    if rank == 0:
         logger.info(
             "Enabled rank-local expert update: Megatron PP=%d EP=%d, SGLang EP=%d, "
             "MoE-DP=%d, %d -> %d transfer groups (%d dense + %d expert, %d expert transfer batches)",
@@ -379,4 +392,4 @@ def configure_expert_routing(
             len(expert_transfer_plan),
             expert_transfer_batches,
         )
-    return dense_buckets, expert_transfer_plan
+    return dense_buckets, _local_expert_transfer_plan(expert_transfer_plan, rank)
