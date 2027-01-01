@@ -138,7 +138,9 @@ class AsyncRolloutWorker:
             self.output_queue.put(result)
 
     def close(self):
-        self.running = False
+        with self.condition:
+            self.running = False
+            self.condition.notify_all()
         if self.worker_thread is not None:
             self.worker_thread.join(timeout=35)
             if self.worker_thread.is_alive():
@@ -159,6 +161,19 @@ class AsyncRolloutWorker:
             except queue.Empty:
                 break
         return completed
+
+    def wait_for_output(self) -> None:
+        # Only wait here: a cancelled asyncio consumer cannot stop a thread
+        # that has already started, so a blocking get could lose a group.
+        with self.condition:
+            self.condition.wait_for(
+                lambda: not self.output_queue.empty() or self.error is not None or not self.running,
+                timeout=0.05,
+            )
+            if self.error is not None:
+                raise self.error
+            if not self.running and self.output_queue.empty():
+                raise RuntimeError("Fully-async rollout worker is closed")
 
     def queue_size(self) -> int:
         return self.output_queue.qsize()
@@ -271,6 +286,8 @@ class AsyncRolloutWorker:
                     logger.exception("fully-async: failed to requeue aborted group")
                 return
             self.output_queue.put((gid, result))
+            with self.condition:
+                self.condition.notify_all()
 
         return _cb
 
@@ -333,7 +350,7 @@ async def _generate_rollout_async(args, rollout_id: int, data_buffer) -> Rollout
             drop_reasons[reason] = drop_reasons.get(reason, 0) + 1
 
         if not drained:
-            await asyncio.sleep(0.05)
+            await asyncio.to_thread(worker.wait_for_output)
 
         now = time.time()
         if now - last_log > LOG_EVERY:
