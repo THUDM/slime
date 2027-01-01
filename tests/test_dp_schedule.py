@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from slime.utils.dp_schedule import build_dp_schedule
-
+from slime.utils.seqlen_balancing import karmarkar_karp
 
 NUM_GPUS = 0
 
@@ -164,6 +164,25 @@ def test_balance_data_distributes_by_flops():
         expected_global_sample_indices=range(8),
         total_lengths=total_lengths,
     )
+
+
+@pytest.mark.unit
+def test_dynamic_flops_preserves_microbatch_and_rank_order():
+    """Repeated lengths exercise tie breaks in both stages of scheduling."""
+    lengths = [9, 8, 7, 7, 6, 6, 3, 3, 2, 2, 1, 1]
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10, balance_by_flops=True, balance_data=True)
+    partitions, mbi, nmb, _ = build_dp_schedule(
+        args, make_tp(dp_size=2), lengths, global_batch_size=12, rollout_indices=list(range(12))
+    )
+
+    assert partitions == [[4, 7, 10, 2, 9, 5, 6], [0, 1, 11, 3, 8]]
+    assert mbi == [[[0, 1, 2], [3, 4], [5, 6]], [[0], [1, 2], [3, 4]]]
+    assert nmb == [3]
+
+
+@pytest.mark.unit
+def test_zero_work_is_not_an_empty_partition():
+    assert karmarkar_karp([0, 1, 0, 3, 4, 5, 6], 4, equal_size=False) == [[6], [5], [3, 1, 0], [4, 2]]
 
 
 @pytest.mark.unit

@@ -18,6 +18,10 @@ import heapq
 
 def karmarkar_karp(seqlen_list: list[int], k_partitions: int, equal_size: bool):
     # see: https://en.wikipedia.org/wiki/Largest_differencing_method
+    # Empty sets sort after every nonempty set for nonnegative workloads,
+    # including zero-weight items (ties use the item count).
+    implicit_empty = not equal_size and all(value >= 0 for value in seqlen_list)
+
     class Set:
 
         def __init__(self) -> None:
@@ -45,7 +49,7 @@ def karmarkar_karp(seqlen_list: list[int], k_partitions: int, equal_size: bool):
         def __init__(self, items: list[tuple[int, int]], k: int) -> None:
             self.k = k
             # sets should always be decreasing order
-            self.sets = [Set() for _ in range(k)]
+            self.sets = [Set() for _ in range(len(items) if implicit_empty else k)]
             assert len(items) in [1, k], f"{len(items)} not in [1, {k}]"
             for i, (idx, seqlen) in enumerate(items):
                 self.sets[i].add(idx=idx, val=seqlen)
@@ -58,16 +62,23 @@ def karmarkar_karp(seqlen_list: list[int], k_partitions: int, equal_size: bool):
                 for idx, _ in self.sets[i].items:
                     cur_partition.append(idx)
                 partitions.append(cur_partition)
+            partitions.extend([] for _ in range(self.k - len(partitions)))
             return partitions
 
         def merge(self, other):
-            for i in range(self.k):
+            # Pair heaviest with lightest as before. Only the overlapping
+            # suffixes need merging. The other state's heavy prefix pairs
+            # with our implicit empty sets and can move here unchanged.
+            for i in range(self.k - len(other.sets), len(self.sets)):
                 self.sets[i].merge(other.sets[self.k - 1 - i])
-            self.sets = sorted(self.sets, reverse=True)
+            if len(self.sets) < self.k:
+                self.sets.extend(other.sets[: self.k - len(self.sets)])
+            self.sets.sort(reverse=True)
 
         @property
         def spread(self) -> int:
-            return self.sets[0].sum - self.sets[-1].sum
+            lightest = self.sets[-1].sum if len(self.sets) == self.k else 0
+            return self.sets[0].sum - lightest
 
         def __lt__(self, other):
             # least heap, let the state with largest spread to be popped first,
