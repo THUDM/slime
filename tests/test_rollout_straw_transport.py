@@ -3,6 +3,7 @@ import pickle
 import subprocess
 import sys
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -380,23 +381,17 @@ def test_synchronous_rollout_stores_during_generation_and_preserves_legacy_hook(
     args.rollout_all_samples_process_path = "test.all_samples" if all_samples_hook else None
     saved = []
     hook_calls = []
-    state = SimpleNamespace(remaining_batch_size=0, pendings=set(), reset=lambda: None)
+    state = SimpleNamespace(args=args, sampling_params={}, remaining_batch_size=0, pendings=set(), reset=lambda: None)
 
     async def exercise():
         second = asyncio.Event()
         loop = asyncio.get_running_loop()
 
-        async def generate(index):
+        async def generate(args, index, **kwargs):
             if index == 1 and not all_samples_hook:
                 await second.wait()
                 assert saved[0].load()[0].index == 2
             return [Sample(index=index, prompt="p", response="r", reward=index)]
-
-        def submit(groups):
-            state.remaining_batch_size += len(groups)
-            state.pendings.update(
-                asyncio.create_task(generate(index)) for index in ((2, 0, 1) if dynamic_filter else (2, 1))
-            )
 
         def pack(group, *a, **kwargs):
             ref = pack_rollout_group(group, *a, **kwargs)
@@ -411,7 +406,8 @@ def test_synchronous_rollout_stores_during_generation_and_preserves_legacy_hook(
             hook_calls.append([group[0].index for group in samples])
             next(group[0] for group in samples if group[0].index == 1).reward = 42
 
-        state.submit_generate_tasks = submit
+        state.submit_generate_tasks = partial(sr.GenerateState.submit_generate_tasks, state)
+        monkeypatch.setattr(sr, "generate_and_rm_group", generate)
         monkeypatch.setattr(sr, "GenerateState", lambda args: state)
         from slime.data import transport as rollout_transport
 
@@ -422,7 +418,8 @@ def test_synchronous_rollout_stores_during_generation_and_preserves_legacy_hook(
             "load_function",
             lambda path: (lambda args, group: group[0].reward > 0) if path == "test.dynamic_filter" else hook,
         )
-        return await asyncio.wait_for(sr.generate_rollout_async(args, 0, lambda count: [None] * count), timeout=20)
+        indices = [2, 0, 1] if dynamic_filter else [2, 1]
+        return await asyncio.wait_for(sr.generate_rollout_async(args, 0, lambda count: indices), timeout=20)
 
     output, aborted = asyncio.run(exercise())
     assert isinstance(output.samples, DiskPayloadRef)
@@ -437,6 +434,44 @@ def test_synchronous_rollout_stores_during_generation_and_preserves_legacy_hook(
         assert output.metrics["rollout/raw_reward_before_filters"] == 1.0
     else:
         assert "rollout/raw_reward_before_filters" not in output.metrics
+
+
+def test_group_completion_refills_and_leaves_surplus_for_abort(args, monkeypatch):
+    import asyncio
+
+    from slime.rollout import sglang_rollout as sr
+
+    args.rollout_batch_size = args.over_sampling_batch_size = 2
+    args.n_samples_per_prompt = 1
+    args.dynamic_sampling_filter_path = "test.keep"
+    args.reward_key = None
+    args.rollout_all_samples_process_path = None
+    args.rollout_data_transport = "object-store"
+    state = SimpleNamespace(args=args, sampling_params={}, remaining_batch_size=0, pendings=set(), reset=lambda: None)
+    state.submit_generate_tasks = partial(sr.GenerateState.submit_generate_tasks, state)
+    monkeypatch.setattr(sr, "GenerateState", lambda args: state)
+    monkeypatch.setattr(sr, "load_function", lambda path: lambda args, group: group[0].reward > 0)
+
+    async def exercise():
+        batches = iter(([0, 1], [2, 3]))
+        release = asyncio.Event()
+
+        async def generate(args, index, **kwargs):
+            if index == 3:
+                await release.wait()
+            return [Sample(index=index, prompt="p", response="r", reward=index)]
+
+        async def abort(*args):
+            release.set()
+            return await asyncio.gather(*state.pendings)
+
+        monkeypatch.setattr(sr, "generate_and_rm_group", generate)
+        monkeypatch.setattr(sr, "abort", abort)
+        return await asyncio.wait_for(sr.generate_rollout_async(args, 0, lambda count: next(batches)), timeout=5)
+
+    output, surplus = asyncio.run(exercise())
+    assert [group[0].index for group in output.samples] == [1, 2]
+    assert [group[0].index for group in surplus] == [3]
 
 
 @pytest.mark.parametrize("form", ["raw", "wrapped", "stored", "accepted"])
