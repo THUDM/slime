@@ -205,6 +205,12 @@ class DataIterator:
         self.micro_batch_indices = micro_batch_indices
         self.offset = 0
 
+    def peek(self, key: str, num_microbatches: int) -> list:
+        """Read a field across the next microbatches without advancing this iterator."""
+        schedule = self.micro_batch_indices[self.offset : self.offset + num_microbatches]
+        values = self.rollout_data[key]
+        return [values[i] for indices in schedule for i in indices]
+
     def get_next(self, keys: Sequence[str]) -> dict[str, list[object] | None]:
         """Return the next micro-batch for the requested keys.
 
