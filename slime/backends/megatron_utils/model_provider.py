@@ -253,6 +253,7 @@ def _get_model_provider_func(
             "rotary_percent": args.rotary_percent,
             "rotary_base": args.rotary_base,
             "rope_scaling": args.use_rope_scaling,
+            "rope_scaling_factor": args.rope_scaling_factor,
         }
 
         if vp_stage is not None:
