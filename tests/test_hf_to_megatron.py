@@ -30,6 +30,7 @@ from slime.backends.megatron_utils.hf_to_megatron.qwen import (
     qwen_hf_tensor,
     qwen_moe_hf_tensor,
 )
+from slime.backends.megatron_utils.hf_to_megatron.qwen3_5 import qwen3_5_hf_tensor
 from slime.backends.megatron_utils.hf_to_megatron.qwen3_next import qwen3_next_hf_tensor
 from slime.backends.megatron_utils.megatron_to_hf import _convert_to_hf_core, convert_to_hf
 from slime.backends.megatron_utils.megatron_to_hf.deepseekv3 import convert_deepseekv3_to_hf
@@ -39,6 +40,7 @@ from slime.backends.megatron_utils.megatron_to_hf.glm5_next import convert_glm5_
 from slime.backends.megatron_utils.megatron_to_hf.mimo import convert_mimo_to_hf
 from slime.backends.megatron_utils.megatron_to_hf.minimax_m2 import convert_minimax_m2_to_hf
 from slime.backends.megatron_utils.megatron_to_hf.qwen2 import convert_qwen2_to_hf
+from slime.backends.megatron_utils.megatron_to_hf.qwen3_5 import convert_qwen3_5_to_hf
 from slime.backends.megatron_utils.megatron_to_hf.qwen3_next import convert_qwen3_next_to_hf
 from slime.backends.megatron_utils.megatron_to_hf.qwen3moe import convert_qwen3moe_to_hf
 
@@ -194,6 +196,20 @@ _EXPORT_ARGS = types.SimpleNamespace(
             "module.module.decoder.layers.0.self_attention.linear_qkv.weight",
             (24, 8),
         ),
+        (
+            qwen3_next_hf_tensor,
+            convert_qwen3_next_to_hf,
+            "qwen3_next",
+            "module.module.decoder.layers.0.self_attention.linear_qkv.bias",
+            (24,),
+        ),
+        (
+            qwen3_5_hf_tensor,
+            convert_qwen3_5_to_hf,
+            "qwen3_5",
+            "module.module.decoder.layers.0.self_attention.linear_qkv.bias",
+            (24,),
+        ),
     ],
 )
 def test_hf_and_megatron_mappings_round_trip(loader, exporter, model_type, name, shape):
@@ -212,6 +228,122 @@ def test_hf_and_megatron_mappings_round_trip(loader, exporter, model_type, name,
     loaded = loader(name, Reader(**hf_tensors), config)
 
     assert torch.equal(loaded, parameter)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("model_type", "loader", "exporter", "mcore_name", "hf_prefix"),
+    [
+        (
+            "qwen3_next",
+            qwen3_next_hf_tensor,
+            convert_qwen3_next_to_hf,
+            "module.module.decoder.layers.0.self_attention.linear_qkv.bias",
+            "model.layers.0",
+        ),
+        (
+            "qwen3_next",
+            qwen3_next_hf_tensor,
+            convert_qwen3_next_to_hf,
+            "module.module.mtp.layers.1.transformer_layer.self_attention.linear_qkv.bias",
+            "mtp.layers.1",
+        ),
+        (
+            "qwen3_5",
+            qwen3_5_hf_tensor,
+            convert_qwen3_5_to_hf,
+            "module.module.decoder.layers.0.self_attention.linear_qkv.bias",
+            "model.language_model.layers.0",
+        ),
+        (
+            "qwen3_5",
+            qwen3_5_hf_tensor,
+            convert_qwen3_5_to_hf,
+            "module.module.language_model.decoder.layers.0.self_attention.linear_qkv.bias",
+            "model.language_model.layers.0",
+        ),
+        (
+            "qwen3_5",
+            qwen3_5_hf_tensor,
+            convert_qwen3_5_to_hf,
+            "module.module.mtp.layers.1.transformer_layer.self_attention.linear_qkv.bias",
+            "mtp.layers.1",
+        ),
+        (
+            "qwen3_5",
+            qwen3_5_hf_tensor,
+            convert_qwen3_5_to_hf,
+            "module.module.language_model.mtp.layers.1.transformer_layer.self_attention.linear_qkv.bias",
+            "mtp.layers.1",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("num_attention_heads", "num_query_groups", "head_dim", "hidden_size", "kv_channels"),
+    [
+        (4, 2, 2, 8, None),  # GQA with kv_channels=None fallback
+        (8, 2, 3, 16, 3),  # GQA with explicit head_dim != hidden_size // num_attention_heads
+        (2, 2, 4, 8, 4),  # MHA (value_num_per_group=1)
+        (4, 1, 2, 8, 2),  # MQA (num_query_groups=1)
+    ],
+)
+def test_qwen3_gated_qkv_bias_round_trip(
+    model_type,
+    loader,
+    exporter,
+    mcore_name,
+    hf_prefix,
+    num_attention_heads,
+    num_query_groups,
+    head_dim,
+    hidden_size,
+    kv_channels,
+):
+    q_bias = torch.arange(2 * num_attention_heads * head_dim, dtype=torch.bfloat16)
+    k_bias = torch.arange(num_query_groups * head_dim, dtype=torch.bfloat16) + 1000
+    v_bias = torch.arange(num_query_groups * head_dim, dtype=torch.bfloat16) + 2000
+    expected_hf = {
+        f"{hf_prefix}.self_attn.q_proj.bias": q_bias,
+        f"{hf_prefix}.self_attn.k_proj.bias": k_bias,
+        f"{hf_prefix}.self_attn.v_proj.bias": v_bias,
+    }
+    config = types.SimpleNamespace(
+        model_type=model_type,
+        hidden_size=hidden_size,
+        num_attention_heads=num_attention_heads,
+        num_key_value_heads=num_query_groups,
+        head_dim=head_dim,
+        num_hidden_layers=2,
+        tie_word_embeddings=False,
+    )
+    export_args = types.SimpleNamespace(
+        kv_channels=kv_channels,
+        hidden_size=hidden_size,
+        num_attention_heads=num_attention_heads,
+        num_query_groups=num_query_groups,
+        num_layers=2,
+        q_lora_rank=None,
+        vocab_size=1024,
+    )
+
+    mcore_bias = loader(mcore_name, Reader(**expected_hf), config)
+    # Exercise a strided non-contiguous input to verify outputs stay contiguous for NCCL broadcast.
+    strided_bias = torch.stack([mcore_bias, torch.zeros_like(mcore_bias)], dim=1)[:, 0]
+    exported = dict(exporter(export_args, mcore_name, strided_bias))
+
+    assert exported.keys() == expected_hf.keys()
+    for key, expected in expected_hf.items():
+        assert exported[key].is_contiguous()
+        assert exported[key].dtype == expected.dtype
+        assert torch.equal(exported[key], expected), key
+
+    # Also verify full convert_to_hf entrypoint normalizes live mtp_model_layer names.
+    if ".transformer_layer." in mcore_name:
+        live_mtp_name = mcore_name.replace(".transformer_layer.", ".mtp_model_layer.")
+        via_entry = dict(convert_to_hf(export_args, model_type, live_mtp_name, mcore_bias))
+        assert via_entry.keys() == expected_hf.keys()
+        for key, expected in expected_hf.items():
+            assert torch.equal(via_entry[key], expected), key
 
 
 @pytest.mark.unit
