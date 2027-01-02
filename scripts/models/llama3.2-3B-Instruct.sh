@@ -15,5 +15,5 @@ MODEL_ARGS=(
    --vocab-size 128256
    --kv-channels 128
    --use-rope-scaling
-   --rotary-scaling-factor 32.0
+   --rope-scaling-factor 32.0
 )

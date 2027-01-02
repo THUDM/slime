@@ -184,6 +184,7 @@ def test_provider_supports_old_and_new_te_spec_signatures(monkeypatch, legacy_sp
         rotary_percent=1.0,
         rotary_base=10000,
         use_rope_scaling=False,
+        rope_scaling_factor=8.0,
         mtp_num_layers=None,
     )
     model = module._get_model_provider_func(args)()
