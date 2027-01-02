@@ -44,10 +44,18 @@ def pack_to_int32(
     if num_bits < 1:
         raise ValueError(f"num_bits must be at least 1, got {num_bits}")
 
-    # Convert to unsigned range for packing, matching quantization offset
+    if packed_dim not in (0, 1):
+        raise ValueError(f"packed_dim must be 0 or 1, got {packed_dim}")
+
+    # Widen to int32 and clamp before offsetting so out-of-range lanes neither wrap
+    # in int8/int32 nor carry into neighboring bit lanes.
+    max_unsigned = (1 << num_bits) - 1
+    value = value.to(torch.int32)
     if sym:
         offset = 1 << (num_bits - 1)
-        value = (value + offset).to(torch.uint8)
+        value = torch.clamp(value, -offset, max_unsigned - offset) + offset
+    else:
+        value = torch.clamp(value, 0, max_unsigned)
     device = value.device
 
     pack_factor = 32 // num_bits
@@ -64,13 +72,13 @@ def pack_to_int32(
 
     num_groups = padded_cols // pack_factor
 
-    # Use int32 here
-    reshaped = value.view(rows, num_groups, pack_factor).to(torch.int32)
+    # Use reshape rather than view because packed_dim=0 transposes without padding when pad_len == 0.
+    reshaped = value.reshape(rows, num_groups, pack_factor)
     bit_shifts = torch.arange(pack_factor, device=device, dtype=torch.int32) * num_bits
     packed = (reshaped << bit_shifts).sum(dim=2, dtype=torch.int32)
 
     if packed_dim == 0:
-        packed = packed.transpose(0, 1)
+        packed = packed.transpose(0, 1).contiguous()
 
     return packed
 
@@ -97,7 +105,6 @@ def quantize(
 ):
     group_size = x.shape[-1] // scale.shape[-1]
     output_dtype = dtype
-    output = torch.zeros_like(x).to(output_dtype)
 
     reshaped_dims = (
         math.ceil(x.shape[-1] / group_size),
@@ -105,11 +112,14 @@ def quantize(
     )
     x = x.unflatten(-1, reshaped_dims)
 
-    scaled = x / scale.unsqueeze(-1)
+    # Guard zero-scale groups (e.g. padding rows or unused experts) so 0 / 0 does not produce NaN.
+    scale_expanded = scale.unsqueeze(-1)
+    is_zero_scale = scale_expanded == 0
+    safe_scale = torch.where(is_zero_scale, torch.ones_like(scale_expanded), scale_expanded)
+    scaled = torch.where(is_zero_scale, 0, x / safe_scale)
 
     if zero_point is not None:
-        zero_point = zero_point.unsqueeze(-1)
-        scaled += zero_point.to(x.dtype)
+        scaled += zero_point.unsqueeze(-1).to(scaled.dtype)
 
     # clamp and round
     output = round_to_quantized_type_dtype(tensor=scaled, dtype=dtype)
@@ -166,9 +176,25 @@ class ConversionResult:
                 self.param_count += len(v)
 
 
+def _is_ignored_param(name, ignore_rules):
+    """Match compressed-tensors ignore rules on exact names, module-dot boundaries, or regexes."""
+    module_name = name.removesuffix(".weight")
+    for rule in ignore_rules:
+        if rule.startswith("re:"):
+            pattern = rule[3:]
+            if pattern and (re.match(pattern, name) or re.match(pattern, module_name)):
+                return True
+        else:
+            prefix = rule.rstrip(".")
+            if prefix and (name == rule or module_name == prefix or name.startswith(f"{prefix}.")):
+                return True
+    return False
+
+
 def process_file(input_path, output_path, filename, group_size, is_symmetric, ignore_rules, result_collector):
 
     print(f"Processing {filename}, memory usage: {accelerator.memory_allocated()}")
+    ignore_rules = ignore_rules or []
     weights = {}
     q_weights = {}
 
@@ -179,23 +205,20 @@ def process_file(input_path, output_path, filename, group_size, is_symmetric, ig
             weights[k] = f.get_tensor(k)
 
     for name, weight in weights.items():
-        is_ignored = any(
-            (r.startswith("re:") and re.match(r[3:], name)) or r == name or name.startswith(r) for r in ignore_rules
-        )
-
-        if is_ignored or not name.endswith(".weight") or weight.dim() < 2:
+        if _is_ignored_param(name, ignore_rules) or not name.endswith(".weight") or weight.dim() < 2:
             print(f"Ignoring {name}, memory usage: {accelerator.memory_allocated()}")
             q_weights[name] = weight
             continue
 
         print(f"Packing {name}, memory usage: {accelerator.memory_allocated()}")
         qw, s, zp = pack_layer(weight, group_size, is_symmetric)
-        qweight_name = name.replace(".weight", ".weight_packed")
-        scale_name = name.replace(".weight", ".weight_scale")
-        weight_shape = torch.tensor(weight.shape, dtype=torch.int32, device=accelerator.device())
-        weight_shape_name = name.replace(".weight", ".weight_shape")
+        base_name = name.removesuffix(".weight")
+        qweight_name = f"{base_name}.weight_packed"
+        scale_name = f"{base_name}.weight_scale"
+        weight_shape = torch.tensor(weight.shape, dtype=torch.int32, device=weight.device)
+        weight_shape_name = f"{base_name}.weight_shape"
         if zp is not None:
-            zp_name = name.replace(".weight", ".weight_zero_point")
+            zp_name = f"{base_name}.weight_zero_point"
             q_weights[zp_name] = zp
         q_weights[qweight_name] = qw
         q_weights[scale_name] = s
