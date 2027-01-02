@@ -180,21 +180,12 @@ class AsyncRolloutWorker:
         max_concurrent = self.concurrency
         gid_counter = 0
 
+        refill = asyncio.Event()
         while self.running:
             try:
-                # Reap done tasks
-                if active_tasks:
-                    done = {t for t in active_tasks if t.done()}
-                    for t in done:
-                        try:
-                            t.result()  # results already handled in callback
-                        except Exception as e:  # noqa: BLE001
-                            logger.warning("fully-async task crashed: %r", e)
-                    active_tasks -= done
-                    if done:
-                        # Done callbacks requeue ABORTED groups. Let them run
-                        # before asking the data source for replacement work.
-                        await asyncio.sleep(0)
+                refill.clear()
+                if self.error is not None:
+                    raise self.error
 
                 # Top up. The qsize gate is the queue's backpressure: once a
                 # full pool of completed groups is waiting, stop pulling new
@@ -219,16 +210,23 @@ class AsyncRolloutWorker:
                                 evaluation=False,
                             )
                         )
-                        task.add_done_callback(self._make_done_cb(gid, group))
                         active_tasks.add(task)
+                        task.add_done_callback(self._make_done_cb(gid, group, refill=refill))
+                        task.add_done_callback(active_tasks.discard)
 
                 with self.condition:
                     self.active = len(active_tasks)
                     self.admission_paused = self.paused
                     self.condition.notify_all()
-                if self.error is not None:
-                    raise self.error
-                await asyncio.sleep(self.poll_interval)
+                # Completions wake this loop directly. Keep the timer for control
+                # changes, queue drains and data sources without notifications.
+                if active_tasks:
+                    try:
+                        await asyncio.wait_for(refill.wait(), timeout=self.poll_interval)
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(self.poll_interval)
             except Exception as e:  # noqa: BLE001
                 self.error = e
                 raise
@@ -243,7 +241,7 @@ class AsyncRolloutWorker:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _make_done_cb(self, gid: int, input_group: list[Sample]):
+    def _make_done_cb(self, gid: int, input_group: list[Sample], *, refill: asyncio.Event | None = None):
         # Interrupted segments cannot reopen their closed agent sessions.
         # Save their inputs before generation mutates them; completed siblings
         # will retain their results when the group is retried.
@@ -270,6 +268,10 @@ class AsyncRolloutWorker:
                 except Exception:  # noqa: BLE001
                     logger.exception("fully-async: failed to requeue aborted group")
                 return
+            # Only successful groups trigger an immediate refill. A source that
+            # returns aborted work repeatedly must not spin on retries.
+            if refill is not None:
+                refill.set()
             self.output_queue.put((gid, result))
 
         return _cb
