@@ -31,6 +31,7 @@ except ImportError:
 from slime.observability import logging_utils, train_metric_utils
 from slime.utils import accelerator
 from slime.utils.memory_utils import clear_memory
+from slime.utils.triage import TriageConfig, compute_triage_step_metadata
 
 from .arguments import use_gloo_process_groups
 from .checkpoint import load_checkpoint, save_checkpoint
@@ -582,6 +583,24 @@ def train_one_step(
         custom_before_train_step_hook = load_function(args.custom_megatron_before_train_step_hook_path)
         custom_before_train_step_hook(args, rollout_id, step_id, model, optimizer, opt_param_scheduler)
 
+    triage_step_metadata = None
+    if (
+        getattr(args, "use_triage", False)
+        and args.loss_type == "policy_loss"
+        and mpu.is_pipeline_last_stage(ignore_virtual=True)
+    ):
+        # VPP stages share the same schedule and full response masks.
+        loss_masks = data_iterator[0].peek("loss_masks", num_microbatches)
+        triage_step_metadata = compute_triage_step_metadata(
+            loss_masks,
+            TriageConfig.from_args(args),
+            calculate_per_token_loss=args.calculate_per_token_loss,
+            step_global_batch_size=step_global_batch_size,
+            dp_group=mpu.get_data_parallel_group(with_context_parallel=False),
+            dp_size=mpu.get_data_parallel_world_size(with_context_parallel=False),
+            device=loss_masks[0].device if loss_masks else accelerator.current_device(),
+        )
+
     def forward_step(data_iterator: DataIterator, model: GPTModel, return_schedule_plan: bool = False) -> tuple[
         torch.Tensor,
         Callable[[torch.Tensor], tuple[torch.Tensor, int, dict[str, torch.Tensor | list[str]]]],
@@ -666,6 +685,8 @@ def train_one_step(
         if os.environ.get("ENABLE_ROUTING_REPLAY", "0") == "1":
             os.environ["ROUTING_REPLAY_STAGE"] = old_stage
 
+        if triage_step_metadata:
+            batch.update(triage_step_metadata)
         return output_tensor, partial(loss_function, args, batch, num_microbatches, step_global_batch_size)
 
     # Forward pass.

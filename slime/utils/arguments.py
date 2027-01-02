@@ -942,6 +942,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             return parser
 
         def add_algo_arguments(parser):
+            from slime.utils.triage import TRIAGE_ARG_HELP, TriageConfig
+
             parser.add_argument(
                 "--pg-loss-type",
                 choices=["ppo", "reinforce"],
@@ -967,6 +969,19 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 default=128,
                 help="Number of sampler top logprobs retained when rollout-top-p=1; ignored for exact top-p centering.",
             )
+            parser.add_argument(
+                "--use-triage",
+                action="store_true",
+                default=False,
+                help="Apply direction-aware Gate and Repair to the PPO objective (https://arxiv.org/abs/2610.07043).",
+            )
+            for name, default in TriageConfig().to_dict().items():
+                parser.add_argument(
+                    f"--triage-{name.replace('_', '-')}",
+                    type=type(default),
+                    default=default,
+                    help=TRIAGE_ARG_HELP[name] + " (default: %(default)s)",
+                )
             parser.add_argument(
                 "--ref-load",
                 type=str,
@@ -1916,12 +1931,14 @@ def _resolve_eval_datasets(args) -> list[EvalDatasetConfig]:
 def slime_validate_args(args):
     from slime.utils.ppo_utils import get_pg_loss_type
     from slime.utils.score_centering import validate_score_centering_args
+    from slime.utils.triage import validate_triage_args
 
     args = copy.deepcopy(args)
     if getattr(args, "rollout_cleanup_timeout", 60) <= 0:
         raise ValueError("--rollout-cleanup-timeout must be positive")
     get_pg_loss_type(args)
     validate_score_centering_args(args)
+    validate_triage_args(args)
     args.eval_datasets = _resolve_eval_datasets(args)
 
     if args.rollout_temperature <= 0:

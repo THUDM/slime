@@ -207,6 +207,7 @@ The recommended contract is to put the source identifier in `metadata["source_na
 - `--calculate-per-token-loss`: By default, slime calculates loss on a per-sample basis, i.e., `mean(sum(sample_i) / len(sample_i))`. Enable this flag to calculate loss on a per-token basis, i.e., `sum(sum(sample_i)) / sum(len(sample_i))`.
 - `--use-tis`: Enable this setting to use TIS (Truncated Importance Sampling) (https://fengyao.notion.site/off-policy-rl).
 - `--use-score-centering`: Enable [Score Centering](https://arxiv.org/abs/2609.20807), optionally combined with TIS. See [Score Centering](#score-centering) below.
+- `--use-triage` enables [TRIAGE](#triage) to stabilize PPO updates when trainer and sampler log probabilities differ.
 
 #### GRPO Algorithm
 
@@ -289,6 +290,27 @@ Add the following options to an existing RL launch:
 Top-p probabilities stay on CPU with replay IDs/offsets and support partial rollouts, masked tool tokens, DP, TP, and both CP layouts. PD metadata currently holds at most 4096 tokens per step; SC fails if that capacity is exceeded instead of falling back to the sampled token alone. Exact top-p SC does not currently support the Ascend sampler.
 
 Sampler heads survive partial-rollout continuation, masked tool tokens, DP partitioning, microbatch selection, TP and both CP layouts. With the R3 spill hook, they share its file lifetime. Logged metrics include `sc_correction`, `sc_sampler_head_mass`, `sc_train_head_mass` and `sc_importance_weight`.
+
+#### TRIAGE
+
+[TRIAGE](https://arxiv.org/abs/2610.07043) uses the current trainer log probability minus the sampler log probability for each response token. Rollouts must supply `rollout_log_probs` for every response token. Add these flags to a Megatron training command to use the token-level defaults.
+
+```bash
+--advantage-estimator grpo \
+--use-triage \
+--triage-gate-segment-size 64 \
+--triage-repair-segment-size 128 \
+--triage-repair-coef 0.015
+```
+
+Segments start at the first valid token. Masked positions retain their offsets and contribute nothing to the statistics.
+
+- **Gate** considers 64-token segments with negative total advantage. For negative-gap tokens, a mean gap below −0.15 sets the weight to 0.3, or 0.1 below −0.45. The tail weight starts at 1 and drops to 0.55 for one token with a gap below −1.5 or to 0.1 for two or more. Gate takes the smaller weight, then normalizes detached weights to preserve each response's total weight.
+- **Repair** penalizes mean gaps below −0.03 in 128-token segments with positive total advantage. It uses a one-sided pseudo-Huber penalty (beta 0.022360679775), averaged over all valid segments in the optimizer step. Set `--triage-repair-coef 0` for Gate alone.
+
+Use the PPO objective with GRPO, PPO, GSPO or REINFORCE++ advantages. Gate runs before optional `--use-tis`. You can also use `--use-rollout-logprobs` with TIS disabled. Score Centering, CISPO and `--pg-loss-type reinforce` are incompatible.
+
+Monitor `triage_gated_token_frac` (before normalization), `triage_gate_weight_mean` (after normalization) and `triage_repair_loss` (weighted penalty).
 
 ### Advanced Megatron Configuration (--megatron-config-path)
 

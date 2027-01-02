@@ -51,11 +51,15 @@ def get_logits_and_tokens_offset_with_cp(
     return chunk_size, (chunk_0, chunk_1), (logits_0, logits_1), (token_0, token_1)
 
 
+def clamp_sample_denom(denom: torch.Tensor | int | float) -> torch.Tensor | int | float:
+    return denom.clamp_min(1) if isinstance(denom, torch.Tensor) else max(denom, 1)
+
+
 def get_sum_of_sample_mean(
     total_lengths: list[int],
     response_lengths: list[int],
     loss_masks: list[torch.Tensor],
-    sample_denoms: list[torch.Tensor] | torch.Tensor | None = None,
+    sample_denoms: Sequence[torch.Tensor | int | float] | torch.Tensor | None = None,
     calculate_per_token_loss: bool = False,
 ) -> Callable[[torch.Tensor], torch.Tensor]:
     """
@@ -64,7 +68,7 @@ def get_sum_of_sample_mean(
     The default (``sample_denoms=None``) is the legacy per-sample mean: each
     sample's denominator is its own ``loss_mask.sum()``. Callers that want a
     per-rollout token-weighted mean pass pre-computed per-sample denominators
-    (already as GPU tensors — see actor side) where every sample in the same
+    (GPU tensors in training or scalars for direct callers) where every sample in the same
     rollout group carries the same value (the sum of that rollout's mask
     totals across every sibling sample in the step). Pre-computing at the
     step level rather than per-mb is required — otherwise a rollout whose
@@ -80,7 +84,7 @@ def get_sum_of_sample_mean(
         def sum_of_sample_mean(x: torch.Tensor) -> torch.Tensor:
             return sum(
                 [
-                    (x_i * loss_mask_i).sum() / torch.clamp_min(denom, 1)
+                    (x_i * loss_mask_i).sum() / clamp_sample_denom(denom)
                     for x_i, loss_mask_i, denom in zip(
                         x.split(response_lengths, dim=0),
                         loss_masks,
@@ -114,7 +118,7 @@ def get_sum_of_sample_mean(
         def sum_of_sample_mean(x: torch.Tensor) -> torch.Tensor:
             return sum(
                 [
-                    (x_i * chunked_loss_mask).sum() / torch.clamp_min(denom, 1)
+                    (x_i * chunked_loss_mask).sum() / clamp_sample_denom(denom)
                     for x_i, chunked_loss_mask, denom in zip(
                         x.split(cp_chunk_lengths, dim=0),
                         chunked_loss_masks,

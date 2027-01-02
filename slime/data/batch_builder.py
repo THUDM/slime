@@ -333,6 +333,10 @@ class BatchBuilder:
             train_data["round_number"] = [sample.metadata["round_number"] for sample in samples]
 
         # Add rollout log probabilities for off-policy correction
+        if getattr(self.args, "use_triage", False):
+            for sample in samples:
+                if sample.rollout_log_probs is None or len(sample.rollout_log_probs) != sample.response_length:
+                    raise ValueError("TRIAGE requires rollout_log_probs for every response token.")
         if samples[0].rollout_log_probs is not None:
             train_data["rollout_log_probs"] = [sample.rollout_log_probs for sample in samples]
 

@@ -211,6 +211,7 @@ slime 支持加载 `.jsonl` 和 `.parquet` 格式文件；读取 Parquet 需要�
 - `--calculate-per-token-loss`：slime 中默认的方案是 per sample loss，即 `mean(sum(sample_i) / len(sample_i))`，如果需要计算 per token loss，即 `sum(sum(sample_i)) / sum(len(sample_i))`，可以开启 `--calculate-per-token-loss`；
 - `--use-tis`：如果需要开启 tis（https://fengyao.notion.site/off-policy-rl），可以开启这一设置；
 - `--use-score-centering`：启用 [Score Centering](https://arxiv.org/abs/2609.20807)，可与 TIS 组合使用，详见下方的 [Score Centering](#score-centering)。
+- `--use-triage` 启用 [TRIAGE](#triage)，在训练与采样的对数概率不一致时稳定 PPO 更新。
 
 #### GRPO 算法
 
@@ -293,6 +294,27 @@ PPO 相关参数：
 top-p 概率与 replay ID/offset 一起驻留在 CPU，支持 partial rollout、masked tool token、DP、TP 和两种 CP 布局。PD 模式当前每步 metadata 容量为 4096 个 token，SC 超出容量会报错，不能降级为 sampled-token-only；精确 top-p SC 暂不支持 Ascend sampler。
 
 sampler top-k 数据支持 partial rollout 续接、masked tool token、DP 划分、microbatch 选择、TP 及两种 CP 布局；使用 R3 spill hook 时共享其文件生命周期。相关日志指标包括 `sc_correction`、`sc_sampler_head_mass`、`sc_train_head_mass` 和 `sc_importance_weight`。
+
+#### TRIAGE
+
+[TRIAGE](https://arxiv.org/abs/2610.07043) 用当前训练策略的对数概率减去采样策略的对数概率，得到每个响应 token 的差值。rollout 必须为每个响应 token 提供 `rollout_log_probs`。在 Megatron 训练命令中加入以下参数即可使用 token 级默认配置。
+
+```bash
+--advantage-estimator grpo \
+--use-triage \
+--triage-gate-segment-size 64 \
+--triage-repair-segment-size 128 \
+--triage-repair-coef 0.015
+```
+
+从首个有效 token 开始分段。被掩码屏蔽的位置保留原有偏移量，不参与统计。
+
+- **Gate** 每 64 个 token 为一段，仅处理优势之和为负的段。对于差值为负的 token，若段内平均差值低于 −0.15，权重降至 0.3，低于 −0.45 时降至 0.1。段内差值低于 −1.5 的 token 有 0 个、1 个或至少 2 个时，尾部权重分别为 1、0.55 和 0.1。Gate 取两种权重的较小值，再对每条响应归一化，使总权重保持不变。权重不参与梯度计算。
+- **Repair** 每 128 个 token 为一段，对优势之和为正且平均差值低于 −0.03 的段施加单侧 pseudo-Huber 惩罚（beta 为 0.022360679775），按本次优化器更新的全部有效段数取平均。设置 `--triage-repair-coef 0` 可仅启用 Gate。
+
+PPO 目标可搭配 GRPO、PPO、GSPO 或 REINFORCE++ 优势估计。启用 `--use-tis` 时先应用 Gate。关闭 TIS 时也可使用 `--use-rollout-logprobs`。不能与 Score Centering、CISPO 或 `--pg-loss-type reinforce` 同时使用。
+
+日志指标包括 `triage_gated_token_frac`（归一化前被降权的 token 比例）、`triage_gate_weight_mean`（归一化后的平均权重）和 `triage_repair_loss`（加权惩罚）。
 
 ### 高级 Megatron 配置（--megatron-config-path）
 

@@ -28,10 +28,17 @@ from slime.utils.ppo_utils import (
     importance_weights,
 )
 from slime.utils.score_centering import get_score_centering_is_config, score_centering_correction
+from slime.utils.triage import (
+    TriageConfig,
+    compute_triage_gate_weights,
+    compute_triage_repair_penalty,
+    count_triage_segments,
+)
 from slime.utils.types import RolloutBatch
 
 from .cp_utils import (
     all_gather_with_cp,
+    clamp_sample_denom,
     get_logits_and_tokens_offset_with_cp,
     get_sum_of_sample_mean,
     slice_log_prob_with_cp,
@@ -1129,6 +1136,56 @@ def get_score_centering_terms(args, batch, logits):
     return {key: torch.cat(values) for key, values in res.items()}
 
 
+def _triage_repair_loss(args, batch, config, delta, advantages):
+    masks = batch["loss_masks"]
+    penalty = compute_triage_repair_penalty(delta, advantages, masks, config)
+    segments = batch.get("triage_num_repair_segments")
+    if segments is None:
+        segments = int(count_triage_segments(masks, config.repair_segment_size).item())
+    if not segments:
+        return penalty * 0.0
+
+    # Direct policy-loss callers may pass a whole step without precomputed metadata.
+    denom = batch.get("triage_step_loss_denom")
+    if denom is None:
+        if args.calculate_per_token_loss:
+            denom = sum(m.sum().clamp_min(1) for m in masks)
+        elif batch.get("rollout_mask_sums") is not None:
+            denom = sum(
+                m.sum() / clamp_sample_denom(d) for m, d in zip(masks, batch["rollout_mask_sums"], strict=True)
+            )
+        else:
+            denom = len(masks)
+
+    # Undo the outer step divisor. The full penalty is replicated on every CP
+    # rank, both in the metric sum and in the differentiable gather's backward.
+    return (float(denom) / segments) * config.repair_coef * (penalty / mpu.get_context_parallel_world_size())
+
+
+def _triage_terms(args, batch, log_probs, full_log_probs):
+    config = TriageConfig.from_args(args)
+    totals, lengths = batch["total_lengths"], batch["response_lengths"]
+
+    def gather(values):
+        return [all_gather_with_cp(x, t, r) for x, t, r in zip(values, totals, lengths, strict=True)]
+
+    def local(values):
+        return torch.cat([slice_log_prob_with_cp(x, t, r) for x, t, r in zip(values, totals, lengths, strict=True)])
+
+    with torch.no_grad():
+        rollout = gather(batch["rollout_log_probs"])
+        advantages = gather(batch["advantages"])
+
+    # Reuse the GSPO/OPSM gather. Only Repair needs gradients through the gap.
+    with torch.set_grad_enabled(torch.is_grad_enabled() and config.repair_coef > 0):
+        if full_log_probs is None:
+            full_log_probs = gather(log_probs)
+        delta = [lp - rlp.detach() for lp, rlp in zip(full_log_probs, rollout, strict=True)]
+    weights, gated = compute_triage_gate_weights(delta, advantages, batch["loss_masks"], config)
+    repair = _triage_repair_loss(args, batch, config, delta, advantages) if config.repair_coef > 0 else None
+    return local(weights), local(gated), repair
+
+
 def policy_loss_function(
     args: Namespace,
     batch: RolloutBatch,
@@ -1141,7 +1198,7 @@ def policy_loss_function(
     calculates the configured policy gradient loss. For GSPO, gathers
     full sequences via context-parallel all-gather before computing per-sample
     KL. Optionally applies TIS (Truncated Importance Sampling) correction and
-    adds score centering and a KL loss term if configured.
+    supports TRIAGE, score centering and an optional KL loss term.
 
     Args:
         args: Configuration controlling advantage estimator, clipping thresholds,
@@ -1161,6 +1218,9 @@ def policy_loss_function(
     """
     pg_loss_type = get_pg_loss_type(args)
     use_score_centering = getattr(args, "use_score_centering", False)
+    use_triage = getattr(args, "use_triage", False)
+    if use_triage and batch.get("rollout_log_probs") is None:
+        raise ValueError("TRIAGE requires rollout_log_probs in batch.")
     advantages = torch.cat(batch["advantages"], dim=0)
     old_log_probs = batch["rollout_log_probs"] if args.use_rollout_logprobs else batch.get("log_probs")
 
@@ -1249,6 +1309,13 @@ def policy_loss_function(
     if args.use_opsm:
         pg_loss = pg_loss * opsm_mask
 
+    if use_triage:
+        sum_of_sample_mean_for_triage = sum_of_sample_mean
+        triage_gate_weights, triage_gated_mask, triage_repair_loss = _triage_terms(
+            args, batch, log_probs_and_entropy["log_probs"], full_log_probs
+        )
+        pg_loss = pg_loss * triage_gate_weights.to(dtype=pg_loss.dtype)
+
     # Apply off-policy correction using importance sampling if enabled
     if args.get_mismatch_metrics or args.use_tis:
         # NOTE:
@@ -1326,6 +1393,12 @@ def policy_loss_function(
 
     loss = pg_loss - args.entropy_coef * entropy_loss
 
+    if use_triage:
+        if triage_repair_loss is None:
+            triage_repair_loss = loss.new_zeros(())
+        else:
+            loss = loss + triage_repair_loss.to(dtype=loss.dtype)
+
     if args.use_kl_loss:
         ref_log_probs = batch["ref_log_probs"]
         ref_log_probs = torch.cat(ref_log_probs, dim=0)
@@ -1359,6 +1432,13 @@ def policy_loss_function(
         "pg_clipfrac": pg_clipfrac.clone().detach(),
         "ppo_kl": ppo_kl.clone().detach(),
     }
+
+    if use_triage:
+        reported_loss.update(
+            triage_gated_token_frac=sum_of_sample_mean_for_triage(triage_gated_mask.float()).clone().detach(),
+            triage_gate_weight_mean=sum_of_sample_mean_for_triage(triage_gate_weights.float()).clone().detach(),
+            triage_repair_loss=triage_repair_loss.clone().detach(),
+        )
 
     for key, value in sc_terms.items():
         reported_loss[key] = sum_of_sample_mean(value.detach())
