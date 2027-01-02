@@ -314,6 +314,40 @@ def test_unfinished_flat_group_is_requeued_without_discarding_partial_response(m
 
 
 @pytest.mark.unit
+def test_local_completion_refills_a_slot_while_another_group_is_still_running(monkeypatch):
+    async def run():
+        release = asyncio.Event()
+        refilled = asyncio.Event()
+        started = []
+
+        async def generate(args, group, sampling_params, evaluation):
+            gid = group[0].index
+            started.append(gid)
+            if gid == 0:
+                await release.wait()
+            elif gid == 2:
+                refilled.set()
+            return group
+
+        monkeypatch.setattr(fa, "generate_and_rm_group", generate)
+        buffer = _FakeDataBuffer([_make_group(i) for i in range(3)])
+        worker = _make_worker(monkeypatch, data_buffer=buffer, concurrency=2)
+        worker.poll_interval = 60  # Only a completion can refill the pool before the timeout.
+        loop = asyncio.create_task(worker._loop())
+        try:
+            await asyncio.wait_for(refilled.wait(), timeout=2)
+            assert started == [0, 1, 2]
+            assert worker.active == 2
+        finally:
+            worker.running = False
+            release.set()
+            loop.cancel()
+            await asyncio.gather(loop, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
 def test_loop_backpressure_stops_topping_up_when_queue_is_full(monkeypatch):
     """With instantly-completing generations and plenty of fuel, the queue must
     plateau around ``concurrency`` instead of absorbing the whole dataset."""
